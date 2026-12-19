@@ -1151,3 +1151,90 @@ func TestStartCallPresencePreservedOnEndpointNotFound(t *testing.T) {
 		t.Fatalf("expected presence preserved on endpoint not found, got cached=%q err=%v", cached, err)
 	}
 }
+
+func TestStartCallRecoversBusyWhenRedisPresenceDeleted(t *testing.T) {
+	_, rdb := startMiniRedis(t)
+	hub := events.NewHub(rdb)
+	rtc := &fakeCallRTC{
+		rooms: []*lklivekit.Room{
+			{Name: "room_live_busy", NumParticipants: 1},
+		},
+		participants: []*lklivekit.ParticipantInfo{
+			{Identity: "u_bob"},
+		},
+	}
+	users := &fakeCallUsers{
+		users: map[string]*model.User{
+			"u_alice": {UserID: "u_alice", Nickname: "Alice"},
+			"u_bob":   {UserID: "u_bob", Nickname: "Bob"},
+		},
+	}
+	svc := NewService(Options{
+		Redis:    rdb,
+		EventHub: hub,
+		Users:    users,
+		RTC:      rtc,
+	})
+	defer svc.Close()
+	ctx := context.Background()
+	if err := hub.SetUserInMeeting(ctx, "u_bob", "room_live_busy"); err != nil {
+		t.Fatal(err)
+	}
+	// Delete only the active-meeting Redis key while Bob remains in the room.
+	if err := rdb.Del(ctx, "om:presence:meeting:u_bob").Err(); err != nil {
+		t.Fatal(err)
+	}
+
+	aliceCtx := reqctx.WithContext(ctx, reqctx.RequestContext{UserID: "u_alice"})
+	if _, err := svc.StartCall(aliceCtx, &dto.StartCallReq{
+		CallerUserID: "u_alice", CalleeUserID: "u_bob", Mode: dto.CallModeDirect,
+	}); !errs.IsCode(err, errs.CallBusyError) {
+		t.Fatalf("expected CallBusyError after Redis presence deletion, got %v", err)
+	}
+	if healed, err := hub.GetUserInMeeting(ctx, "u_bob"); err != nil || healed != "room_live_busy" {
+		t.Fatalf("expected presence healed to room_live_busy, got %q err=%v", healed, err)
+	}
+}
+
+func TestStartCallRecoversBusyWhenRedisPresenceDeletedAndListRoomsReportsZeroCount(t *testing.T) {
+	_, rdb := startMiniRedis(t)
+	hub := events.NewHub(rdb)
+	rtc := &fakeCallRTC{
+		rooms: []*lklivekit.Room{
+			{Name: "room_live_busy", NumParticipants: 0},
+		},
+		participants: []*lklivekit.ParticipantInfo{
+			{Identity: "u_bob"},
+		},
+	}
+	users := &fakeCallUsers{
+		users: map[string]*model.User{
+			"u_alice": {UserID: "u_alice", Nickname: "Alice"},
+			"u_bob":   {UserID: "u_bob", Nickname: "Bob"},
+		},
+	}
+	svc := NewService(Options{
+		Redis:    rdb,
+		EventHub: hub,
+		Users:    users,
+		RTC:      rtc,
+	})
+	defer svc.Close()
+	ctx := context.Background()
+	if err := hub.SetUserInMeeting(ctx, "u_bob", "room_live_busy"); err != nil {
+		t.Fatal(err)
+	}
+	if err := rdb.Del(ctx, "om:presence:meeting:u_bob").Err(); err != nil {
+		t.Fatal(err)
+	}
+
+	aliceCtx := reqctx.WithContext(ctx, reqctx.RequestContext{UserID: "u_alice"})
+	if _, err := svc.StartCall(aliceCtx, &dto.StartCallReq{
+		CallerUserID: "u_alice", CalleeUserID: "u_bob", Mode: dto.CallModeDirect,
+	}); !errs.IsCode(err, errs.CallBusyError) {
+		t.Fatalf("expected CallBusyError when ListRooms lags NumParticipants at 0, got %v", err)
+	}
+	if healed, err := hub.GetUserInMeeting(ctx, "u_bob"); err != nil || healed != "room_live_busy" {
+		t.Fatalf("expected presence healed to room_live_busy, got %q err=%v", healed, err)
+	}
+}

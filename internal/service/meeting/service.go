@@ -38,6 +38,7 @@ const (
 	roomLockShardCount      = 64
 	directCallSoloGrace     = 120 * time.Second
 	directCallSoloKeyTTL    = 10 * time.Minute
+	meetingMetaDirtyTTL     = 24 * time.Hour
 )
 
 // InviteCoordinator manages meeting invitations, booked invitees, and push token cleanup.
@@ -81,10 +82,12 @@ type Service struct {
 	catalog            *CatalogService
 	patrolInterval     time.Duration
 
-	soloMu    sync.Mutex
-	soloSince map[string]int64
-	patrolMu  sync.Mutex
-	roomLocks [roomLockShardCount]sync.Mutex
+	soloMu      sync.Mutex
+	soloSince   map[string]int64
+	dirtyMetaMu sync.Mutex
+	dirtyMeta   map[string]struct{}
+	patrolMu    sync.Mutex
+	roomLocks   [roomLockShardCount]sync.Mutex
 }
 
 // NewService constructs a meeting Service from opts.
@@ -122,6 +125,7 @@ func NewService(opts Options) *Service {
 		catalog:            NewCatalogService(opts.Meetings, opts.Users, opts.RTC, log),
 		patrolInterval:     patrolInterval,
 		soloSince:          make(map[string]int64),
+		dirtyMeta:          make(map[string]struct{}),
 	}
 }
 
@@ -265,27 +269,34 @@ func (s *Service) checkUserNotInOtherRoom(ctx context.Context, userID, excludeMe
 	}
 
 	if s.eventHub != nil {
-		cachedRoomID, err := s.eventHub.GetUserInMeeting(ctx, userID)
-		if err == nil {
-			if cachedRoomID == "" || cachedRoomID == excludeMeetingID {
-				return nil
-			}
-			pIDs, pErr := s.rtc.GetParticipantUserIDs(ctx, cachedRoomID)
-			if pErr != nil {
-				if !isNotFoundError(pErr) {
-					return errs.WrapMsg(pErr, "verify user meeting presence failed")
-				}
-				_ = s.eventHub.ClearUserInMeeting(ctx, userID, cachedRoomID)
-			} else if slices.Contains(filterNonAgentIdentities(pIDs), userID) {
-				return errs.ErrMeetingUserLimit.WrapMsg("user is already active in another meeting")
-			} else {
-				_ = s.eventHub.ClearUserInMeeting(ctx, userID, cachedRoomID)
-			}
-		} else {
+		state, cachedRoomID, err := s.eventHub.GetUserMeetingState(ctx, userID)
+		if err != nil {
 			logger.FromContext(ctx, s.log).Warn("get user meeting presence failed; running room scan recovery",
 				zap.Error(err),
 				zap.String("userID", userID),
 			)
+		} else {
+			switch state {
+			case events.MeetingPresenceConfirmedIdle:
+				return nil
+			case events.MeetingPresenceInMeeting:
+				if cachedRoomID == excludeMeetingID {
+					return nil
+				}
+				pIDs, pErr := s.rtc.GetParticipantUserIDs(ctx, cachedRoomID)
+				if pErr != nil {
+					if !isNotFoundError(pErr) {
+						return errs.WrapMsg(pErr, "verify user meeting presence failed")
+					}
+					_ = s.eventHub.ClearUserInMeeting(ctx, userID, cachedRoomID)
+				} else if slices.Contains(filterNonAgentIdentities(pIDs), userID) {
+					return errs.ErrMeetingUserLimit.WrapMsg("user is already active in another meeting")
+				} else {
+					_ = s.eventHub.ClearUserInMeeting(ctx, userID, cachedRoomID)
+				}
+			case events.MeetingPresenceUnknown:
+				// Proceed to authoritative room scan below.
+			}
 		}
 	}
 
@@ -297,9 +308,9 @@ func (s *Service) checkUserNotInOtherRoom(ctx context.Context, userID, excludeMe
 		if room == nil || room.GetName() == "" || room.GetName() == excludeMeetingID {
 			continue
 		}
-		if room.GetNumParticipants() == 0 {
-			continue
-		}
+		// LiveKit ListRooms can report NumParticipants == 0 while a newly joined
+		// participant is already visible via ListParticipants, so recovery scans
+		// verify every returned room authoritatively.
 		pIDs, pErr := s.rtc.GetParticipantUserIDs(ctx, room.GetName())
 		if pErr != nil {
 			if isNotFoundError(pErr) {
@@ -311,6 +322,9 @@ func (s *Service) checkUserNotInOtherRoom(ctx context.Context, userID, excludeMe
 			s.setUserInMeeting(ctx, userID, room.GetName())
 			return errs.ErrMeetingUserLimit.WrapMsg("user is already active in another meeting")
 		}
+	}
+	if excludeMeetingID == "" {
+		s.markUserMeetingIdle(ctx, userID)
 	}
 	return nil
 }
@@ -380,6 +394,100 @@ func (s *Service) clearUserInMeeting(ctx context.Context, userID, meetingID stri
 			zap.String("userID", userID),
 		)
 	}
+}
+
+func (s *Service) clearUserInMeetingAndMarkIdle(ctx context.Context, userID, meetingID string) {
+	if s == nil || s.eventHub == nil || userID == "" {
+		return
+	}
+	if err := s.eventHub.ClearUserInMeetingAndMarkIdle(ctx, userID, meetingID); err != nil {
+		logger.FromContext(ctx, s.log).Warn("clear user in-meeting presence and mark idle failed",
+			zap.Error(err),
+			zap.String("meetingID", meetingID),
+			zap.String("userID", userID),
+		)
+	}
+}
+
+func (s *Service) clearUserInMeetingIdle(ctx context.Context, userID string) {
+	if s == nil || s.eventHub == nil || userID == "" {
+		return
+	}
+	if err := s.eventHub.ClearUserInMeetingIdle(ctx, userID); err != nil {
+		logger.FromContext(ctx, s.log).Warn("clear user meeting idle marker failed",
+			zap.Error(err),
+			zap.String("userID", userID),
+		)
+	}
+}
+
+func (s *Service) markUserMeetingIdle(ctx context.Context, userID string) {
+	if s == nil || s.eventHub == nil || userID == "" {
+		return
+	}
+	if err := s.eventHub.MarkUserMeetingIdle(ctx, userID); err != nil {
+		logger.FromContext(ctx, s.log).Warn("mark user meeting idle failed",
+			zap.Error(err),
+			zap.String("userID", userID),
+		)
+	}
+}
+
+func (s *Service) markMeetingMetaDirty(ctx context.Context, meetingID string) {
+	if s == nil || meetingID == "" {
+		return
+	}
+	s.dirtyMetaMu.Lock()
+	if s.dirtyMeta == nil {
+		s.dirtyMeta = make(map[string]struct{})
+	}
+	s.dirtyMeta[meetingID] = struct{}{}
+	s.dirtyMetaMu.Unlock()
+
+	if s.rdb != nil {
+		if err := s.rdb.Set(ctx, rediskeys.MeetingMetaDirtyKey(meetingID), "1", meetingMetaDirtyTTL).Err(); err != nil {
+			logger.FromContext(ctx, s.log).Warn("mark meeting metadata dirty in redis failed",
+				zap.Error(err),
+				zap.String("meetingID", meetingID),
+			)
+		}
+	}
+}
+
+func (s *Service) clearMeetingMetaDirty(ctx context.Context, meetingID string) {
+	if s == nil || meetingID == "" {
+		return
+	}
+	s.dirtyMetaMu.Lock()
+	if s.dirtyMeta != nil {
+		delete(s.dirtyMeta, meetingID)
+	}
+	s.dirtyMetaMu.Unlock()
+
+	if s.rdb != nil {
+		if err := s.rdb.Del(ctx, rediskeys.MeetingMetaDirtyKey(meetingID)).Err(); err != nil {
+			logger.FromContext(ctx, s.log).Warn("clear meeting metadata dirty key in redis failed",
+				zap.Error(err),
+				zap.String("meetingID", meetingID),
+			)
+		}
+	}
+}
+
+func (s *Service) isMeetingMetaDirty(ctx context.Context, meetingID string) bool {
+	if s == nil || meetingID == "" {
+		return false
+	}
+	if s.rdb != nil {
+		n, err := s.rdb.Exists(ctx, rediskeys.MeetingMetaDirtyKey(meetingID)).Result()
+		if err == nil && n > 0 {
+			return true
+		}
+	}
+	s.dirtyMetaMu.Lock()
+	_, ok := s.dirtyMeta[meetingID]
+	s.dirtyMetaMu.Unlock()
+	return ok
 }
 
 func (s *Service) lookupUsersMap(ctx context.Context, userIDs []string) (map[string]*model.User, error) {

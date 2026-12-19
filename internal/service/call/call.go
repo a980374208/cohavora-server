@@ -431,27 +431,29 @@ func isNotFoundError(err error) bool {
 
 func (s *Service) checkUserInMeeting(ctx context.Context, userID string) (bool, error) {
 	if s.eventHub != nil {
-		cachedRoomID, err := s.eventHub.GetUserInMeeting(ctx, userID)
+		state, cachedRoomID, err := s.eventHub.GetUserMeetingState(ctx, userID)
 		if err == nil {
-			if cachedRoomID == "" {
+			switch state {
+			case events.MeetingPresenceConfirmedIdle:
 				return false, nil
-			}
-			if s.rtc == nil {
-				return true, nil
-			}
-			userIDs, lErr := s.rtc.GetParticipantUserIDs(ctx, cachedRoomID)
-			if lErr != nil {
-				if !isNotFoundError(lErr) {
-					return true, errs.WrapMsg(lErr, "verify user meeting presence failed")
+			case events.MeetingPresenceInMeeting:
+				if s.rtc == nil {
+					return true, nil
 				}
-				_ = s.eventHub.ClearUserInMeeting(ctx, userID, cachedRoomID)
-				return false, nil
+				userIDs, lErr := s.rtc.GetParticipantUserIDs(ctx, cachedRoomID)
+				if lErr != nil {
+					if !isNotFoundError(lErr) {
+						return true, errs.WrapMsg(lErr, "verify user meeting presence failed")
+					}
+					_ = s.eventHub.ClearUserInMeeting(ctx, userID, cachedRoomID)
+				} else if slices.Contains(userIDs, userID) {
+					return true, nil
+				} else {
+					_ = s.eventHub.ClearUserInMeeting(ctx, userID, cachedRoomID)
+				}
+			case events.MeetingPresenceUnknown:
+				// Proceed to authoritative room scan below.
 			}
-			if slices.Contains(userIDs, userID) {
-				return true, nil
-			}
-			_ = s.eventHub.ClearUserInMeeting(ctx, userID, cachedRoomID)
-			return false, nil
 		}
 	}
 
@@ -463,9 +465,11 @@ func (s *Service) checkUserInMeeting(ctx context.Context, userID string) (bool, 
 		return true, err
 	}
 	for _, room := range rooms {
-		if room == nil || room.Name == "" || room.GetNumParticipants() == 0 {
+		if room == nil || room.Name == "" {
 			continue
 		}
+		// LiveKit ListRooms can lag NumParticipants at 0 while ListParticipants
+		// already returns the active member; verify every returned room.
 		userIDs, err := s.rtc.GetParticipantUserIDs(ctx, room.Name)
 		if err != nil {
 			if isNotFoundError(err) {
@@ -474,8 +478,14 @@ func (s *Service) checkUserInMeeting(ctx context.Context, userID string) (bool, 
 			return true, errs.WrapMsg(err, "get participants failed")
 		}
 		if slices.Contains(userIDs, userID) {
+			if s.eventHub != nil {
+				_ = s.eventHub.SetUserInMeeting(ctx, userID, room.Name)
+			}
 			return true, nil
 		}
+	}
+	if s.eventHub != nil {
+		_ = s.eventHub.MarkUserMeetingIdle(ctx, userID)
 	}
 	return false, nil
 }
@@ -918,6 +928,9 @@ func (s *Service) AcceptCall(ctx context.Context, req *dto.AcceptCallReq) (*dto.
 			s.notifyAcceptCallFailure(ctx, sess, meetingID, true)
 			return nil, errs.WrapMsg(uErr, "get callee user info failed")
 		}
+		if s.eventHub != nil {
+			_ = s.eventHub.ClearUserInMeetingIdle(ctx, sess.CalleeUserID)
+		}
 		calleeToken, liveURL, tErr := s.rtc.GetJoinToken(ctx, meetingID, sess.CalleeUserID, buildParticipantMetaData(calleeUser), false)
 		if tErr != nil {
 			s.notifyAcceptCallFailure(ctx, sess, meetingID, true)
@@ -953,6 +966,9 @@ func (s *Service) AcceptCall(ctx context.Context, req *dto.AcceptCallReq) (*dto.
 			return nil, errs.WrapMsg(uErr, "get callee user info failed")
 		}
 		participant := buildParticipantMetaData(calleeUser)
+		if s.eventHub != nil {
+			_ = s.eventHub.ClearUserInMeetingIdle(ctx, sess.CalleeUserID)
+		}
 		var calleeToken, liveURL string
 		var tErr error
 		if s.admission != nil {

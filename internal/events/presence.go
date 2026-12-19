@@ -18,8 +18,21 @@ const (
 	PresenceAway      = "away"
 	PresenceInMeeting = "in_meeting"
 
-	PresenceConnTTL    = 45 * time.Second
-	PresenceMeetingTTL = 4 * time.Hour
+	PresenceConnTTL        = 45 * time.Second
+	PresenceMeetingTTL     = 4 * time.Hour
+	PresenceMeetingIdleTTL = 5 * time.Minute
+)
+
+// MeetingPresenceState classifies the cached active-meeting state of a user.
+type MeetingPresenceState int
+
+const (
+	// MeetingPresenceUnknown indicates no authoritative active or idle cache entry is available.
+	MeetingPresenceUnknown MeetingPresenceState = iota
+	// MeetingPresenceInMeeting indicates a cached active meetingID exists for the user.
+	MeetingPresenceInMeeting
+	// MeetingPresenceConfirmedIdle indicates the user was recently confirmed not to be in any meeting.
+	MeetingPresenceConfirmedIdle
 )
 
 // PresenceRecord represents the synthesized availability state of a user.
@@ -36,6 +49,23 @@ func presenceConnsKey(userID string) string {
 
 func presenceMeetingKey(userID string) string {
 	return "om:presence:meeting:" + userID
+}
+
+func presenceMeetingIdleKey(userID string) string {
+	return "om:presence:meeting_idle:" + userID
+}
+
+func (h *Hub) markIdleBypass() {
+	if h == nil {
+		return
+	}
+	target := time.Now().Add(PresenceMeetingIdleTTL).UnixNano()
+	for {
+		cur := h.idleBypassUntil.Load()
+		if cur >= target || h.idleBypassUntil.CompareAndSwap(cur, target) {
+			return
+		}
+	}
 }
 
 type connPresenceEntry struct {
@@ -233,12 +263,16 @@ func (h *Hub) ClearConnection(ctx context.Context, userID, connID string) error 
 	return nil
 }
 
-// SetUserInMeeting sets the in_meeting presence override for userID and publishes the change.
+// SetUserInMeeting sets the in_meeting presence override for userID, clears any idle marker, and publishes the change.
 func (h *Hub) SetUserInMeeting(ctx context.Context, userID, meetingID string) error {
 	if h == nil || h.rdb == nil || userID == "" || meetingID == "" {
 		return nil
 	}
-	if err := h.rdb.Set(ctx, presenceMeetingKey(userID), meetingID, PresenceMeetingTTL).Err(); err != nil {
+	pipe := h.rdb.Pipeline()
+	pipe.Set(ctx, presenceMeetingKey(userID), meetingID, PresenceMeetingTTL)
+	pipe.Del(ctx, presenceMeetingIdleKey(userID))
+	if _, err := pipe.Exec(ctx); err != nil {
+		h.markIdleBypass()
 		return err
 	}
 	rec, err := h.GetPresence(ctx, userID)
@@ -246,6 +280,33 @@ func (h *Hub) SetUserInMeeting(ctx context.Context, userID, meetingID string) er
 		_ = h.publishPresence(ctx, rec)
 	}
 	return nil
+}
+
+// ClearUserInMeetingIdle removes the cached confirmed-idle marker for userID.
+func (h *Hub) ClearUserInMeetingIdle(ctx context.Context, userID string) error {
+	if h == nil || h.rdb == nil || userID == "" {
+		return nil
+	}
+	if err := h.rdb.Del(ctx, presenceMeetingIdleKey(userID)).Err(); err != nil {
+		h.markIdleBypass()
+		return err
+	}
+	return nil
+}
+
+// MarkUserMeetingIdle records a short-lived confirmed-idle marker when userID has no active meeting key.
+func (h *Hub) MarkUserMeetingIdle(ctx context.Context, userID string) error {
+	if h == nil || h.rdb == nil || userID == "" {
+		return nil
+	}
+	cur, err := h.GetUserInMeeting(ctx, userID)
+	if err != nil {
+		return err
+	}
+	if cur != "" {
+		return nil
+	}
+	return h.rdb.Set(ctx, presenceMeetingIdleKey(userID), "1", PresenceMeetingIdleTTL).Err()
 }
 
 var clearMeetingScript = goredis.NewScript(`
@@ -259,14 +320,13 @@ end
 return 0
 `)
 
-// ClearUserInMeeting atomically clears the in_meeting key when meetingID is empty or matches the stored value.
-func (h *Hub) ClearUserInMeeting(ctx context.Context, userID, meetingID string) error {
+func (h *Hub) clearUserInMeetingCount(ctx context.Context, userID, meetingID string) (int, error) {
 	if h == nil || h.rdb == nil || userID == "" {
-		return nil
+		return 0, nil
 	}
 	deleted, err := clearMeetingScript.Run(ctx, h.rdb, []string{presenceMeetingKey(userID)}, meetingID).Int()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if deleted > 0 {
 		rec, err := h.GetPresence(ctx, userID)
@@ -274,7 +334,52 @@ func (h *Hub) ClearUserInMeeting(ctx context.Context, userID, meetingID string) 
 			_ = h.publishPresence(ctx, rec)
 		}
 	}
+	return deleted, nil
+}
+
+// ClearUserInMeeting atomically clears the in_meeting key when meetingID is empty or matches the stored value.
+func (h *Hub) ClearUserInMeeting(ctx context.Context, userID, meetingID string) error {
+	_, err := h.clearUserInMeetingCount(ctx, userID, meetingID)
+	return err
+}
+
+// ClearUserInMeetingAndMarkIdle clears the in_meeting key via CAS and records a confirmed-idle marker only when removed.
+func (h *Hub) ClearUserInMeetingAndMarkIdle(ctx context.Context, userID, meetingID string) error {
+	deleted, err := h.clearUserInMeetingCount(ctx, userID, meetingID)
+	if err != nil {
+		return err
+	}
+	if deleted > 0 {
+		return h.MarkUserMeetingIdle(ctx, userID)
+	}
 	return nil
+}
+
+// GetUserMeetingState returns the tri-state active meeting presence for userID using single-key pipelined GETs.
+func (h *Hub) GetUserMeetingState(ctx context.Context, userID string) (MeetingPresenceState, string, error) {
+	if h == nil || h.rdb == nil || userID == "" {
+		return MeetingPresenceUnknown, "", nil
+	}
+	pipe := h.rdb.Pipeline()
+	mCmd := pipe.Get(ctx, presenceMeetingKey(userID))
+	iCmd := pipe.Get(ctx, presenceMeetingIdleKey(userID))
+	_, _ = pipe.Exec(ctx)
+
+	mVal, mErr := mCmd.Result()
+	if mErr != nil && mErr != goredis.Nil {
+		return MeetingPresenceUnknown, "", mErr
+	}
+	iVal, iErr := iCmd.Result()
+	if iErr != nil && iErr != goredis.Nil {
+		return MeetingPresenceUnknown, "", iErr
+	}
+	if mVal != "" {
+		return MeetingPresenceInMeeting, mVal, nil
+	}
+	if iVal != "" && time.Now().UnixNano() >= h.idleBypassUntil.Load() {
+		return MeetingPresenceConfirmedIdle, "", nil
+	}
+	return MeetingPresenceUnknown, "", nil
 }
 
 // GetUserInMeeting returns the active meetingID stored in presence for userID, or "".

@@ -14,6 +14,7 @@ import (
 	goredis "github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
 
+	"github.com/a980374208/cohavora-server/internal/dto"
 	"github.com/a980374208/cohavora-server/internal/pkg/errs"
 	"github.com/a980374208/cohavora-server/internal/pkg/logger"
 	"github.com/a980374208/cohavora-server/internal/repo"
@@ -305,11 +306,88 @@ func (s *Service) reconcileInProgressMeetings(ctx context.Context, now time.Time
 			}
 			continue
 		}
+		if s.isMeetingMetaDirty(ctx, meetingID) {
+			s.reconcileDirtyRoomMetadata(ctx, meetingID)
+		}
 		if m.MeetingType == model.MeetingTypeDirectCall {
 			s.enforceDirectCallSoloGrace(ctx, m, now)
 		}
 	}
 	return nil
+}
+
+func (s *Service) reconcileDirtyRoomMetadata(ctx context.Context, meetingID string) {
+	if s == nil || s.rtc == nil || meetingID == "" {
+		return
+	}
+	if lErr := s.withRoomLock(ctx, meetingID, func() error {
+		if !s.isMeetingMetaDirty(ctx, meetingID) {
+			return nil
+		}
+		cur, tErr := s.meetings.TakeWithError(ctx, meetingID)
+		if tErr != nil {
+			if isNotFoundError(tErr) {
+				s.clearMeetingMetaDirty(ctx, meetingID)
+				return nil
+			}
+			return tErr
+		}
+		if cur == nil || cur.Status != model.MeetingStatusInProgress {
+			s.clearMeetingMetaDirty(ctx, meetingID)
+			return nil
+		}
+		readCtx, readCancel := context.WithTimeout(ctx, patrolRoomRPCTimeout)
+		remote, rErr := s.rtc.GetRoomData(readCtx, meetingID)
+		readCancel()
+		if rErr != nil {
+			if isNotFoundError(rErr) {
+				s.clearMeetingMetaDirty(ctx, meetingID)
+				return nil
+			}
+			logger.FromContext(ctx, s.log).Warn("patrol metadata reconcile read failed; retaining dirty marker",
+				zap.Error(rErr),
+				zap.String("meetingID", meetingID),
+			)
+			return nil
+		}
+		detail, dErr := s.catalog.BuildMeetingDetailWithMetadata(ctx, cur, remote, nil)
+		if dErr != nil {
+			logger.FromContext(ctx, s.log).Warn("patrol metadata reconcile build detail failed; retaining dirty marker",
+				zap.Error(dErr),
+				zap.String("meetingID", meetingID),
+			)
+			return nil
+		}
+		var personal []*dto.PersonalData
+		if remote != nil {
+			personal = remote.PersonalData
+		}
+		targetMeta := &dto.MeetingMetadata{
+			Detail:       sanitizeDetailForRoomMetadata(detail),
+			PersonalData: personal,
+		}
+		if remote != nil && meetingDetailsEqual(remote.Detail, targetMeta.Detail) {
+			s.clearMeetingMetaDirty(ctx, meetingID)
+			return nil
+		}
+		updCtx, updCancel := context.WithTimeout(ctx, patrolRoomRPCTimeout)
+		uErr := s.rtc.UpdateMetadata(updCtx, targetMeta)
+		updCancel()
+		if uErr == nil || isNotFoundError(uErr) {
+			s.clearMeetingMetaDirty(ctx, meetingID)
+			return nil
+		}
+		logger.FromContext(ctx, s.log).Warn("patrol metadata reconcile update failed; retaining dirty marker",
+			zap.Error(uErr),
+			zap.String("meetingID", meetingID),
+		)
+		return nil
+	}); lErr != nil {
+		logger.FromContext(ctx, s.log).Warn("patrol metadata reconcile lock or DB read failed",
+			zap.Error(lErr),
+			zap.String("meetingID", meetingID),
+		)
+	}
 }
 
 func (s *Service) enforceDirectCallSoloGrace(ctx context.Context, m *model.MeetingInfo, now time.Time) {
@@ -464,6 +542,7 @@ func (s *Service) clearSoloSince(ctx context.Context, meetingID string) {
 
 func (s *Service) cleanupClosedMeetingState(ctx context.Context, m *model.MeetingInfo, activeHumans []string) {
 	s.clearSoloSince(ctx, m.MeetingID)
+	s.clearMeetingMetaDirty(ctx, m.MeetingID)
 	users := make(map[string]struct{})
 	if m.CreatorUserID != "" {
 		users[m.CreatorUserID] = struct{}{}
@@ -479,7 +558,7 @@ func (s *Service) cleanupClosedMeetingState(ctx context.Context, m *model.Meetin
 		}
 	}
 	for uid := range users {
-		s.clearUserInMeeting(ctx, uid, m.MeetingID)
+		s.clearUserInMeetingAndMarkIdle(ctx, uid, m.MeetingID)
 		s.clearParticipantSession(ctx, m.MeetingID, uid)
 	}
 }

@@ -379,16 +379,19 @@ type fakeMeetingRTC struct {
 	updateMetaFailTimes  int
 	updateMetaHook       func(info *dto.MeetingMetadata) error
 	getParticipantsCalls int
-	getParticipantsErr   error
-	updateMetaCount      int
+	getParticipantsErr         error
+	getRoomDataErr             error
+	updateMetaCount            int
+	laggingParticipantCountMap map[string]bool
 }
 
 func newFakeMeetingRTC() *fakeMeetingRTC {
 	return &fakeMeetingRTC{
-		rooms:      make(map[string]*fakeRoomState),
-		toggleErrs: make(map[string]error),
-		kickErrs:   make(map[string]error),
-		removeErrs: make(map[string]error),
+		rooms:                      make(map[string]*fakeRoomState),
+		toggleErrs:                 make(map[string]error),
+		kickErrs:                   make(map[string]error),
+		removeErrs:                 make(map[string]error),
+		laggingParticipantCountMap: make(map[string]bool),
 	}
 }
 
@@ -438,6 +441,9 @@ func (f *fakeMeetingRTC) CreateRoom(_ context.Context, roomID, identity string, 
 func (f *fakeMeetingRTC) GetRoomData(_ context.Context, roomID string) (*dto.MeetingMetadata, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.getRoomDataErr != nil {
+		return nil, f.getRoomDataErr
+	}
 	st, ok := f.rooms[roomID]
 	if !ok {
 		return nil, errs.ErrRecordNotFound.WrapMsg("room does not exist")
@@ -460,11 +466,15 @@ func (f *fakeMeetingRTC) GetAllRooms(_ context.Context) ([]*lklivekit.Room, erro
 	out := make([]*lklivekit.Room, 0, len(f.rooms))
 	for name, st := range f.rooms {
 		raw, _ := json.Marshal(st.meta)
+		count := uint32(len(st.participants))
+		if f.laggingParticipantCountMap[name] {
+			count = 0
+		}
 		out = append(out, &lklivekit.Room{
 			Sid:             st.sid,
 			Name:            name,
 			Metadata:        string(raw),
-			NumParticipants: uint32(len(st.participants)),
+			NumParticipants: count,
 		})
 	}
 	f.mu.Unlock()
@@ -844,6 +854,18 @@ func (m *memMeetingRedis) Del(_ context.Context, keys ...string) *goredis.IntCmd
 	return goredis.NewIntResult(n, nil)
 }
 
+func (m *memMeetingRedis) Exists(_ context.Context, keys ...string) *goredis.IntCmd {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var n int64
+	for _, k := range keys {
+		if _, ok := m.kv[k]; ok {
+			n++
+		}
+	}
+	return goredis.NewIntResult(n, nil)
+}
+
 type fakeRedisErr string
 
 func (e fakeRedisErr) Error() string { return string(e) }
@@ -909,6 +931,36 @@ func (p *memMeetingPipeline) Get(_ context.Context, key string) *goredis.StringC
 		} else {
 			cmd.SetErr(goredis.Nil)
 		}
+	})
+	return cmd
+}
+
+func (p *memMeetingPipeline) Set(_ context.Context, key string, value any, expiration time.Duration) *goredis.StatusCmd {
+	cmd := goredis.NewStatusResult("OK", nil)
+	p.cmds = append(p.cmds, func() {
+		p.parent.mu.Lock()
+		p.parent.kv[key] = fmt.Sprint(value)
+		p.parent.ttls[key] = expiration
+		p.parent.mu.Unlock()
+	})
+	return cmd
+}
+
+func (p *memMeetingPipeline) Del(_ context.Context, keys ...string) *goredis.IntCmd {
+	cmd := &goredis.IntCmd{}
+	copied := append([]string(nil), keys...)
+	p.cmds = append(p.cmds, func() {
+		p.parent.mu.Lock()
+		var n int64
+		for _, k := range copied {
+			if _, ok := p.parent.kv[k]; ok {
+				delete(p.parent.kv, k)
+				delete(p.parent.ttls, k)
+				n++
+			}
+		}
+		p.parent.mu.Unlock()
+		cmd.SetVal(n)
 	})
 	return cmd
 }
@@ -2585,18 +2637,31 @@ func TestCheckUserNotInOtherRoomSkipsEmptyRoomsAndPreservesPresenceOnRPCError(t 
 	rtc.seedRoom("empty_room", &dto.MeetingMetadata{})
 	rtc.seedRoom("active_room", &dto.MeetingMetadata{}, "member")
 
-	// 1. Healthy eventHub with empty cache takes O(1) fast path (0 LiveKit RPCs).
+	// 1. Cold cache (Unknown) performs authoritative scan across returned rooms and caches ConfirmedIdle for O(1) follow-up.
 	if err := svc.checkUserNotInOtherRoom(ctx, "host", ""); err != nil {
-		t.Fatalf("expected host not in any room on empty cache, got %v", err)
+		t.Fatalf("expected host not in any room on cold cache, got %v", err)
 	}
 	rtc.mu.Lock()
 	allCalls, partCalls := rtc.getAllRoomsCalls, rtc.getParticipantsCalls
 	rtc.mu.Unlock()
-	if allCalls != 0 || partCalls != 0 {
-		t.Fatalf("expected O(1) empty-cache path with 0 LiveKit RPCs, got all=%d part=%d", allCalls, partCalls)
+	if allCalls != 1 || partCalls != 2 {
+		t.Fatalf("expected cold-cache scan to verify both returned rooms (all=1, part=2), got all=%d part=%d", allCalls, partCalls)
+	}
+	if err := svc.checkUserNotInOtherRoom(ctx, "host", ""); err != nil {
+		t.Fatalf("expected host not in any room on ConfirmedIdle cache, got %v", err)
+	}
+	rtc.mu.Lock()
+	allCalls, partCalls = rtc.getAllRoomsCalls, rtc.getParticipantsCalls
+	rtc.mu.Unlock()
+	if allCalls != 1 || partCalls != 2 {
+		t.Fatalf("expected ConfirmedIdle O(1) fast path with 0 extra LiveKit RPCs, got all=%d part=%d", allCalls, partCalls)
 	}
 
 	// 2. Healthy eventHub with cached hit verifies only the cached room (1 RPC, 0 GetAllRooms).
+	rtc.mu.Lock()
+	rtc.getAllRoomsCalls = 0
+	rtc.getParticipantsCalls = 0
+	rtc.mu.Unlock()
 	rtc.seedRoom("host_room", &dto.MeetingMetadata{}, "host")
 	_ = rdb.Set(ctx, "om:presence:meeting:host", "host_room", time.Hour)
 	if err := svc.checkUserNotInOtherRoom(ctx, "host", "other_room"); !errs.IsCode(err, errs.MeetingUserLimitError) {
@@ -2620,7 +2685,7 @@ func TestCheckUserNotInOtherRoomSkipsEmptyRoomsAndPreservesPresenceOnRPCError(t 
 		t.Fatalf("expected cached presence preserved on transient RPC error, got %q", pres)
 	}
 
-	// 4a. Stale cached presence cleared triggers anomaly-recovery scan skipping empty_room and healing presence.
+	// 4a. Stale cached presence cleared triggers authoritative recovery scan across returned rooms and heals presence.
 	rtc.mu.Lock()
 	rtc.getParticipantsErr = nil
 	delete(rtc.rooms, "host_room")
@@ -2635,14 +2700,14 @@ func TestCheckUserNotInOtherRoomSkipsEmptyRoomsAndPreservesPresenceOnRPCError(t 
 	rtc.mu.Lock()
 	allCalls, partCalls = rtc.getAllRoomsCalls, rtc.getParticipantsCalls
 	rtc.mu.Unlock()
-	if allCalls != 1 || partCalls != 2 {
-		t.Fatalf("expected stale cache check (1) + non-empty room scan skipping empty_room (1) = 2 part calls & 1 GetAllRooms, got all=%d part=%d", allCalls, partCalls)
+	if allCalls != 1 || partCalls != 3 {
+		t.Fatalf("expected stale cache check (1) + room scan (2) = 3 part calls & 1 GetAllRooms, got all=%d part=%d", allCalls, partCalls)
 	}
 	if pres, _ := rdb.Get(ctx, "om:presence:meeting:host").Result(); pres != "active_room" {
 		t.Fatalf("expected anomaly recovery to heal presence to active_room, got %q", pres)
 	}
 
-	// 4b. When eventHub is nil, scan skips empty_room and detects active room membership.
+	// 4b. When eventHub is nil, scan verifies both returned rooms authoritatively.
 	origHub := svc.eventHub
 	svc.eventHub = nil
 	defer func() { svc.eventHub = origHub }()
@@ -2657,8 +2722,29 @@ func TestCheckUserNotInOtherRoomSkipsEmptyRoomsAndPreservesPresenceOnRPCError(t 
 	rtc.mu.Lock()
 	allCalls, partCalls = rtc.getAllRoomsCalls, rtc.getParticipantsCalls
 	rtc.mu.Unlock()
-	if allCalls != 1 || partCalls != 1 {
-		t.Fatalf("expected eventHub=nil scan to skip empty_room (all=1, part=1), got all=%d part=%d", allCalls, partCalls)
+	if allCalls != 1 || partCalls != 2 {
+		t.Fatalf("expected eventHub=nil scan to verify both returned rooms (all=1, part=2), got all=%d part=%d", allCalls, partCalls)
+	}
+}
+
+func TestCheckUserNotInOtherRoomDetectsParticipantWhenListRoomsReportsZeroCount(t *testing.T) {
+	svc, _, _, rtc, rdb, _, _ := newTestMeetingEnv(t)
+	ctx := context.Background()
+
+	rtc.seedRoom("active_room", &dto.MeetingMetadata{}, "host")
+	rtc.mu.Lock()
+	rtc.laggingParticipantCountMap["active_room"] = true
+	rtc.mu.Unlock()
+	_ = rdb.Set(ctx, "om:presence:meeting:host", "active_room", time.Hour)
+	if err := rdb.Del(ctx, "om:presence:meeting:host").Err(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := svc.checkUserNotInOtherRoom(ctx, "host", "other_room"); !errs.IsCode(err, errs.MeetingUserLimitError) {
+		t.Fatalf("expected MeetingUserLimitError when ListRooms lags NumParticipants at 0, got %v", err)
+	}
+	if pres, err := rdb.Get(ctx, "om:presence:meeting:host").Result(); err != nil || pres != "active_room" {
+		t.Fatalf("expected presence healed to active_room, got %q err=%v", pres, err)
 	}
 }
 
@@ -2879,4 +2965,294 @@ func TestUpdateMeetingMetadataTimeoutReconcilesAndEndpointNotFoundRollsBack(t *t
 		t.Fatalf("expected DB rolled back to 'applied' on endpoint not found, got db=%q live=%q",
 			m2.Title, liveMeta2.Detail.Info.CreatorDefinedMeeting.Title)
 	}
+}
+
+func TestJoinMeetingCannotAdvanceRecurringNextOccurrenceAfterConcurrentEnd(t *testing.T) {
+	svc, meetings, _, rtc, rdb, _, _ := newTestMeetingEnv(t)
+	ctx := context.Background()
+	const mID = "000000978"
+	const day1 int64 = 1760000000
+	const day2 int64 = day1 + 86400
+
+	_ = meetings.Create(ctx, []*model.MeetingInfo{{
+		MeetingID:       mID,
+		CreatorUserID:   "host",
+		Title:           "Daily Standup",
+		Status:          model.MeetingStatusInProgress,
+		ScheduledTime:   day1,
+		MeetingDuration: 1800,
+		StartTime:       day1,
+		RepeatType:      "Daily",
+		RepeatTimes:     3,
+		TimeZone:        "UTC",
+	}})
+	rtc.seedRoom(mID, &dto.MeetingMetadata{
+		Detail: &dto.MeetingInfoSetting{
+			Info: &dto.MeetingInfo{
+				SystemGenerated:       &dto.SystemGeneratedMeetingInfo{MeetingID: mID, CreatorUserID: "host", Status: model.MeetingStatusInProgress},
+				CreatorDefinedMeeting: &dto.CreatorDefinedMeetingInfo{Title: "Daily Standup", HostUserID: "host"},
+			},
+		},
+	}, "host")
+
+	endInsideLock := make(chan struct{})
+	releaseEnd := make(chan struct{})
+	var once sync.Once
+	rtc.onGetParticipants = func(roomID string) {
+		if roomID == mID {
+			once.Do(func() {
+				close(endInsideLock)
+				<-releaseEnd
+			})
+		}
+	}
+
+	endDone := make(chan error, 1)
+	go func() {
+		_, err := svc.EndMeeting(ctxWithUserAndSession("host", "sh"), &dto.EndMeetingReq{
+			MeetingID: mID,
+			UserID:    "host",
+			EndType:   dto.Int32Ptr(dto.MeetingEndNormal),
+		})
+		endDone <- err
+	}()
+	<-endInsideLock
+
+	joinDone := make(chan error, 1)
+	go func() {
+		_, err := svc.JoinMeeting(ctxWithUserAndSession("host", "sh2"), &dto.JoinMeetingReq{
+			MeetingID: mID,
+			UserID:    "host",
+		})
+		joinDone <- err
+	}()
+	time.Sleep(40 * time.Millisecond)
+	close(releaseEnd)
+
+	if err := <-endDone; err != nil {
+		t.Fatalf("EndMeeting recurring failed: %v", err)
+	}
+	if err := <-joinDone; !errs.IsCode(err, errs.MeetingCompleteError) {
+		t.Fatalf("expected late recurring JoinMeeting rejected with MeetingCompleteError, got %v", err)
+	}
+	got, err := meetings.TakeWithError(ctx, mID)
+	if err != nil || got.Status != model.MeetingStatusScheduled || got.ScheduledTime != day2 || got.RepeatTimes != 2 {
+		t.Fatalf("expected next occurrence untouched (Scheduled, day2, repeat=2), got %+v err=%v", got, err)
+	}
+	if _, err := rtc.RoomExists(ctx, mID); !errors.Is(err, errs.ErrRecordNotFound) {
+		t.Fatalf("expected LiveKit room not recreated for next occurrence, got err=%v", err)
+	}
+	if pres, _ := rdb.Get(ctx, "om:presence:meeting:host").Result(); pres != "" {
+		t.Fatalf("expected host presence cleared after recurring end, got %q", pres)
+	}
+}
+
+func TestEndMeetingRecurringDuplicateNormalEndIsIdempotent(t *testing.T) {
+	svc, meetings, _, rtc, _, _, _ := newTestMeetingEnv(t)
+	ctx := context.Background()
+	const mRec = "000000979"
+	const day1 int64 = 1760000000
+	const day2 int64 = day1 + 86400
+
+	_ = meetings.Create(ctx, []*model.MeetingInfo{{
+		MeetingID:       mRec,
+		CreatorUserID:   "host",
+		Title:           "Recurring Idempotency",
+		Status:          model.MeetingStatusInProgress,
+		ScheduledTime:   day1,
+		MeetingDuration: 1800,
+		StartTime:       day1,
+		RepeatType:      "Daily",
+		RepeatTimes:     3,
+		TimeZone:        "UTC",
+	}})
+	rtc.seedRoom(mRec, &dto.MeetingMetadata{}, "host")
+
+	// Concurrent double EndMeeting(Normal) must advance only once.
+	var wg sync.WaitGroup
+	errsCh := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, err := svc.EndMeeting(ctxWithUserAndSession("host", fmt.Sprintf("s%d", idx)), &dto.EndMeetingReq{
+				MeetingID: mRec,
+				UserID:    "host",
+				EndType:   dto.Int32Ptr(dto.MeetingEndNormal),
+			})
+			errsCh <- err
+		}(i)
+	}
+	wg.Wait()
+	close(errsCh)
+	for err := range errsCh {
+		if err != nil {
+			t.Fatalf("concurrent EndMeeting(Normal) failed: %v", err)
+		}
+	}
+	got, err := meetings.TakeWithError(ctx, mRec)
+	if err != nil || got.Status != model.MeetingStatusScheduled || got.ScheduledTime != day2 || got.RepeatTimes != 2 {
+		t.Fatalf("expected single occurrence advance after concurrent double end, got %+v err=%v", got, err)
+	}
+
+	// Sequential duplicate EndMeeting(Normal) while Scheduled with no room must also be idempotent.
+	if _, err := svc.EndMeeting(ctxWithUserAndSession("host", "s2"), &dto.EndMeetingReq{
+		MeetingID: mRec,
+		UserID:    "host",
+		EndType:   dto.Int32Ptr(dto.MeetingEndNormal),
+	}); err != nil {
+		t.Fatalf("duplicate sequential EndMeeting(Normal) failed: %v", err)
+	}
+	got2, err := meetings.TakeWithError(ctx, mRec)
+	if err != nil || got2.Status != model.MeetingStatusScheduled || got2.ScheduledTime != day2 || got2.RepeatTimes != 2 {
+		t.Fatalf("expected next occurrence preserved on duplicate end, got %+v err=%v", got2, err)
+	}
+
+	// Completed non-recurring meeting duplicate EndMeeting(Normal) is idempotent.
+	const mDone = "000000979b"
+	_ = meetings.Create(ctx, []*model.MeetingInfo{{
+		MeetingID:     mDone,
+		CreatorUserID: "host",
+		Title:         "Already Completed",
+		Status:        model.MeetingStatusCompleted,
+	}})
+	if _, err := svc.EndMeeting(ctxWithUserAndSession("host", "s3"), &dto.EndMeetingReq{
+		MeetingID: mDone,
+		UserID:    "host",
+		EndType:   dto.Int32Ptr(dto.MeetingEndNormal),
+	}); err != nil {
+		t.Fatalf("duplicate EndMeeting(Normal) on Completed meeting failed: %v", err)
+	}
+	doneAfter, _ := meetings.TakeWithError(ctx, mDone)
+	if doneAfter.Status != model.MeetingStatusCompleted {
+		t.Fatalf("expected Completed meeting unchanged, got %+v", doneAfter)
+	}
+}
+
+func TestCheckUserNotInOtherRoomRecoversWhenRedisPresenceDeleted(t *testing.T) {
+	svc, meetings, _, _, rdb, _, _ := newTestMeetingEnv(t)
+	hostCtx := ctxWithUserAndSession("host", "sh")
+
+	respA, err := svc.CreateImmediateMeeting(hostCtx, &dto.CreateImmediateMeetingReq{
+		CreatorUserID: "host",
+		CreatorDefinedMeetingInfo: &dto.CreatorDefinedMeetingInfo{
+			Title: "Meeting A",
+		},
+	})
+	if err != nil {
+		t.Fatalf("create Meeting A failed: %v", err)
+	}
+	meetingAID := respA.Detail.Info.SystemGenerated.MeetingID
+
+	if _, err := svc.CreateImmediateMeeting(hostCtx, &dto.CreateImmediateMeetingReq{
+		CreatorUserID: "host",
+		CreatorDefinedMeetingInfo: &dto.CreatorDefinedMeetingInfo{
+			Title: "Meeting B blocked",
+		},
+	}); !errs.IsCode(err, errs.MeetingUserLimitError) {
+		t.Fatalf("expected Meeting B rejected with MeetingUserLimitError, got %v", err)
+	}
+
+	// Delete only the Redis active-meeting key while the user remains in LiveKit room A.
+	if err := rdb.Del(context.Background(), "om:presence:meeting:host").Err(); err != nil {
+		t.Fatalf("del presence key failed: %v", err)
+	}
+	if _, err := svc.CreateImmediateMeeting(hostCtx, &dto.CreateImmediateMeetingReq{
+		CreatorUserID: "host",
+		CreatorDefinedMeetingInfo: &dto.CreatorDefinedMeetingInfo{
+			Title: "Meeting B after key loss",
+		},
+	}); !errs.IsCode(err, errs.MeetingUserLimitError) {
+		t.Fatalf("expected Meeting B still rejected after Redis key loss, got %v", err)
+	}
+	if healed, _ := rdb.Get(context.Background(), "om:presence:meeting:host").Result(); healed != meetingAID {
+		t.Fatalf("expected presence healed to %q, got %q", meetingAID, healed)
+	}
+	if list, err := meetings.FindByStatus(context.Background(), []string{model.MeetingStatusInProgress}); err != nil || len(list) != 1 {
+		t.Fatalf("expected only Meeting A in progress, got len=%d err=%v", len(list), err)
+	}
+}
+
+func TestUpdateMeetingMetadataUncertainPreservesDBAndReconcilesInPatrol(t *testing.T) {
+	svc, meetings, _, rtc, rdb, _, _ := newTestMeetingEnv(t)
+	ctx := context.Background()
+
+	runSubcase := func(t *testing.T, mID string, remoteAppliedBeforeTimeout bool) {
+		t.Helper()
+		_ = meetings.Create(ctx, []*model.MeetingInfo{{
+			MeetingID:     mID,
+			CreatorUserID: "host",
+			Title:         "old",
+			Status:        model.MeetingStatusInProgress,
+			Setting:       `{"lockMeeting":false}`,
+		}})
+		rtc.seedRoom(mID, &dto.MeetingMetadata{
+			Detail: &dto.MeetingInfoSetting{
+				Info: &dto.MeetingInfo{
+					SystemGenerated:       &dto.SystemGeneratedMeetingInfo{MeetingID: mID, CreatorUserID: "host", Status: model.MeetingStatusInProgress},
+					CreatorDefinedMeeting: &dto.CreatorDefinedMeetingInfo{Title: "old", HostUserID: "host"},
+				},
+				Setting: &dto.MeetingSetting{LockMeeting: false},
+			},
+		}, "host")
+
+		rtc.mu.Lock()
+		rtc.getRoomDataErr = nil
+		rtc.updateMetaHook = func(info *dto.MeetingMetadata) error {
+			if remoteAppliedBeforeTimeout {
+				rtc.overwriteRoomMeta(mID, info)
+			}
+			rtc.mu.Lock()
+			rtc.getRoomDataErr = context.DeadlineExceeded
+			rtc.mu.Unlock()
+			return context.DeadlineExceeded
+		}
+		rtc.mu.Unlock()
+
+		if _, err := svc.UpdateMeeting(ctxWithUserAndSession("host", "sh"), &dto.UpdateMeetingReq{
+			MeetingID:      mID,
+			UpdatingUserID: "host",
+			Title:          dto.StringPtr("new"),
+		}); err == nil {
+			t.Fatalf("expected error on uncertain metadata sync")
+		}
+		m, _ := meetings.TakeWithError(ctx, mID)
+		if m.Title != "new" {
+			t.Fatalf("expected DB kept at 'new' when read-back failed, got %q", m.Title)
+		}
+		if !svc.isMeetingMetaDirty(ctx, mID) {
+			t.Fatalf("expected dirty marker set after uncertain metadata sync")
+		}
+		if _, err := rdb.Get(ctx, rediskeys.MeetingMetaDirtyKey(mID)).Result(); err != nil {
+			t.Fatalf("expected dirty marker persisted in Redis, got err=%v", err)
+		}
+
+		// Restore RPC availability and clear patrol cooldown key if any.
+		rtc.mu.Lock()
+		rtc.updateMetaHook = nil
+		rtc.getRoomDataErr = nil
+		rtc.mu.Unlock()
+		_ = rdb.Del(ctx, rediskeys.MeetingPatrolLockKey()).Err()
+
+		if err := svc.PatrolOnce(ctx); err != nil {
+			t.Fatalf("PatrolOnce reconcile failed: %v", err)
+		}
+		liveMeta, err := rtc.GetRoomData(ctx, mID)
+		if err != nil {
+			t.Fatalf("GetRoomData after patrol failed: %v", err)
+		}
+		if liveMeta.Detail.Info.CreatorDefinedMeeting.Title != "new" {
+			t.Fatalf("expected LiveKit title reconciled to 'new', got %q", liveMeta.Detail.Info.CreatorDefinedMeeting.Title)
+		}
+		if svc.isMeetingMetaDirty(ctx, mID) {
+			t.Fatalf("expected dirty marker cleared after patrol reconcile")
+		}
+	}
+
+	t.Run("RemoteAppliedButReadBackTimedOut", func(t *testing.T) {
+		runSubcase(t, "000000980a", true)
+	})
+	t.Run("RemoteUnchangedAndReadBackTimedOut", func(t *testing.T) {
+		runSubcase(t, "000000980b", false)
+	})
 }

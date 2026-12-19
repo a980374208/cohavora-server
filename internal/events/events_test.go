@@ -25,6 +25,9 @@ type stubEventsRedis struct {
 	published      []stubPublishCall
 	getData        map[string]string
 	getErr         error
+	getErrByKey    map[string]error
+	delCalled      []string
+	delErr         error
 	hgetAllData    map[string]map[string]string
 	hgetAllErr     error
 	hdelDeleted    int64
@@ -86,6 +89,11 @@ func (s *stubEventsRedis) lastPublished() (string, string) {
 }
 
 func (s *stubEventsRedis) Get(_ context.Context, key string) *goredis.StringCmd {
+	if s.getErrByKey != nil {
+		if err := s.getErrByKey[key]; err != nil {
+			return goredis.NewStringResult("", err)
+		}
+	}
 	if s.getErr != nil {
 		return goredis.NewStringResult("", s.getErr)
 	}
@@ -99,8 +107,28 @@ func (s *stubEventsRedis) Set(_ context.Context, key string, value any, _ time.D
 	if s.setCalled == nil {
 		s.setCalled = make(map[string]string)
 	}
-	s.setCalled[key] = fmt.Sprint(value)
+	if s.getData == nil {
+		s.getData = make(map[string]string)
+	}
+	val := fmt.Sprint(value)
+	s.setCalled[key] = val
+	s.getData[key] = val
 	return goredis.NewStatusResult("OK", nil)
+}
+
+func (s *stubEventsRedis) Del(_ context.Context, keys ...string) *goredis.IntCmd {
+	if s.delErr != nil {
+		return goredis.NewIntResult(0, s.delErr)
+	}
+	var deleted int64
+	for _, key := range keys {
+		s.delCalled = append(s.delCalled, key)
+		if _, ok := s.getData[key]; ok {
+			delete(s.getData, key)
+			deleted++
+		}
+	}
+	return goredis.NewIntResult(deleted, nil)
 }
 
 func (s *stubEventsRedis) HGet(_ context.Context, key, field string) *goredis.StringCmd {
@@ -211,6 +239,23 @@ func (p *stubEventsPipeline) HGetAll(_ context.Context, key string) *goredis.Map
 
 func (p *stubEventsPipeline) Get(_ context.Context, key string) *goredis.StringCmd {
 	return p.parent.Get(context.Background(), key)
+}
+
+func (p *stubEventsPipeline) Set(_ context.Context, key string, value any, expiration time.Duration) *goredis.StatusCmd {
+	cmd := goredis.NewStatusResult("OK", nil)
+	p.cmds = append(p.cmds, func() {
+		p.parent.Set(context.Background(), key, value, expiration)
+	})
+	return cmd
+}
+
+func (p *stubEventsPipeline) Del(_ context.Context, keys ...string) *goredis.IntCmd {
+	cmd := goredis.NewIntResult(int64(len(keys)), nil)
+	copied := append([]string(nil), keys...)
+	p.cmds = append(p.cmds, func() {
+		p.parent.Del(context.Background(), copied...)
+	})
+	return cmd
 }
 
 func (p *stubEventsPipeline) Exec(_ context.Context) ([]goredis.Cmder, error) {
@@ -587,6 +632,64 @@ func TestPresencePriorityMergeAndHubLifecycle(t *testing.T) {
 
 	if err := hub.ClearConnection(ctx, "u1", "conn1"); err != nil {
 		t.Fatalf("ClearConnection failed: %v", err)
+	}
+
+	// Tri-state meeting presence lifecycle: Unknown -> ConfirmedIdle -> InMeeting -> ClearUserInMeetingAndMarkIdle.
+	rdbIdle := &stubEventsRedis{
+		getData:     make(map[string]string),
+		hgetAllData: make(map[string]map[string]string),
+	}
+	hubIdle := NewHub(rdbIdle)
+
+	state, mID, err := hubIdle.GetUserMeetingState(ctx, "u2")
+	if err != nil || state != MeetingPresenceUnknown || mID != "" {
+		t.Fatalf("cold cache state = (%v, %q, %v), want Unknown", state, mID, err)
+	}
+	if err := hubIdle.MarkUserMeetingIdle(ctx, "u2"); err != nil {
+		t.Fatalf("MarkUserMeetingIdle failed: %v", err)
+	}
+	state, mID, err = hubIdle.GetUserMeetingState(ctx, "u2")
+	if err != nil || state != MeetingPresenceConfirmedIdle || mID != "" {
+		t.Fatalf("after MarkUserMeetingIdle state = (%v, %q, %v), want ConfirmedIdle", state, mID, err)
+	}
+	// SetUserInMeeting clears idle marker and takes precedence even if idle key still exists.
+	if err := hubIdle.SetUserInMeeting(ctx, "u2", "m_200"); err != nil {
+		t.Fatalf("SetUserInMeeting failed: %v", err)
+	}
+	if _, exists := rdbIdle.getData[presenceMeetingIdleKey("u2")]; exists {
+		t.Fatalf("expected SetUserInMeeting to clear idle key")
+	}
+	rdbIdle.getData[presenceMeetingIdleKey("u2")] = "1"
+	state, mID, err = hubIdle.GetUserMeetingState(ctx, "u2")
+	if err != nil || state != MeetingPresenceInMeeting || mID != "m_200" {
+		t.Fatalf("in-meeting must beat idle marker, got (%v, %q, %v)", state, mID, err)
+	}
+	// ClearUserInMeetingAndMarkIdle only sets idle when CAS actually deletes the active key.
+	delete(rdbIdle.getData, presenceMeetingIdleKey("u2"))
+	rdbIdle.evalReturn = int64(0)
+	if err := hubIdle.ClearUserInMeetingAndMarkIdle(ctx, "u2", "wrong_room"); err != nil {
+		t.Fatalf("ClearUserInMeetingAndMarkIdle(wrong_room) failed: %v", err)
+	}
+	if _, exists := rdbIdle.getData[presenceMeetingIdleKey("u2")]; exists {
+		t.Fatalf("expected idle key NOT written when CAS deleted=0")
+	}
+	rdbIdle.evalReturn = int64(1)
+	delete(rdbIdle.getData, presenceMeetingKey("u2"))
+	if err := hubIdle.ClearUserInMeetingAndMarkIdle(ctx, "u2", "m_200"); err != nil {
+		t.Fatalf("ClearUserInMeetingAndMarkIdle(m_200) failed: %v", err)
+	}
+	if rdbIdle.getData[presenceMeetingIdleKey("u2")] != "1" {
+		t.Fatalf("expected idle key written when CAS deleted=1")
+	}
+	// SetUserInMeeting failure engages idleBypassUntil so stale idle markers return Unknown.
+	rdbIdle.pipelineErr = fmt.Errorf("redis write failed")
+	if err := hubIdle.SetUserInMeeting(ctx, "u2", "m_201"); err == nil {
+		t.Fatalf("expected SetUserInMeeting error on pipeline failure")
+	}
+	rdbIdle.pipelineErr = nil
+	state, mID, err = hubIdle.GetUserMeetingState(ctx, "u2")
+	if err != nil || state != MeetingPresenceUnknown || mID != "" {
+		t.Fatalf("expected idle bypass to force Unknown after SetUserInMeeting error, got (%v, %q, %v)", state, mID, err)
 	}
 
 	// GetPresenceBatch handles deduplication and nil hub fallback.

@@ -11,6 +11,7 @@ import (
 	"hash/fnv"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	goredis "github.com/redis/go-redis/v9"
@@ -135,7 +136,8 @@ func (h *Hub) userEventKey(kind, userID string) string {
 
 // Hub publishes durable and ephemeral user events, presence updates, and org broadcasts over Redis.
 type Hub struct {
-	rdb goredis.UniversalClient
+	rdb             goredis.UniversalClient
+	idleBypassUntil atomic.Int64
 }
 
 // NewHub constructs an event Hub backed by rdb, returning nil when rdb is nil.

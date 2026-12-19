@@ -222,6 +222,7 @@ func (s *Service) CreateImmediateMeeting(ctx context.Context, req *dto.CreateImm
 			return cErr
 		}
 		var rErr error
+		s.clearUserInMeetingIdle(ctx, creatorUserID)
 		_, token, liveURL, rErr = s.rtc.CreateRoom(ctx, meetingID, creatorUserID, roomMeta, buildParticipantMetaData(creatorUser))
 		if rErr != nil {
 			_ = s.meetings.Delete(context.WithoutCancel(ctx), meetingID)
@@ -270,6 +271,9 @@ func (s *Service) JoinMeeting(ctx context.Context, req *dto.JoinMeetingReq) (*dt
 	if err != nil {
 		return nil, err
 	}
+	initialStatus := info.Status
+	initialScheduledTime := info.ScheduledTime
+	initialRepeatTimes := info.RepeatTimes
 	if info.Status == model.MeetingStatusCompleted {
 		return nil, errs.ErrMeetingAlreadyCompleted.WrapMsg("meeting has already completed")
 	}
@@ -299,6 +303,11 @@ func (s *Service) JoinMeeting(ctx context.Context, req *dto.JoinMeetingReq) (*dt
 		info = curInfo
 		if info.Status == model.MeetingStatusCompleted {
 			return errs.ErrMeetingAlreadyCompleted.WrapMsg("meeting has already completed")
+		}
+		if isRecurringMeeting(info) && (info.ScheduledTime != initialScheduledTime ||
+			info.RepeatTimes != initialRepeatTimes ||
+			(initialStatus == model.MeetingStatusInProgress && info.Status == model.MeetingStatusScheduled)) {
+			return errs.ErrMeetingAlreadyCompleted.WrapMsg("meeting occurrence has already ended")
 		}
 		if info.Password != "" && req.Password != info.Password {
 			return errs.ErrMeetingPasswordNotMatch.WrapMsg("incorrect meeting password")
@@ -340,6 +349,7 @@ func (s *Service) JoinMeeting(ctx context.Context, req *dto.JoinMeetingReq) (*dt
 				}
 			}
 
+			s.clearUserInMeetingIdle(ctx, userID)
 			token, liveURL, err = s.rtc.GetJoinToken(ctx, meetingID, userID, participantMeta, false)
 			if err != nil {
 				return err
@@ -393,6 +403,7 @@ func (s *Service) JoinMeeting(ctx context.Context, req *dto.JoinMeetingReq) (*dt
 			},
 		}
 
+		s.clearUserInMeetingIdle(ctx, userID)
 		_, token, liveURL, err = s.rtc.CreateRoom(ctx, meetingID, userID, roomMeta, participantMeta)
 		if err != nil {
 			return err
@@ -523,25 +534,25 @@ func meetingDetailsEqual(a, b *dto.MeetingInfoSetting) bool {
 	return string(ab) == string(bb)
 }
 
-func (s *Service) syncUpdatedRoomMetadata(ctx context.Context, meetingID string, target *dto.MeetingMetadata) error {
+func (s *Service) syncUpdatedRoomMetadata(ctx context.Context, meetingID string, target *dto.MeetingMetadata) (bool, error) {
 	if target == nil || s.rtc == nil {
-		return nil
+		return false, nil
 	}
 	var lastErr error
 	var lastReadBackErr error
 	for attempt := 0; attempt < 2; attempt++ {
 		lastErr = s.rtc.UpdateMetadata(ctx, target)
 		if lastErr == nil || isNotFoundError(lastErr) {
-			return nil
+			return false, nil
 		}
 		rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		remote, rbErr := s.rtc.GetRoomData(rbCtx, meetingID)
 		cancel()
 		if rbErr == nil && remote != nil && meetingDetailsEqual(remote.Detail, target.Detail) {
-			return nil
+			return false, nil
 		}
 		if isNotFoundError(rbErr) {
-			return nil
+			return false, nil
 		}
 		lastReadBackErr = rbErr
 		if attempt == 0 {
@@ -556,8 +567,9 @@ func (s *Service) syncUpdatedRoomMetadata(ctx context.Context, meetingID string,
 						zap.String("meetingID", meetingID),
 						zap.Bool("sync_uncertain", true),
 					)
+					return true, ctx.Err()
 				}
-				return ctx.Err()
+				return false, ctx.Err()
 			case <-timer.C:
 			}
 		}
@@ -569,8 +581,9 @@ func (s *Service) syncUpdatedRoomMetadata(ctx context.Context, meetingID string,
 			zap.String("meetingID", meetingID),
 			zap.Bool("sync_uncertain", true),
 		)
+		return true, lastErr
 	}
-	return lastErr
+	return false, lastErr
 }
 
 func (s *Service) updateRoomMetadataWithRetry(ctx context.Context, meta *dto.MeetingMetadata) error {
@@ -780,7 +793,15 @@ func (s *Service) UpdateMeeting(ctx context.Context, req *dto.UpdateMeetingReq) 
 		}
 
 		if updatedMeta != nil {
-			if uErr := s.syncUpdatedRoomMetadata(ctx, meetingID, updatedMeta); uErr != nil {
+			if uncertain, uErr := s.syncUpdatedRoomMetadata(ctx, meetingID, updatedMeta); uErr != nil {
+				if uncertain {
+					s.markMeetingMetaDirty(ctx, meetingID)
+					logger.FromContext(ctx, s.log).Warn("meeting metadata sync uncertain; keeping DB update and queuing patrol reconciliation",
+						zap.Error(uErr),
+						zap.String("meetingID", meetingID),
+					)
+					return errs.WrapMsg(uErr, "sync meeting room metadata uncertain")
+				}
 				if len(rollbackFields) > 0 {
 					if rbErr := s.meetings.Update(context.WithoutCancel(ctx), meetingID, rollbackFields); rbErr != nil {
 						logger.FromContext(ctx, s.log).Error("rollback meeting DB fields after metadata sync failure failed",
@@ -791,6 +812,7 @@ func (s *Service) UpdateMeeting(ctx context.Context, req *dto.UpdateMeetingReq) 
 				}
 				return errs.WrapMsg(uErr, "sync meeting room metadata failed")
 			}
+			s.clearMeetingMetaDirty(ctx, meetingID)
 		}
 		return nil
 	}); err != nil {
@@ -1037,12 +1059,33 @@ func (s *Service) EndMeeting(ctx context.Context, req *dto.EndMeetingReq) (*dto.
 		if err != nil {
 			return err
 		}
-		metaData, _, metaErr := s.loadRoomMetadataIfExists(ctx, meetingID)
+		metaData, roomExists, metaErr := s.loadRoomMetadataIfExists(ctx, meetingID)
 		if metaErr != nil {
 			return metaErr
 		}
 		if !isCreatorHostOrCoHost(metaData, info, userID) {
 			return errs.ErrMeetingAuthCheck.WrapMsg("only creator, host, or co-host can end meeting")
+		}
+		if req.EndType.Value == dto.MeetingEndNormal {
+			if info.Status == model.MeetingStatusCompleted {
+				if roomExists && s.rtc != nil {
+					if err := s.rtc.CloseRoom(ctx, meetingID); err != nil && !isNotFoundError(err) {
+						return err
+					}
+				}
+				if s.rdb != nil {
+					_ = s.rdb.Del(ctx, rediskeys.MeetingSoloSinceKey(meetingID)).Err()
+				}
+				s.clearMeetingMetaDirty(ctx, meetingID)
+				return nil
+			}
+			if isRecurringMeeting(info) && info.Status == model.MeetingStatusScheduled && !roomExists {
+				if s.rdb != nil {
+					_ = s.rdb.Del(ctx, rediskeys.MeetingSoloSinceKey(meetingID)).Err()
+				}
+				s.clearMeetingMetaDirty(ctx, meetingID)
+				return nil
+			}
 		}
 
 		usersToClear := make(map[string]struct{})
@@ -1073,12 +1116,13 @@ func (s *Service) EndMeeting(ctx context.Context, req *dto.EndMeetingReq) (*dto.
 			}
 		}
 		for uid := range usersToClear {
-			s.clearUserInMeeting(ctx, uid, meetingID)
+			s.clearUserInMeetingAndMarkIdle(ctx, uid, meetingID)
 			s.clearParticipantSession(ctx, meetingID, uid)
 		}
 		if s.rdb != nil {
 			_ = s.rdb.Del(ctx, rediskeys.MeetingSoloSinceKey(meetingID)).Err()
 		}
+		s.clearMeetingMetaDirty(ctx, meetingID)
 
 		if req.EndType.Value == dto.MeetingEndCancel {
 			return s.meetings.Delete(ctx, meetingID)
@@ -1724,14 +1768,19 @@ func (s *Service) CleanPreviousMeetings(ctx context.Context, req *dto.CleanPrevi
 	return nil
 }
 
-func nextRecurringScheduledTime(info *model.MeetingInfo, now time.Time) (nextUnix int64, nextRepeatTimes int32, hasNext bool) {
+func isRecurringMeeting(info *model.MeetingInfo) bool {
 	if info == nil {
+		return false
+	}
+	rt := strings.TrimSpace(info.RepeatType)
+	return rt != "" && !strings.EqualFold(rt, "None")
+}
+
+func nextRecurringScheduledTime(info *model.MeetingInfo, now time.Time) (nextUnix int64, nextRepeatTimes int32, hasNext bool) {
+	if !isRecurringMeeting(info) {
 		return 0, 0, false
 	}
 	repeatType := strings.TrimSpace(info.RepeatType)
-	if repeatType == "" || strings.EqualFold(repeatType, "None") {
-		return 0, 0, false
-	}
 	if info.EndDate <= 0 && info.RepeatTimes <= 0 {
 		return 0, 0, false
 	}

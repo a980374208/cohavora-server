@@ -15,6 +15,7 @@ const (
 	meetingMetaLockKeyPrefix       = "om:meeting:meta_lock:"
 	meetingPatrolLockKey           = "om:meeting:patrol_lock"
 	meetingSoloSinceKeyPrefix      = "om:meeting:solo_since:"
+	meetingMetaDirtyKeyPrefix      = "om:meeting:meta_dirty:"
 	meetingPartSessionKeyPrefix    = "om:meeting:participant_session:"
 	meetingAgentLockKeyPrefix      = "meeting:agent:lock:"
 	meetingAgentPendingKeyPrefix   = "meeting:agent:pending:"
@@ -71,6 +72,11 @@ func MeetingPatrolLockKey() string {
 // MeetingSoloSinceKey returns the solo-participant grace timer key for direct_call rooms.
 func MeetingSoloSinceKey(meetingID string) string {
 	return meetingSoloSinceKeyPrefix + meetingID
+}
+
+// MeetingMetaDirtyKey marks a room whose LiveKit metadata sync outcome was uncertain and needs patrol reconciliation.
+func MeetingMetaDirtyKey(meetingID string) string {
+	return meetingMetaDirtyKeyPrefix + meetingID
 }
 
 // MeetingParticipantSessionKey returns the Redis key binding a room participant to an auth sessionID.
