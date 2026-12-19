@@ -1,0 +1,573 @@
+// Copyright 2026 Cohavora Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+package meeting
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"hash/fnv"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	goredis "github.com/redis/go-redis/v9"
+	"go.uber.org/zap"
+
+	"github.com/a980374208/cohavora-server/internal/dto"
+	"github.com/a980374208/cohavora-server/internal/events"
+	"github.com/a980374208/cohavora-server/internal/infra/livekit"
+	"github.com/a980374208/cohavora-server/internal/pkg/errs"
+	"github.com/a980374208/cohavora-server/internal/pkg/logger"
+	"github.com/a980374208/cohavora-server/internal/pkg/metrics"
+	"github.com/a980374208/cohavora-server/internal/repo"
+	"github.com/a980374208/cohavora-server/internal/repo/model"
+	rediskeys "github.com/a980374208/cohavora-server/internal/repo/redis"
+)
+
+const (
+	participantSessionTTL   = 24 * time.Hour
+	defaultPatrolInterval   = 60 * time.Second
+	patrolLockTTL           = 50 * time.Second
+	patrolListRoomsTimeout  = 10 * time.Second
+	patrolRoomRPCTimeout    = 5 * time.Second
+	roomMetaLockTTL         = 15 * time.Second
+	roomMetaLockWaitTimeout = 8 * time.Second
+	roomLockShardCount      = 64
+	directCallSoloGrace     = 120 * time.Second
+	directCallSoloKeyTTL    = 10 * time.Minute
+)
+
+// InviteCoordinator manages meeting invitations, booked invitees, and push token cleanup.
+type InviteCoordinator interface {
+	CancelPendingMeetingInvite(ctx context.Context, meetingID, userID string) error
+	SetMeetingInvitees(ctx context.Context, req *dto.SetMeetingInviteesReq) (*dto.SetMeetingInviteesResp, error)
+	GetMeetingInviteesBatch(ctx context.Context, req *dto.GetMeetingInviteesBatchReq) (*dto.GetMeetingInviteesBatchResp, error)
+	ClearUserPushTokens(ctx context.Context, userID string)
+	ClearUserDevicePushTokens(ctx context.Context, userID string, deviceIDs []string)
+}
+
+// Options configures a meeting Service instance.
+type Options struct {
+	Meetings           repo.MeetingStore
+	Users              repo.UserStore
+	RTC                livekit.MeetingRTC
+	Admission          livekit.RevocableAdmission
+	Redis              goredis.UniversalClient
+	EventHub           *events.Hub
+	Invites            InviteCoordinator
+	TargetSessionIDsFn func(context.Context) []string
+	TargetDeviceIDsFn  func(context.Context) []string
+	Metrics            *metrics.Registry
+	Logger             *zap.Logger
+	PatrolInterval     time.Duration
+}
+
+// Service implements meeting lifecycle, room admission, media moderation, and patrol operations.
+type Service struct {
+	meetings           repo.MeetingStore
+	users              repo.UserStore
+	rtc                livekit.MeetingRTC
+	admission          livekit.RevocableAdmission
+	rdb                goredis.UniversalClient
+	eventHub           *events.Hub
+	invites            InviteCoordinator
+	targetSessionIDsFn func(context.Context) []string
+	targetDeviceIDsFn  func(context.Context) []string
+	metrics            *metrics.Registry
+	log                *zap.Logger
+	catalog            *CatalogService
+	patrolInterval     time.Duration
+
+	soloMu    sync.Mutex
+	soloSince map[string]int64
+	patrolMu  sync.Mutex
+	roomLocks [roomLockShardCount]sync.Mutex
+}
+
+// NewService constructs a meeting Service from opts.
+func NewService(opts Options) *Service {
+	log := opts.Logger
+	if log == nil {
+		log = zap.NewNop()
+	}
+	eventHub := opts.EventHub
+	if eventHub == nil && opts.Redis != nil {
+		eventHub = events.NewHub(opts.Redis)
+	}
+	admission := opts.Admission
+	if admission == nil && opts.RTC != nil {
+		if rev, ok := opts.RTC.(livekit.RevocableAdmission); ok {
+			admission = rev
+		}
+	}
+	patrolInterval := opts.PatrolInterval
+	if patrolInterval <= 0 {
+		patrolInterval = defaultPatrolInterval
+	}
+	return &Service{
+		meetings:           opts.Meetings,
+		users:              opts.Users,
+		rtc:                opts.RTC,
+		admission:          admission,
+		rdb:                opts.Redis,
+		eventHub:           eventHub,
+		invites:            opts.Invites,
+		targetSessionIDsFn: opts.TargetSessionIDsFn,
+		targetDeviceIDsFn:  opts.TargetDeviceIDsFn,
+		metrics:            opts.Metrics,
+		log:                log,
+		catalog:            NewCatalogService(opts.Meetings, opts.Users, opts.RTC, log),
+		patrolInterval:     patrolInterval,
+		soloSince:          make(map[string]int64),
+	}
+}
+
+func (s *Service) ensureMeetings() error {
+	if s == nil || s.meetings == nil {
+		return errs.ErrInternalServer.WrapMsg("meeting store unavailable")
+	}
+	return nil
+}
+
+func (s *Service) ensureRTC() error {
+	if s == nil || s.rtc == nil {
+		return errs.ErrInternalServer.WrapMsg("livekit rtc client unavailable")
+	}
+	return nil
+}
+
+func roomLockShardIndex(meetingID string) uint32 {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(meetingID))
+	return h.Sum32() % roomLockShardCount
+}
+
+// withRoomLock serializes read-modify-write mutations to a room's LiveKit MeetingMetadata
+// across both local goroutines and peer stateless monolith instances.
+func (s *Service) withRoomLock(ctx context.Context, meetingID string, fn func() error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	meetingID = strings.TrimSpace(meetingID)
+	if meetingID == "" {
+		return fn()
+	}
+
+	localMu := &s.roomLocks[roomLockShardIndex(meetingID)]
+	localMu.Lock()
+	defer localMu.Unlock()
+
+	if s.rdb != nil {
+		lockCtx, cancel := context.WithTimeout(ctx, roomMetaLockWaitTimeout)
+		release, err := rediskeys.AcquireDistributedLock(
+			lockCtx,
+			s.rdb,
+			rediskeys.MeetingMetaLockKey(meetingID),
+			roomMetaLockTTL,
+			15*time.Millisecond,
+		)
+		cancel()
+		if err != nil {
+			return errs.WrapMsg(err, "acquire meeting room metadata lock failed")
+		}
+		defer release()
+	}
+	return fn()
+}
+
+func isNotFoundError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, errs.ErrRecordNotFound) || errs.IsCode(err, errs.RecordNotFoundError) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "room does not exist") ||
+		strings.Contains(lower, "participant does not exist") ||
+		strings.Contains(lower, "track not found") ||
+		strings.Contains(lower, "track is not found") ||
+		strings.Contains(lower, "room not found") ||
+		strings.Contains(lower, "participant not found")
+}
+
+func isAgentIdentity(identity string) bool {
+	return strings.HasPrefix(strings.TrimSpace(identity), livekit.AgentIdentityPrefix)
+}
+
+func filterNonAgentIdentities(ids []string) []string {
+	out := make([]string, 0, len(ids))
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" || isAgentIdentity(id) {
+			continue
+		}
+		out = append(out, id)
+	}
+	return out
+}
+
+func cleanNonEmpty(values []string) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(values))
+	out := make([]string, 0, len(values))
+	for _, v := range values {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			continue
+		}
+		if _, dup := seen[v]; dup {
+			continue
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	return out
+}
+
+func cleanInvitees(values []string, creatorUserID string) []string {
+	seen := make(map[string]struct{}, len(values))
+	out := make([]string, 0, len(values))
+	for _, v := range values {
+		v = strings.TrimSpace(v)
+		if v == "" || v == creatorUserID {
+			continue
+		}
+		if _, dup := seen[v]; dup {
+			continue
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	return out
+}
+
+func (s *Service) checkUserNotInOtherRoom(ctx context.Context, userID, excludeMeetingID string) error {
+	if isAgentIdentity(userID) {
+		return nil
+	}
+	if s.rtc == nil {
+		if s.eventHub != nil {
+			cachedRoomID, err := s.eventHub.GetUserInMeeting(ctx, userID)
+			if err == nil && cachedRoomID != "" && cachedRoomID != excludeMeetingID {
+				return errs.ErrMeetingUserLimit.WrapMsg("user is already active in another meeting")
+			}
+		}
+		return nil
+	}
+
+	if s.eventHub != nil {
+		cachedRoomID, err := s.eventHub.GetUserInMeeting(ctx, userID)
+		if err == nil {
+			if cachedRoomID == "" || cachedRoomID == excludeMeetingID {
+				return nil
+			}
+			pIDs, pErr := s.rtc.GetParticipantUserIDs(ctx, cachedRoomID)
+			if pErr != nil {
+				if !isNotFoundError(pErr) {
+					return errs.WrapMsg(pErr, "verify user meeting presence failed")
+				}
+				_ = s.eventHub.ClearUserInMeeting(ctx, userID, cachedRoomID)
+			} else if slices.Contains(filterNonAgentIdentities(pIDs), userID) {
+				return errs.ErrMeetingUserLimit.WrapMsg("user is already active in another meeting")
+			} else {
+				_ = s.eventHub.ClearUserInMeeting(ctx, userID, cachedRoomID)
+			}
+		} else {
+			logger.FromContext(ctx, s.log).Warn("get user meeting presence failed; running room scan recovery",
+				zap.Error(err),
+				zap.String("userID", userID),
+			)
+		}
+	}
+
+	rooms, err := s.rtc.GetAllRooms(ctx)
+	if err != nil {
+		return errs.WrapMsg(err, "list active livekit rooms failed")
+	}
+	for _, room := range rooms {
+		if room == nil || room.GetName() == "" || room.GetName() == excludeMeetingID {
+			continue
+		}
+		if room.GetNumParticipants() == 0 {
+			continue
+		}
+		pIDs, pErr := s.rtc.GetParticipantUserIDs(ctx, room.GetName())
+		if pErr != nil {
+			if isNotFoundError(pErr) {
+				continue
+			}
+			return errs.WrapMsg(pErr, "list room participants failed")
+		}
+		if slices.Contains(filterNonAgentIdentities(pIDs), userID) {
+			s.setUserInMeeting(ctx, userID, room.GetName())
+			return errs.ErrMeetingUserLimit.WrapMsg("user is already active in another meeting")
+		}
+	}
+	return nil
+}
+
+func (s *Service) bindParticipantSession(ctx context.Context, meetingID, userID, sessionID string) {
+	if s == nil || s.rdb == nil || meetingID == "" || userID == "" {
+		return
+	}
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return
+	}
+	if err := s.rdb.Set(ctx, rediskeys.MeetingParticipantSessionKey(meetingID, userID), sessionID, participantSessionTTL).Err(); err != nil {
+		logger.FromContext(ctx, s.log).Warn("bind participant session failed",
+			zap.Error(err),
+			zap.String("meetingID", meetingID),
+			zap.String("userID", userID),
+		)
+	}
+}
+
+func (s *Service) getParticipantSession(ctx context.Context, meetingID, userID string) (string, error) {
+	if s == nil || s.rdb == nil || meetingID == "" || userID == "" {
+		return "", nil
+	}
+	val, err := s.rdb.Get(ctx, rediskeys.MeetingParticipantSessionKey(meetingID, userID)).Result()
+	if errors.Is(err, goredis.Nil) {
+		return "", nil
+	}
+	return strings.TrimSpace(val), err
+}
+
+func (s *Service) clearParticipantSession(ctx context.Context, meetingID, userID string) {
+	if s == nil || s.rdb == nil || meetingID == "" || userID == "" {
+		return
+	}
+	if err := s.rdb.Del(ctx, rediskeys.MeetingParticipantSessionKey(meetingID, userID)).Err(); err != nil {
+		logger.FromContext(ctx, s.log).Warn("clear participant session failed",
+			zap.Error(err),
+			zap.String("meetingID", meetingID),
+			zap.String("userID", userID),
+		)
+	}
+}
+
+func (s *Service) setUserInMeeting(ctx context.Context, userID, meetingID string) {
+	if s == nil || s.eventHub == nil || userID == "" || meetingID == "" {
+		return
+	}
+	if err := s.eventHub.SetUserInMeeting(ctx, userID, meetingID); err != nil {
+		logger.FromContext(ctx, s.log).Warn("set user in-meeting presence failed",
+			zap.Error(err),
+			zap.String("meetingID", meetingID),
+			zap.String("userID", userID),
+		)
+	}
+}
+
+func (s *Service) clearUserInMeeting(ctx context.Context, userID, meetingID string) {
+	if s == nil || s.eventHub == nil || userID == "" {
+		return
+	}
+	if err := s.eventHub.ClearUserInMeeting(ctx, userID, meetingID); err != nil {
+		logger.FromContext(ctx, s.log).Warn("clear user in-meeting presence failed",
+			zap.Error(err),
+			zap.String("meetingID", meetingID),
+			zap.String("userID", userID),
+		)
+	}
+}
+
+func (s *Service) lookupUsersMap(ctx context.Context, userIDs []string) (map[string]*model.User, error) {
+	cleanIDs := cleanNonEmpty(userIDs)
+	if s == nil || s.users == nil || len(cleanIDs) == 0 {
+		return nil, nil
+	}
+	users, err := s.users.FindByUserIDs(ctx, cleanIDs)
+	if err != nil {
+		return nil, errs.WrapMsg(err, "lookup users failed")
+	}
+	out := make(map[string]*model.User, len(users))
+	for _, u := range users {
+		if u != nil && u.UserID != "" {
+			out[u.UserID] = u
+		}
+	}
+	return out, nil
+}
+
+func (s *Service) lookupSingleUser(ctx context.Context, userID string) (*model.User, error) {
+	if s == nil || s.users == nil {
+		return &model.User{UserID: userID}, nil
+	}
+	m, err := s.lookupUsersMap(ctx, []string{userID})
+	if err != nil {
+		return nil, err
+	}
+	u := m[userID]
+	if u == nil {
+		return nil, errs.ErrRecordNotFound.WrapMsg("user not found", "userID", userID)
+	}
+	return u, nil
+}
+
+func buildParticipantMetaData(u *model.User) *dto.ParticipantMetaData {
+	if u == nil {
+		return nil
+	}
+	return &dto.ParticipantMetaData{
+		UserInfo: &dto.UserInfo{
+			UserID:   u.UserID,
+			Nickname: u.Nickname,
+			Account:  u.Account,
+			FaceURL:  u.AvatarURL,
+		},
+	}
+}
+
+func sanitizeDetailForRoomMetadata(detail *dto.MeetingInfoSetting) *dto.MeetingInfoSetting {
+	if detail == nil {
+		return nil
+	}
+	cp := *detail
+	cp.E2EERequired = cloneBoolPtr(detail.E2EERequired)
+	if detail.InviteeUserIDs != nil {
+		cp.InviteeUserIDs = append([]string(nil), detail.InviteeUserIDs...)
+	}
+	if detail.Setting != nil {
+		s := *detail.Setting
+		cp.Setting = &s
+	}
+	if detail.RepeatInfo != nil {
+		r := *detail.RepeatInfo
+		if detail.RepeatInfo.RepeatDaysOfWeek != nil {
+			r.RepeatDaysOfWeek = append([]int32(nil), detail.RepeatInfo.RepeatDaysOfWeek...)
+		}
+		cp.RepeatInfo = &r
+	}
+	if detail.Info != nil {
+		infoCopy := *detail.Info
+		if detail.Info.SystemGenerated != nil {
+			sys := *detail.Info.SystemGenerated
+			infoCopy.SystemGenerated = &sys
+		}
+		if detail.Info.CreatorDefinedMeeting != nil {
+			cd := *detail.Info.CreatorDefinedMeeting
+			// Room metadata must never expose the meeting join password.
+			cd.Password = ""
+			if detail.Info.CreatorDefinedMeeting.CoHostUserID != nil {
+				cd.CoHostUserID = append([]string(nil), detail.Info.CreatorDefinedMeeting.CoHostUserID...)
+			}
+			infoCopy.CreatorDefinedMeeting = &cd
+		}
+		cp.Info = &infoCopy
+	}
+	return &cp
+}
+
+func parseStoredSetting(raw string) (*dto.MeetingSetting, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	if !strings.HasPrefix(trimmed, "{") {
+		return nil, errs.WrapMsg(errs.ErrArgs, "invalid stored meeting settings JSON")
+	}
+	setting := &dto.MeetingSetting{}
+	if err := json.Unmarshal([]byte(trimmed), setting); err != nil {
+		return nil, errs.WrapMsg(err, "unmarshal stored meeting settings")
+	}
+	return setting, nil
+}
+
+func marshalSettingOrDefault(setting *dto.MeetingSetting) (string, error) {
+	if setting == nil {
+		setting = &dto.MeetingSetting{}
+	}
+	raw, err := json.Marshal(setting)
+	if err != nil {
+		return "", errs.WrapMsg(err, "marshal meeting settings")
+	}
+	return string(raw), nil
+}
+
+func resolveMeetingSetting(meta *dto.MeetingMetadata, dbInfo *model.MeetingInfo) *dto.MeetingSetting {
+	if meta != nil && meta.Detail != nil && meta.Detail.Setting != nil {
+		return meta.Detail.Setting
+	}
+	if dbInfo != nil {
+		if parsed, err := parseStoredSetting(dbInfo.Setting); err == nil {
+			return parsed
+		}
+	}
+	return nil
+}
+
+func roomEntryDefaults(meta *dto.MeetingMetadata, dbInfo *model.MeetingInfo) (camEntry, micEntry bool) {
+	setting := resolveMeetingSetting(meta, dbInfo)
+	if setting == nil {
+		return true, true
+	}
+	return !setting.DisableCameraOnJoin, !setting.DisableMicrophoneOnJoin
+}
+
+func roomParticipantMediaPermissions(meta *dto.MeetingMetadata, dbInfo *model.MeetingInfo) (canEnableCam, canUnmuteMic bool) {
+	setting := resolveMeetingSetting(meta, dbInfo)
+	if setting == nil {
+		return true, true
+	}
+	return setting.CanParticipantsEnableCamera, setting.CanParticipantsUnmuteMicrophone
+}
+
+func findPersonalData(meta *dto.MeetingMetadata, userID string) *dto.PersonalData {
+	if meta == nil || userID == "" {
+		return nil
+	}
+	for _, pd := range meta.PersonalData {
+		if pd != nil && pd.UserID == userID {
+			return pd
+		}
+	}
+	return nil
+}
+
+// upsertPersonalSetting updates only non-nil cam/mic tracks on userID's PersonalData entry.
+func upsertPersonalSetting(meta *dto.MeetingMetadata, userID string, cam, mic *dto.FlexBool, defaultCam, defaultMic bool) bool {
+	if meta == nil || userID == "" {
+		return false
+	}
+	pd := findPersonalData(meta, userID)
+	created := false
+	if pd == nil {
+		pd = &dto.PersonalData{
+			UserID: userID,
+			PersonalSetting: &dto.PersonalMeetingSetting{
+				CameraOnEntry:     defaultCam,
+				MicrophoneOnEntry: defaultMic,
+			},
+		}
+		meta.PersonalData = append(meta.PersonalData, pd)
+		created = true
+	} else if pd.PersonalSetting == nil {
+		pd.PersonalSetting = &dto.PersonalMeetingSetting{
+			CameraOnEntry:     defaultCam,
+			MicrophoneOnEntry: defaultMic,
+		}
+		created = true
+	}
+
+	changed := created
+	if cam != nil && pd.PersonalSetting.CameraOnEntry != cam.Value {
+		pd.PersonalSetting.CameraOnEntry = cam.Value
+		changed = true
+	}
+	if mic != nil && pd.PersonalSetting.MicrophoneOnEntry != mic.Value {
+		pd.PersonalSetting.MicrophoneOnEntry = mic.Value
+		changed = true
+	}
+	return changed
+}

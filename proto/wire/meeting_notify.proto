@@ -1,0 +1,51 @@
+// Copyright 2026 Cohavora Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+syntax = "proto3";
+
+package cohavora.wire.meeting;
+
+option go_package = "github.com/a980374208/cohavora-server/internal/wire/meetingnotify;meetingnotify";
+
+message BoolValue {
+  bool value = 1;
+}
+
+enum KickOffReason {
+  DuplicatedLogin = 0;
+  Offline = 1;
+  Logout = 2;
+}
+
+message NotifyMeetingData {
+  string operatorUserID = 1;
+  oneof messageType {
+    StreamOperateData streamOperateData = 2;
+    MeetingHostData meetingHostData = 3;
+    KickOffMeetingData kickOffMeetingData = 4;
+  }
+}
+
+message StreamOperateData {
+  repeated UserOperationData operation = 1;
+}
+
+message UserOperationData {
+  string userID = 1;
+  BoolValue cameraOnEntry = 2;
+  BoolValue microphoneOnEntry = 3;
+}
+
+message MeetingHostData {
+  // Field 1 is intentionally skipped to preserve wire compatibility.
+  string operatorNickname = 2;
+  string userID = 3;
+  string hostType = 4;
+}
+
+message KickOffMeetingData {
+  string userID = 1;
+  string nickname = 2;
+  optional KickOffReason reasonCode = 3;
+  string reason = 4;
+}

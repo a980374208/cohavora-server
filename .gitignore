@@ -1,0 +1,16 @@
+bin/
+out/
+logs/
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+*.log
+config/server.yml
+.env
+.env.*
+__pycache__/
+.pytest_cache/
+.cache/

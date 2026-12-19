@@ -1,0 +1,134 @@
+# SPDX-License-Identifier: Apache-2.0
+# Cohavora unified server configuration template.
+# Secrets are intentionally left blank; provide them via a local private YAML
+# file or COHAVORA_* / OPENMEETING_ORG_FOUNDERS environment variables.
+
+server:
+  public:
+    listenIP: "0.0.0.0"
+    port: 11102
+    trustedProxies: []
+  admin:
+    listenIP: "0.0.0.0"
+    port: 11022
+    trustedProxies: []
+    # Server-designated organization founders (account or userID).
+    # Can also be supplemented via OPENMEETING_ORG_FOUNDERS (comma-separated).
+    orgFounders: []
+    # Allow unauthenticated POST /admin/user/register (override via COHAVORA_ALLOW_PUBLIC_REGISTER=false).
+    allowPublicRegister: true
+  metrics:
+    enable: true
+    listenIP: "0.0.0.0"
+    port: 21100
+
+auth:
+  publicToken:
+    # Override via COHAVORA_PUBLIC_TOKEN_SECRET (>= 32 bytes).
+    secret: ""
+    previousSecrets: []
+    expire: 1
+    accessExpireSeconds: 7200
+    refreshExpireDays: 30
+    maxSessionLifetimeDays: 180
+    refreshGraceSeconds: 60
+    accessVersionGraceSeconds: 30
+    maxActiveSessions:
+      desktop: 1
+      mobile: 1
+      web: 2
+  adminToken:
+    # Override via COHAVORA_ADMIN_TOKEN_SECRET (>= 32 bytes).
+    secret: ""
+    previousSecrets: []
+    expire: 1
+    accessExpireSeconds: 7200
+    refreshExpireDays: 30
+    maxSessionLifetimeDays: 180
+    refreshGraceSeconds: 60
+    accessVersionGraceSeconds: 30
+    maxActiveSessions:
+      desktop: 1
+      mobile: 1
+      web: 2
+
+mongo:
+  # Override via COHAVORA_MONGO_URI when using a full connection string.
+  uri: ""
+  address:
+    - "localhost:37017"
+  database: "openmeeting_v1"
+  username: ""
+  password: ""
+  maxPoolSize: 100
+  maxRetry: 10
+
+redis:
+  # Override via COHAVORA_REDIS_ADDR (comma-separated).
+  address:
+    - "localhost:16379"
+  username: ""
+  # Override via COHAVORA_REDIS_PASSWORD.
+  password: ""
+  enablePipeline: false
+  clusterMode: false
+  db: 0
+  maxRetry: 10
+
+livekit:
+  # Override via COHAVORA_LIVEKIT_URL (comma-separated) and COHAVORA_LIVEKIT_INNER_URL.
+  url:
+    - "ws://127.0.0.1:17880"
+  innerURL: "http://127.0.0.1:17883"
+  signalListen: ":17880"
+  signalVersions:
+    - "v0"
+    - "v1"
+  # Override via COHAVORA_LIVEKIT_API_KEY and COHAVORA_LIVEKIT_API_SECRET.
+  apiKey: ""
+  apiSecret: ""
+  joinTokenExpireSeconds: 21600
+  emptyTimeoutSeconds: 300
+
+push:
+  enable: false
+  timeoutSec: 5
+  mipush:
+    enable: false
+    appSecret: ""
+    packageName: ""
+    endpoint: "https://api.xmpush.xiaomi.com/v3/message/regid"
+    channelID: "cohavora_incoming_calls"
+  fcm:
+    enable: false
+    projectID: ""
+    serviceAccountFile: ""
+    serviceAccountJSON: ""
+    tokenURI: "https://oauth2.googleapis.com/token"
+    endpointBase: "https://fcm.googleapis.com"
+  webhook:
+    enable: false
+    url: ""
+    secret: ""
+  hms:
+    enable: false
+  oppo:
+    enable: false
+  vivo:
+    enable: false
+  honor:
+    enable: false
+  apnsVoip:
+    enable: false
+  ohosPush:
+    enable: false
+
+log:
+  storageLocation: "./logs/"
+  rotationTime: 24
+  remainRotationCount: 7
+  remainLogLevel: 4
+  isStdout: true
+  isJson: false
+  isSimplify: true
+  withStack: false

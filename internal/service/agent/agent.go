@@ -1,0 +1,532 @@
+// Copyright 2026 Cohavora Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+// Package agent implements AI room agent token issuance and status inspection.
+package agent
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	lklivekit "github.com/livekit/protocol/livekit"
+	goredis "github.com/redis/go-redis/v9"
+	"go.uber.org/zap"
+
+	"github.com/a980374208/cohavora-server/internal/dto"
+	"github.com/a980374208/cohavora-server/internal/pkg/errs"
+	"github.com/a980374208/cohavora-server/internal/pkg/logger"
+	"github.com/a980374208/cohavora-server/internal/pkg/reqctx"
+	"github.com/a980374208/cohavora-server/internal/repo/model"
+)
+
+const (
+	// AgentIdentityPrefix identifies LiveKit AI agent participant identities.
+	AgentIdentityPrefix = "lk-agent-"
+
+	agentClaimLockTTL    = 5 * time.Second
+	agentPendingClaimTTL = 6 * time.Second
+	agentTokenTTLSeconds = 15 * 60
+)
+
+var luaReleaseAgentLock = goredis.NewScript(`
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+    return redis.call("DEL", KEYS[1])
+end
+return 0
+`)
+
+// MeetingStore provides meeting metadata lookups needed for agent authorization.
+type MeetingStore interface {
+	TakeWithError(ctx context.Context, meetingID string) (*model.MeetingInfo, error)
+}
+
+// UserStore resolves display names for authenticated callers requesting an agent.
+type UserStore interface {
+	FindByUserIDs(ctx context.Context, userIDs []string) ([]*model.User, error)
+}
+
+// AgentTokenOptions mirrors LiveKit agent token signing parameters without importing infra/livekit.
+type AgentTokenOptions struct {
+	RoomID         string
+	AgentIdentity  string
+	DisplayName    string
+	OwnerUserID    string
+	Role           string
+	SourceLanguage string
+	TargetLanguage string
+	TTLSeconds     int64
+}
+
+// OnlineAgentInfo describes an active AI agent participant inside a LiveKit room.
+type OnlineAgentInfo struct {
+	Identity       string
+	Name           string
+	OwnerUserID    string
+	Role           string
+	State          string
+	TargetLanguage string
+}
+
+// AgentRTC defines the narrow LiveKit room operations required by the agent service.
+type AgentRTC interface {
+	RoomExists(ctx context.Context, roomID string) (string, error)
+	GetRoom(ctx context.Context, roomID string) (*lklivekit.Room, error)
+	ListParticipants(ctx context.Context, roomID string) ([]*lklivekit.ParticipantInfo, error)
+	ListOnlineAgents(ctx context.Context, roomID string) ([]OnlineAgentInfo, error)
+	GetAgentJoinToken(ctx context.Context, opts AgentTokenOptions) (token string, liveURL string, expiresAt int64, err error)
+	RemoveParticipant(ctx context.Context, roomID, userID string) error
+}
+
+type pendingAgentClaim struct {
+	Info      dto.ExistingAgentInfo `json:"info"`
+	ExpiresAt time.Time             `json:"expiresAt"`
+}
+
+type keyedMutexEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// Service coordinates single-agent room claims, host takeover, and agent status queries.
+type Service struct {
+	meetings MeetingStore
+	users    UserStore
+	rtc      AgentRTC
+	rdb      goredis.UniversalClient
+	log      *zap.Logger
+
+	lockMu        sync.Mutex
+	roomLocks     map[string]*keyedMutexEntry
+	pendingClaims map[string]pendingAgentClaim
+}
+
+// NewService constructs an agent Service with its required and optional dependencies.
+func NewService(meetings MeetingStore, users UserStore, rtc AgentRTC, rdb goredis.UniversalClient, log *zap.Logger) *Service {
+	if log == nil {
+		log = zap.NewNop()
+	}
+	return &Service{
+		meetings:      meetings,
+		users:         users,
+		rtc:           rtc,
+		rdb:           rdb,
+		log:           log,
+		roomLocks:     make(map[string]*keyedMutexEntry),
+		pendingClaims: make(map[string]pendingAgentClaim),
+	}
+}
+
+func resolveAuthenticatedUserID(ctx context.Context, requested string) (string, error) {
+	reqID := strings.TrimSpace(requested)
+	if opUserID := strings.TrimSpace(reqctx.FromContext(ctx).UserID); opUserID != "" {
+		if reqID != "" && reqID != opUserID {
+			return "", errs.ErrMeetingAuthCheck.WrapMsg("userID does not match authenticated token user")
+		}
+		return opUserID, nil
+	}
+	return reqID, nil
+}
+
+func (s *Service) lockRoomAgent(meetingID string) func() {
+	s.lockMu.Lock()
+	if s.roomLocks == nil {
+		s.roomLocks = make(map[string]*keyedMutexEntry)
+	}
+	entry, ok := s.roomLocks[meetingID]
+	if !ok {
+		entry = &keyedMutexEntry{}
+		s.roomLocks[meetingID] = entry
+	}
+	entry.refs++
+	s.lockMu.Unlock()
+
+	entry.mu.Lock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			entry.mu.Unlock()
+			s.lockMu.Lock()
+			entry.refs--
+			if entry.refs <= 0 && s.roomLocks[meetingID] == entry {
+				delete(s.roomLocks, meetingID)
+			}
+			s.lockMu.Unlock()
+		})
+	}
+}
+
+func (s *Service) acquireDistributedAgentLock(ctx context.Context, meetingID string) (func(), error) {
+	if s.rdb == nil {
+		return func() {}, nil
+	}
+	key := "meeting:agent:lock:" + meetingID
+	token := randomHex(8)
+	ok, err := s.rdb.SetNX(ctx, key, token, agentClaimLockTTL).Result()
+	if err != nil {
+		logger.FromContext(ctx, s.log).Warn("redis agent lock failed; falling back to local lock",
+			zap.Error(err),
+			zap.String("meetingID", meetingID),
+		)
+		return func() {}, nil
+	}
+	if !ok {
+		return nil, errs.ErrMeetingAgentClaimBusy.WrapMsg("another participant is currently claiming the room agent slot")
+	}
+	return func() {
+		releaseCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = luaReleaseAgentLock.Run(releaseCtx, s.rdb, []string{key}, token).Err()
+	}, nil
+}
+
+func (s *Service) getPendingAgentClaim(ctx context.Context, meetingID string) *pendingAgentClaim {
+	now := time.Now()
+	if s.rdb != nil {
+		key := "meeting:agent:pending:" + meetingID
+		if raw, err := s.rdb.Get(ctx, key).Result(); err == nil && raw != "" {
+			var claim pendingAgentClaim
+			if json.Unmarshal([]byte(raw), &claim) == nil && claim.ExpiresAt.After(now) {
+				return &claim
+			}
+		}
+	}
+	s.lockMu.Lock()
+	defer s.lockMu.Unlock()
+	if s.pendingClaims == nil {
+		return nil
+	}
+	claim, ok := s.pendingClaims[meetingID]
+	if !ok || !claim.ExpiresAt.After(now) {
+		delete(s.pendingClaims, meetingID)
+		return nil
+	}
+	cp := claim
+	return &cp
+}
+
+func (s *Service) setPendingAgentClaim(ctx context.Context, meetingID string, info dto.ExistingAgentInfo) {
+	claim := pendingAgentClaim{
+		Info:      info,
+		ExpiresAt: time.Now().Add(agentPendingClaimTTL),
+	}
+	s.lockMu.Lock()
+	if s.pendingClaims == nil {
+		s.pendingClaims = make(map[string]pendingAgentClaim)
+	}
+	s.pendingClaims[meetingID] = claim
+	s.lockMu.Unlock()
+
+	if s.rdb != nil {
+		if raw, err := json.Marshal(claim); err == nil {
+			_ = s.rdb.Set(ctx, "meeting:agent:pending:"+meetingID, string(raw), agentPendingClaimTTL).Err()
+		}
+	}
+}
+
+func (s *Service) clearPendingAgentClaim(ctx context.Context, meetingID string) {
+	s.lockMu.Lock()
+	if s.pendingClaims != nil {
+		delete(s.pendingClaims, meetingID)
+	}
+	s.lockMu.Unlock()
+	if s.rdb != nil {
+		_ = s.rdb.Del(ctx, "meeting:agent:pending:"+meetingID).Err()
+	}
+}
+
+func (s *Service) loadRoomMetadata(ctx context.Context, meetingID string) *dto.MeetingMetadata {
+	if s.rtc == nil {
+		return nil
+	}
+	room, err := s.rtc.GetRoom(ctx, meetingID)
+	if err != nil || room == nil || strings.TrimSpace(room.Metadata) == "" {
+		return nil
+	}
+	var meta dto.MeetingMetadata
+	if err := json.Unmarshal([]byte(room.Metadata), &meta); err != nil {
+		return nil
+	}
+	return &meta
+}
+
+func isMeetingHostOrCoHost(meta *dto.MeetingMetadata, dbCreatorUserID, userID string) bool {
+	if userID == "" {
+		return false
+	}
+	if dbCreatorUserID != "" && userID == dbCreatorUserID {
+		return true
+	}
+	if meta != nil && meta.Detail != nil && meta.Detail.Info != nil {
+		if meta.Detail.Info.SystemGenerated != nil && meta.Detail.Info.SystemGenerated.CreatorUserID == userID {
+			return true
+		}
+		if meta.Detail.Info.CreatorDefinedMeeting != nil {
+			if meta.Detail.Info.CreatorDefinedMeeting.HostUserID == userID {
+				return true
+			}
+			if slices.Contains(meta.Detail.Info.CreatorDefinedMeeting.CoHostUserID, userID) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *Service) isActiveMeetingMember(ctx context.Context, meetingID string, meta *dto.MeetingMetadata, dbCreatorUserID, userID string) (bool, error) {
+	if isMeetingHostOrCoHost(meta, dbCreatorUserID, userID) {
+		return true, nil
+	}
+	if s.rtc == nil {
+		return false, errs.ErrInternalServer.WrapMsg("rtc client unavailable")
+	}
+	participants, err := s.rtc.ListParticipants(ctx, meetingID)
+	if err != nil {
+		return false, err
+	}
+	for _, p := range participants {
+		if p != nil && p.GetIdentity() == userID {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// RequestAgentToken claims the single AI agent slot for an active meeting room and signs a LiveKit agent JWT.
+func (s *Service) RequestAgentToken(ctx context.Context, req *dto.RequestAgentTokenReq) (*dto.RequestAgentTokenResp, error) {
+	resp := &dto.RequestAgentTokenResp{}
+	if req == nil || strings.TrimSpace(req.MeetingID) == "" {
+		return resp, errs.ErrArgs.WrapMsg("meetingID is required")
+	}
+	meetingID := strings.TrimSpace(req.MeetingID)
+
+	userID, err := resolveAuthenticatedUserID(ctx, req.UserID)
+	if err != nil {
+		return resp, err
+	}
+	if userID == "" {
+		return resp, errs.ErrArgs.WrapMsg("userID is required")
+	}
+
+	role := strings.ToLower(strings.TrimSpace(req.Role))
+	if role == "" {
+		role = "translator"
+	}
+	if role != "transcriber" && role != "translator" {
+		return resp, errs.ErrArgs.WrapMsg("invalid agent role; expected transcriber or translator")
+	}
+
+	dbCreatorUserID := ""
+	if s.meetings != nil {
+		if dbInfo, dErr := s.meetings.TakeWithError(ctx, meetingID); dErr == nil && dbInfo != nil {
+			dbCreatorUserID = dbInfo.CreatorUserID
+			if dbInfo.Status == model.MeetingStatusCompleted {
+				return resp, errs.ErrMeetingAlreadyCompleted.WrapMsg("meeting has already completed")
+			}
+		}
+	}
+
+	if s.rtc == nil {
+		return resp, errs.ErrInternalServer.WrapMsg("rtc client unavailable")
+	}
+	if _, err := s.rtc.RoomExists(ctx, meetingID); err != nil {
+		return resp, errs.ErrRecordNotFound.WrapMsg("active meeting room not found in LiveKit")
+	}
+
+	metaData := s.loadRoomMetadata(ctx, meetingID)
+
+	isHost := isMeetingHostOrCoHost(metaData, dbCreatorUserID, userID)
+	if req.ForceTakeover && !isHost {
+		return resp, errs.ErrMeetingAuthCheck.WrapMsg("only host or co-host can force takeover the room agent")
+	}
+
+	member, err := s.isActiveMeetingMember(ctx, meetingID, metaData, dbCreatorUserID, userID)
+	if err != nil {
+		return resp, errs.WrapMsg(err, "verify room membership failed")
+	}
+	if !member {
+		return resp, errs.ErrMeetingAuthCheck.WrapMsg("only active meeting participants can request an agent token")
+	}
+
+	unlockRoom := s.lockRoomAgent(meetingID)
+	defer unlockRoom()
+
+	releaseDistLock, err := s.acquireDistributedAgentLock(ctx, meetingID)
+	if err != nil {
+		return resp, err
+	}
+	defer releaseDistLock()
+
+	onlineAgents, err := s.rtc.ListOnlineAgents(ctx, meetingID)
+	if err != nil {
+		return resp, errs.WrapMsg(err, "list online agents failed")
+	}
+
+	var existing *dto.ExistingAgentInfo
+	if len(onlineAgents) > 0 {
+		first := onlineAgents[0]
+		existing = &dto.ExistingAgentInfo{
+			Identity:       first.Identity,
+			Name:           first.Name,
+			OwnerUserID:    first.OwnerUserID,
+			Role:           first.Role,
+			State:          first.State,
+			TargetLanguage: first.TargetLanguage,
+		}
+	} else if pending := s.getPendingAgentClaim(ctx, meetingID); pending != nil && pending.Info.OwnerUserID != userID {
+		infoCopy := pending.Info
+		existing = &infoCopy
+	}
+
+	var replacedIdentity string
+	if existing != nil {
+		if !req.ForceTakeover {
+			resp.MeetingID = meetingID
+			resp.Conflict = true
+			resp.ExistingAgent = existing
+			return resp, nil
+		}
+		for _, a := range onlineAgents {
+			if rmErr := s.rtc.RemoveParticipant(ctx, meetingID, a.Identity); rmErr != nil {
+				return resp, errs.WrapMsg(rmErr, "failed to remove existing room agent during takeover")
+			}
+			if replacedIdentity == "" {
+				replacedIdentity = a.Identity
+			}
+		}
+		if replacedIdentity == "" {
+			replacedIdentity = existing.Identity
+		}
+		s.clearPendingAgentClaim(ctx, meetingID)
+	}
+
+	displayName := strings.TrimSpace(req.DisplayName)
+	if displayName == "" {
+		if s.users != nil {
+			if found, uErr := s.users.FindByUserIDs(ctx, []string{userID}); uErr == nil && len(found) > 0 && found[0] != nil {
+				if nick := strings.TrimSpace(found[0].Nickname); nick != "" {
+					displayName = fmt.Sprintf("AI Agent (%s)", nick)
+				}
+			}
+		}
+		if displayName == "" {
+			displayName = "AI Agent"
+		}
+	}
+
+	agentIdentity := fmt.Sprintf("%s%s-%s-%s", AgentIdentityPrefix, role, sanitizeIdentitySegment(userID), randomHex(3))
+	token, liveURL, expiresAt, err := s.rtc.GetAgentJoinToken(ctx, AgentTokenOptions{
+		RoomID:         meetingID,
+		AgentIdentity:  agentIdentity,
+		DisplayName:    displayName,
+		OwnerUserID:    userID,
+		Role:           role,
+		SourceLanguage: strings.TrimSpace(req.SourceLanguage),
+		TargetLanguage: strings.TrimSpace(req.TargetLanguage),
+		TTLSeconds:     agentTokenTTLSeconds,
+	})
+	if err != nil {
+		return resp, err
+	}
+
+	s.setPendingAgentClaim(ctx, meetingID, dto.ExistingAgentInfo{
+		Identity:       agentIdentity,
+		Name:           displayName,
+		OwnerUserID:    userID,
+		Role:           role,
+		State:          "initializing",
+		TargetLanguage: strings.TrimSpace(req.TargetLanguage),
+	})
+
+	resp.MeetingID = meetingID
+	resp.AgentIdentity = agentIdentity
+	resp.LiveKit = &dto.LiveKitInfo{
+		URL:   liveURL,
+		Token: token,
+	}
+	resp.ExpiresAtSeconds = expiresAt
+	resp.ReplacedAgentIdentity = replacedIdentity
+	return resp, nil
+}
+
+// GetAgentStatus returns currently online AI agents in a meeting room for active participants.
+func (s *Service) GetAgentStatus(ctx context.Context, req *dto.GetAgentStatusReq) (*dto.GetAgentStatusResp, error) {
+	resp := &dto.GetAgentStatusResp{
+		Agents: []dto.ExistingAgentInfo{},
+	}
+	if req == nil || strings.TrimSpace(req.MeetingID) == "" {
+		return resp, errs.ErrArgs.WrapMsg("meetingID is required")
+	}
+	meetingID := strings.TrimSpace(req.MeetingID)
+	resp.MeetingID = meetingID
+
+	userID, err := resolveAuthenticatedUserID(ctx, req.UserID)
+	if err != nil {
+		return resp, err
+	}
+	if userID == "" {
+		return resp, errs.ErrMeetingAuthCheck.WrapMsg("authenticated user is required to query agent status")
+	}
+
+	dbCreatorUserID := ""
+	if s.meetings != nil {
+		if dbInfo, dErr := s.meetings.TakeWithError(ctx, meetingID); dErr == nil && dbInfo != nil {
+			dbCreatorUserID = dbInfo.CreatorUserID
+		}
+	}
+	metaData := s.loadRoomMetadata(ctx, meetingID)
+	member, err := s.isActiveMeetingMember(ctx, meetingID, metaData, dbCreatorUserID, userID)
+	if err != nil {
+		return resp, errs.WrapMsg(err, "verify room membership failed")
+	}
+	if !member {
+		return resp, errs.ErrMeetingAuthCheck.WrapMsg("only active meeting participants can query agent status")
+	}
+
+	agents, err := s.rtc.ListOnlineAgents(ctx, meetingID)
+	if err != nil {
+		return resp, err
+	}
+	for _, a := range agents {
+		resp.Agents = append(resp.Agents, dto.ExistingAgentInfo{
+			Identity:       a.Identity,
+			Name:           a.Name,
+			OwnerUserID:    a.OwnerUserID,
+			Role:           a.Role,
+			State:          a.State,
+			TargetLanguage: a.TargetLanguage,
+		})
+	}
+	resp.HasOnlineAgent = len(resp.Agents) > 0
+	return resp, nil
+}
+
+func randomHex(numBytes int) string {
+	buf := make([]byte, numBytes)
+	if _, err := rand.Read(buf); err != nil {
+		return fmt.Sprintf("%x", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(buf)
+}
+
+func sanitizeIdentitySegment(raw string) string {
+	var b strings.Builder
+	for _, r := range raw {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' {
+			b.WriteRune(r)
+		}
+		if b.Len() >= 32 {
+			break
+		}
+	}
+	if b.Len() == 0 {
+		return "user"
+	}
+	return b.String()
+}

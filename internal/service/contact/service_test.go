@@ -1,0 +1,759 @@
+// Copyright 2026 Cohavora Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+package contact
+
+import (
+	"context"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/a980374208/cohavora-server/internal/dto"
+	"github.com/a980374208/cohavora-server/internal/pkg/errs"
+	"github.com/a980374208/cohavora-server/internal/repo/model"
+)
+
+type stubContactDB struct {
+	orgTreeMemberCounts           bool
+	crossDepartmentProfileDetails *bool
+	depts                         []*model.OrgDepartment
+	members                       []*model.UserDepartmentMember
+	empRecords                    []*model.OrgEmployeeRecord
+	version                       int64
+	memberVisibility              string
+	singleDeptCalls               int
+	batchDeptCalls                int
+
+	relation       *model.ContactRelation
+	rels           map[[2]string]*model.ContactRelation
+	groups         map[string]*model.ContactGroup
+	requests       []*model.ContactRequest
+	request        *model.ContactRequest
+	failOwner      string
+	updatedEmpNick string
+}
+
+func (s *stubContactDB) ListDepartments(_ context.Context) ([]*model.OrgDepartment, int64, error) {
+	return s.depts, s.version, nil
+}
+
+func (s *stubContactDB) GetDepartment(_ context.Context, deptID string) (*model.OrgDepartment, error) {
+	for _, d := range s.depts {
+		if d.DeptID == deptID {
+			return d, nil
+		}
+	}
+	return nil, errs.ErrRecordNotFound
+}
+
+func (s *stubContactDB) UpsertDepartment(_ context.Context, _ *model.OrgDepartment) error {
+	return nil
+}
+
+func (s *stubContactDB) EnsureDepartmentPath(_ context.Context, _ string) ([]*model.OrgDepartment, error) {
+	return nil, nil
+}
+
+func (s *stubContactDB) SetUserDepartments(_ context.Context, _ string, _ []string, _ bool) error {
+	return nil
+}
+
+func (s *stubContactDB) ListDepartmentMembers(_ context.Context, deptID string, _, _ int64) ([]*model.UserDepartmentMember, int64, error) {
+	var out []*model.UserDepartmentMember
+	for _, m := range s.members {
+		if m.DeptID == deptID {
+			out = append(out, m)
+		}
+	}
+	return out, int64(len(out)), nil
+}
+
+func (s *stubContactDB) ListAllDepartmentMembers(_ context.Context) ([]*model.UserDepartmentMember, error) {
+	return s.members, nil
+}
+
+func (s *stubContactDB) ListUserDepartments(_ context.Context, userID string) ([]*model.UserDepartmentMember, error) {
+	s.singleDeptCalls++
+	var out []*model.UserDepartmentMember
+	for _, m := range s.members {
+		if m.UserID == userID {
+			out = append(out, m)
+		}
+	}
+	return out, nil
+}
+
+func (s *stubContactDB) ListUsersDepartments(_ context.Context, userIDs []string) (map[string][]*model.UserDepartmentMember, error) {
+	s.batchDeptCalls++
+	set := make(map[string]struct{}, len(userIDs))
+	for _, id := range userIDs {
+		set[id] = struct{}{}
+	}
+	out := make(map[string][]*model.UserDepartmentMember, len(userIDs))
+	for _, m := range s.members {
+		if _, ok := set[m.UserID]; ok {
+			out[m.UserID] = append(out[m.UserID], m)
+		}
+	}
+	return out, nil
+}
+
+func (s *stubContactDB) ReplaceOrgSnapshot(_ context.Context, _ []*model.OrgDepartment, _ []*model.UserDepartmentMember, minVersion int64) (int64, error) {
+	return minVersion, nil
+}
+
+func (s *stubContactDB) BumpOrgTreeVersion(_ context.Context, minVersion int64) (int64, error) {
+	return minVersion, nil
+}
+
+func (s *stubContactDB) GetOrgTreeMemberCounts(_ context.Context) (bool, error) {
+	return s.orgTreeMemberCounts, nil
+}
+
+func (s *stubContactDB) SetOrgTreeMemberCounts(_ context.Context, show bool) error {
+	s.orgTreeMemberCounts = show
+	return nil
+}
+
+func (s *stubContactDB) GetCrossDepartmentProfileDetails(_ context.Context) (bool, error) {
+	return s.crossDepartmentProfileDetails == nil || *s.crossDepartmentProfileDetails, nil
+}
+
+func (s *stubContactDB) SetCrossDepartmentProfileDetails(_ context.Context, show bool) error {
+	s.crossDepartmentProfileDetails = &show
+	return nil
+}
+
+func (s *stubContactDB) GetOrgMemberVisibility(_ context.Context) (string, error) {
+	return model.NormalizeOrgMemberVisibility(s.memberVisibility), nil
+}
+
+func (s *stubContactDB) SetOrgMemberVisibility(_ context.Context, visibility string) error {
+	s.memberVisibility = model.NormalizeOrgMemberVisibility(visibility)
+	return nil
+}
+
+func (s *stubContactDB) GetOrgCode(context.Context) (string, error)          { return "O00001", nil }
+func (s *stubContactDB) EnsureOrgCode(_ context.Context) (string, error)     { return "O00001", nil }
+func (s *stubContactDB) AllocateDeptCode(_ context.Context) (string, error)  { return "D00001", nil }
+func (s *stubContactDB) AllocateEmployeeNo(_ context.Context) (string, error) { return "E00001", nil }
+func (s *stubContactDB) CreateEmployeeRecord(_ context.Context, rec *model.OrgEmployeeRecord) error {
+	s.empRecords = append(s.empRecords, rec)
+	return nil
+}
+
+func (s *stubContactDB) UpdateActiveEmployeeRecord(_ context.Context, _, nickname, _ string, _ []string) error {
+	s.updatedEmpNick = nickname
+	return nil
+}
+
+func (s *stubContactDB) MarkEmployeeRecordRemoved(_ context.Context, _ string, _ int64, _, _, _ string, _ []string) (int64, error) {
+	return 0, nil
+}
+
+func (s *stubContactDB) ListUserEmployeeRecords(_ context.Context, userID string) ([]*model.OrgEmployeeRecord, error) {
+	var out []*model.OrgEmployeeRecord
+	for _, r := range s.empRecords {
+		if r.UserID == userID {
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
+
+func (s *stubContactDB) ListAllEmployeeRecords(_ context.Context) ([]*model.OrgEmployeeRecord, error) {
+	return s.empRecords, nil
+}
+
+func (s *stubContactDB) ListRelations(_ context.Context, owner string, _ int64) ([]*model.ContactRelation, error) {
+	if s.rels != nil {
+		var out []*model.ContactRelation
+		for k, r := range s.rels {
+			if k[0] == owner && r != nil {
+				out = append(out, r)
+			}
+		}
+		return out, nil
+	}
+	if s.relation == nil || s.relation.OwnerUserID != owner {
+		return nil, nil
+	}
+	return []*model.ContactRelation{s.relation}, nil
+}
+
+func (s *stubContactDB) GetRelation(_ context.Context, owner, target string) (*model.ContactRelation, error) {
+	if s.rels != nil {
+		if r, ok := s.rels[[2]string{owner, target}]; ok && r != nil {
+			return r, nil
+		}
+		return nil, errs.ErrRecordNotFound
+	}
+	if s.relation != nil && s.relation.OwnerUserID == owner && s.relation.TargetUserID == target {
+		return s.relation, nil
+	}
+	return nil, errs.ErrRecordNotFound
+}
+
+func (s *stubContactDB) EnsurePersonalContact(_ context.Context, owner, target string) (*model.ContactRelation, error) {
+	if owner == s.failOwner {
+		return nil, errs.ErrInternalServer
+	}
+	if s.rels == nil {
+		s.rels = make(map[[2]string]*model.ContactRelation)
+	}
+	key := [2]string{owner, target}
+	rel := s.rels[key]
+	if rel == nil {
+		rel = &model.ContactRelation{OwnerUserID: owner, TargetUserID: target}
+		s.rels[key] = rel
+	}
+	rel.SourceType = model.ContactSourcePersonalAdd
+	return rel, nil
+}
+
+func (s *stubContactDB) UpsertRelation(_ context.Context, r *model.ContactRelation) error {
+	cp := *r
+	if s.rels != nil {
+		s.rels[[2]string{r.OwnerUserID, r.TargetUserID}] = &cp
+		return nil
+	}
+	s.relation = &cp
+	return nil
+}
+
+func (s *stubContactDB) RemoveRelation(_ context.Context, owner, target string) error {
+	if s.rels != nil {
+		delete(s.rels, [2]string{owner, target})
+		return nil
+	}
+	if s.relation != nil && s.relation.OwnerUserID == owner && s.relation.TargetUserID == target {
+		s.relation = nil
+	}
+	return nil
+}
+
+func (s *stubContactDB) IsBlocked(_ context.Context, owner, target string) (bool, error) {
+	rel, err := s.GetRelation(context.Background(), owner, target)
+	if err != nil {
+		return false, nil
+	}
+	return rel.IsBlocked, nil
+}
+
+func (s *stubContactDB) ListGroups(_ context.Context, owner string) ([]*model.ContactGroup, error) {
+	var out []*model.ContactGroup
+	for _, g := range s.groups {
+		if g.OwnerUserID == owner {
+			out = append(out, g)
+		}
+	}
+	return out, nil
+}
+
+func (s *stubContactDB) UpsertGroup(_ context.Context, group *model.ContactGroup) error {
+	if s.groups == nil {
+		s.groups = make(map[string]*model.ContactGroup)
+	}
+	cp := *group
+	s.groups[cp.GroupID] = &cp
+	return nil
+}
+
+func (s *stubContactDB) DeleteGroup(_ context.Context, _, groupID string) error {
+	delete(s.groups, groupID)
+	return nil
+}
+
+func (s *stubContactDB) CreateRequest(_ context.Context, req *model.ContactRequest) error {
+	cp := *req
+	s.request = &cp
+	s.requests = append(s.requests, &cp)
+	return nil
+}
+
+func (s *stubContactDB) GetRequest(_ context.Context, id string) (*model.ContactRequest, error) {
+	if s.request != nil && s.request.RequestID == id {
+		cp := *s.request
+		return &cp, nil
+	}
+	for _, r := range s.requests {
+		if r.RequestID == id {
+			cp := *r
+			return &cp, nil
+		}
+	}
+	return nil, errs.ErrRecordNotFound
+}
+
+func (s *stubContactDB) FindPendingRequest(_ context.Context, from, to string) (*model.ContactRequest, error) {
+	if s.request != nil && s.request.FromUserID == from && s.request.ToUserID == to &&
+		(s.request.Status == model.ContactRequestPending || s.request.Status == model.ContactRequestAccepting) {
+		return s.GetRequest(context.Background(), s.request.RequestID)
+	}
+	return nil, nil
+}
+
+func (s *stubContactDB) UpdateRequestStatus(_ context.Context, id string, expected, status int32, handledAt int64) (bool, error) {
+	if s.request == nil || s.request.RequestID != id || s.request.Status != expected {
+		return false, nil
+	}
+	s.request.Status = status
+	s.request.HandledAt = handledAt
+	return true, nil
+}
+
+func (s *stubContactDB) ListRequests(_ context.Context, userID string, _ int64) ([]*model.ContactRequest, error) {
+	var out []*model.ContactRequest
+	for _, r := range s.requests {
+		if r.FromUserID == userID || r.ToUserID == userID {
+			out = append(out, r)
+		}
+	}
+	return out, nil
+}
+
+type stubUserStore struct {
+	users map[string]*model.User
+}
+
+func (s *stubUserStore) Create(_ context.Context, users []*model.User) error {
+	for _, u := range users {
+		s.users[u.UserID] = u
+	}
+	return nil
+}
+
+func (s *stubUserStore) FindByUserIDs(_ context.Context, ids []string) ([]*model.User, error) {
+	var out []*model.User
+	for _, id := range ids {
+		if u, ok := s.users[id]; ok {
+			out = append(out, u)
+		}
+	}
+	return out, nil
+}
+
+func (s *stubUserStore) FindWithError(ctx context.Context, ids []string) ([]*model.User, error) {
+	return s.FindByUserIDs(ctx, ids)
+}
+
+func (s *stubUserStore) GetByAccount(_ context.Context, account string) (*model.User, error) {
+	for _, u := range s.users {
+		if u.Account == account {
+			return u, nil
+		}
+	}
+	return nil, errs.ErrRecordNotFound
+}
+
+func (s *stubUserStore) FindByAccounts(_ context.Context, accounts []string) ([]*model.User, error) {
+	var out []*model.User
+	for _, acc := range accounts {
+		for _, u := range s.users {
+			if u.Account == acc {
+				out = append(out, u)
+			}
+		}
+	}
+	return out, nil
+}
+
+func (s *stubUserStore) TakeByExactIdentifier(_ context.Context, keyword string) (*model.User, error) {
+	for _, u := range s.users {
+		if u.Account == keyword || u.EmployeeNo == keyword || (u.Email != "" && u.Email == keyword) {
+			return u, nil
+		}
+	}
+	return nil, errs.ErrRecordNotFound
+}
+
+func (s *stubUserStore) SearchByPrefix(_ context.Context, keyword, deptID string, restrictIDs []string, _, _ int64) ([]*model.User, int64, error) {
+	var allowed map[string]struct{}
+	if restrictIDs != nil {
+		allowed = make(map[string]struct{}, len(restrictIDs))
+		for _, id := range restrictIDs {
+			allowed[id] = struct{}{}
+		}
+	}
+	kw := strings.ToLower(strings.TrimSpace(keyword))
+	var out []*model.User
+	for _, u := range s.users {
+		if allowed != nil {
+			if _, ok := allowed[u.UserID]; !ok {
+				continue
+			}
+		}
+		if deptID != "" && !slices.Contains(u.PrimaryDeptIDs, deptID) {
+			continue
+		}
+		if kw != "" && !strings.Contains(strings.ToLower(u.Account), kw) && !strings.Contains(strings.ToLower(u.Nickname), kw) {
+			continue
+		}
+		out = append(out, u)
+	}
+	return out, int64(len(out)), nil
+}
+
+func (s *stubUserStore) ListAll(_ context.Context, _ string, _, _ int64) ([]*model.User, int64, error) {
+	return nil, 0, nil
+}
+
+func (s *stubUserStore) UpdateProfile(_ context.Context, userID, _ string, update map[string]any) error {
+	u, ok := s.users[userID]
+	if !ok {
+		return errs.ErrRecordNotFound
+	}
+	if v, ok := update["nickname"].(string); ok {
+		u.Nickname = v
+	}
+	if v, ok := update["email"].(string); ok {
+		u.Email = v
+	}
+	if v, ok := update["phone"].(string); ok {
+		u.Phone = v
+	}
+	if v, ok := update["signature"].(string); ok {
+		u.Signature = v
+	}
+	if v, ok := update["search_tokens"].([]string); ok {
+		u.SearchTokens = v
+	}
+	return nil
+}
+
+func (s *stubUserStore) UpdatePassword(_ context.Context, _, _, _ string) (int64, error) { return 1, nil }
+func (s *stubUserStore) IncrementAuthEpoch(_ context.Context, _, _ string) (int64, error) {
+	return 1, nil
+}
+func (s *stubUserStore) UpdateStatusAndBumpEpoch(_ context.Context, _, _ string, _ int32) (int64, error) {
+	return 1, nil
+}
+func (s *stubUserStore) NextUserID(_ context.Context) (string, error) { return "00000001", nil }
+
+func newTestContactService(t *testing.T, db *stubContactDB, users *stubUserStore) Service {
+	t.Helper()
+	svc, err := New(Dependencies{
+		Users:    users,
+		Contacts: db,
+	})
+	if err != nil {
+		t.Fatalf("New contact service: %v", err)
+	}
+	return svc
+}
+
+func TestOrgTreeVisibilityAndDescendantMemberCounts(t *testing.T) {
+	db := &stubContactDB{
+		version:          1001,
+		memberVisibility: model.OrgMemberVisibilityOwnDept,
+		depts: []*model.OrgDepartment{
+			{DeptID: "root", Name: "Root", AncestorPath: "/", Version: 1001},
+			{DeptID: "branch", ParentID: "root", Name: "Branch", AncestorPath: "/root/", Version: 1001},
+			{DeptID: "team", ParentID: "branch", Name: "Team", AncestorPath: "/root/branch/", Version: 1001},
+			{DeptID: "other", ParentID: "branch", Name: "Other", AncestorPath: "/root/branch/", MemberVisibility: model.OrgMemberVisibilityAll, Version: 1001},
+		},
+		members: []*model.UserDepartmentMember{
+			{DeptID: "team", UserID: "restricted"},
+			{DeptID: "team", UserID: "colleague"},
+			{DeptID: "other", UserID: "colleague"},
+			{DeptID: "other", UserID: "unrestricted"},
+			{DeptID: "branch", UserID: "manager"},
+		},
+	}
+	svc := newTestContactService(t, db, &stubUserStore{users: map[string]*model.User{}})
+	ctx := context.Background()
+
+	// External user sees empty tree even if ClientVersion matches.
+	extResp, err := svc.GetOrgTree(ctx, &dto.GetOrgTreeReq{OperatorUserID: "u-external", ClientVersion: 1001})
+	if err != nil || len(extResp.Departments) != 0 || extResp.NotModified {
+		t.Fatalf("expected empty non-modified response for external user, got %+v err=%v", extResp, err)
+	}
+
+	// Restricted member sees own branch only without counts when orgTreeMemberCounts=false.
+	resTree, err := svc.GetOrgTree(ctx, &dto.GetOrgTreeReq{OperatorUserID: "restricted"})
+	if err != nil || len(resTree.Departments) != 3 || resTree.Departments[0].DescendantMemberCount != nil ||
+		resTree.MemberVisibility != model.OrgMemberVisibilityOwnDept {
+		t.Fatalf("unexpected restricted tree without counts: %+v err=%v", resTree, err)
+	}
+
+	// Enable counts: restricted counts only visible own_dept members; unrestricted counts all visible descendants.
+	db.orgTreeMemberCounts = true
+	for _, tc := range []struct {
+		userID string
+		root   int
+		branch int
+		size   int
+	}{{"restricted", 2, 2, 3}, {"unrestricted", 4, 3, 4}} {
+		resp, err := svc.GetOrgTree(ctx, &dto.GetOrgTreeReq{OperatorUserID: tc.userID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(resp.Departments) != tc.size || resp.Departments[0].DescendantMemberCount == nil ||
+			*resp.Departments[0].DescendantMemberCount != tc.root || resp.Departments[1].DescendantMemberCount == nil ||
+			*resp.Departments[1].DescendantMemberCount != tc.branch || resp.Departments[2].DescendantMemberCount != nil {
+			t.Fatalf("unexpected descendant member counts for %s: %+v", tc.userID, resp.Departments)
+		}
+	}
+
+	// Parent restriction overrides org default=all.
+	db.memberVisibility = model.OrgMemberVisibilityAll
+	db.depts[1].MemberVisibility = model.OrgMemberVisibilityOwnDept // branch
+	inherited, err := svc.GetDeptMembers(ctx, &dto.GetDeptMembersReq{OperatorUserID: "restricted", DeptID: "other"})
+	if err != nil || !inherited.Restricted || inherited.Total != 0 {
+		t.Fatalf("expected inherited parent restriction on other dept, got %+v err=%v", inherited, err)
+	}
+}
+
+func TestOrgHistoryPrivacyAndSearchTokensUpdate(t *testing.T) {
+	db := &stubContactDB{
+		depts: []*model.OrgDepartment{{DeptID: "dept_rd", Name: "研发部"}},
+		empRecords: []*model.OrgEmployeeRecord{
+			{
+				RecordID:      "rec_1",
+				OrgCode:       "O00001",
+				EmployeeNo:    "E00001",
+				UserID:        "u-a",
+				Status:        model.OrgEmployeeStatusRemoved,
+				JoinedAt:      100,
+				RemovedAt:     200,
+				RemovedReason: "离职归档",
+			},
+		},
+	}
+	users := &stubUserStore{
+		users: map[string]*model.User{
+			"u-a": {UserID: "u-a", Account: "10000", Nickname: "张三", EmployeeNo: "E00001", JobTitle: "工程师", PrimaryDeptIDs: []string{"dept_rd"}},
+			"u-b": {UserID: "u-b", Account: "10001", Nickname: "Bob"},
+		},
+	}
+	svc := newTestContactService(t, db, users)
+	ctx := context.Background()
+
+	// Self sees OrgHistory + RemovedReason.
+	selfResp, err := svc.GetUserProfile(ctx, &dto.GetUserProfileReq{OperatorUserID: "u-a", TargetUserID: "u-a"})
+	if err != nil || len(selfResp.OrgHistory) != 1 || selfResp.OrgHistory[0].RemovedReason != "离职归档" {
+		t.Fatalf("expected self orgHistory visible, got %+v err=%v", selfResp, err)
+	}
+
+	// Peer MUST NOT see OrgHistory.
+	peerResp, err := svc.GetUserProfile(ctx, &dto.GetUserProfileReq{OperatorUserID: "u-b", TargetUserID: "u-a"})
+	if err != nil || len(peerResp.OrgHistory) != 0 || peerResp.Profile.EmployeeNo != "E00001" {
+		t.Fatalf("peer profile leaked orgHistory or lost employeeNo: %+v err=%v", peerResp, err)
+	}
+
+	// UpdateUserProfile updates nickname/email/phone/signature, rebuilds search_tokens (with CJK suffix + dept name, never userID), and updates active employee record.
+	nick, email, phone, sig := "李小龙", "bruce@example.com", "13800138000", "Hello"
+	updResp, err := svc.UpdateUserProfile(ctx, &dto.UpdateUserProfileReq{
+		UserID: "u-a", Nickname: &nick, Email: &email, Phone: &phone, Signature: &sig,
+	})
+	if err != nil {
+		t.Fatalf("UpdateUserProfile failed: %v", err)
+	}
+	if updResp.Profile.Nickname != nick || updResp.Profile.Email != email || db.updatedEmpNick != nick {
+		t.Fatalf("unexpected profile or employee record update: resp=%+v empNick=%q", updResp, db.updatedEmpNick)
+	}
+	toks := users.users["u-a"].SearchTokens
+	if !slices.Contains(toks, "小龙") || !slices.Contains(toks, "龙") || !slices.Contains(toks, "研发部") || slices.Contains(toks, "u-a") {
+		t.Fatalf("unexpected rebuilt search_tokens: %v", toks)
+	}
+}
+
+func TestCrossDeptPrivacyAndContactRequestCASAndBlocking(t *testing.T) {
+	showWork := false
+	db := &stubContactDB{
+		crossDepartmentProfileDetails: &showWork,
+		memberVisibility:              model.OrgMemberVisibilityOwnDept,
+		depts: []*model.OrgDepartment{
+			{DeptID: "same", Name: "Same"},
+			{DeptID: "different", Name: "Diff"},
+		},
+		members: []*model.UserDepartmentMember{
+			{DeptID: "same", UserID: "sender"},
+			{DeptID: "different", UserID: "recipient"},
+		},
+		rels: map[[2]string]*model.ContactRelation{},
+	}
+	users := &stubUserStore{
+		users: map[string]*model.User{
+			"sender":    {UserID: "sender", Account: "s_acc", Email: "sender@example.invalid", EmployeeNo: "S1", PrimaryDeptIDs: []string{"same"}},
+			"recipient": {UserID: "recipient", Account: "r_acc", Email: "recipient@example.invalid", EmployeeNo: "R1", PrimaryDeptIDs: []string{"different"}},
+		},
+	}
+	svc := newTestContactService(t, db, users)
+	ctx := context.Background()
+
+	// Cross-dept profile hides work details & private contact details before acceptance.
+	beforeProf, err := svc.GetUserProfile(ctx, &dto.GetUserProfileReq{OperatorUserID: "sender", TargetUserID: "recipient"})
+	if err != nil || beforeProf.Profile.EmployeeNo != "" || beforeProf.Profile.Email != "" || len(beforeProf.Profile.PrimaryDeptIDs) != 0 {
+		t.Fatalf("expected restricted cross-dept identity only before contact acceptance, got %+v err=%v", beforeProf, err)
+	}
+
+	// Send contact request + reuse existing pending request.
+	sent, err := svc.SendContactRequest(ctx, &dto.SendContactRequestReq{FromUserID: "sender", ToUserID: "recipient", Greeting: "hi"})
+	if err != nil || sent.Request == nil || sent.Request.Status != model.ContactRequestPending {
+		t.Fatalf("SendContactRequest failed: %+v err=%v", sent, err)
+	}
+	repeated, err := svc.SendContactRequest(ctx, &dto.SendContactRequestReq{FromUserID: "sender", ToUserID: "recipient"})
+	if err != nil || repeated.Request.RequestID != sent.Request.RequestID {
+		t.Fatalf("expected duplicate send to reuse pending request: %+v err=%v", repeated, err)
+	}
+
+	// Sender cannot accept own request.
+	if _, err := svc.HandleContactRequest(ctx, &dto.HandleContactRequestReq{
+		OperatorUserID: "sender", RequestID: sent.Request.RequestID, Accept: true,
+	}); err == nil {
+		t.Fatal("sender accepted own request")
+	}
+
+	// CAS failure during EnsurePersonalContact leaves request in ContactRequestAccepting (not Accepted) so retry recovers cleanly.
+	db.failOwner = "sender"
+	if _, err := svc.HandleContactRequest(ctx, &dto.HandleContactRequestReq{
+		OperatorUserID: "recipient", RequestID: sent.Request.RequestID, Accept: true,
+	}); err == nil || db.request.Status == model.ContactRequestAccepted {
+		t.Fatalf("expected failure before acceptance persisted, status=%d err=%v", db.request.Status, err)
+	}
+
+	// Retry succeeds and establishes bidirectional contacts.
+	db.failOwner = ""
+	accepted, err := svc.HandleContactRequest(ctx, &dto.HandleContactRequestReq{
+		OperatorUserID: "recipient", RequestID: sent.Request.RequestID, Accept: true,
+	})
+	if err != nil || accepted.Request.Status != model.ContactRequestAccepted ||
+		db.rels[[2]string{"sender", "recipient"}] == nil || db.rels[[2]string{"recipient", "sender"}] == nil {
+		t.Fatalf("retry acceptance failed: %+v err=%v", accepted, err)
+	}
+
+	// Already handled request rejects second attempt.
+	if _, err := svc.HandleContactRequest(ctx, &dto.HandleContactRequestReq{
+		OperatorUserID: "recipient", RequestID: sent.Request.RequestID, Accept: false,
+	}); !errs.IsCode(err, errs.ContactRequestAlreadyHandledError) {
+		t.Fatalf("expected ContactRequestAlreadyHandledError, got %v", err)
+	}
+
+	// After acceptance, personal contact reveals Email while still hiding cross-dept EmployeeNo.
+	afterProf, err := svc.GetUserProfile(ctx, &dto.GetUserProfileReq{OperatorUserID: "sender", TargetUserID: "recipient"})
+	if err != nil || afterProf.Profile.Email != "recipient@example.invalid" || afterProf.Profile.EmployeeNo != "" {
+		t.Fatalf("expected personal contact email visible & cross-dept employeeNo hidden, got %+v err=%v", afterProf, err)
+	}
+
+	// Block enforcement: block target, check CheckBlocked, and reject blocked friend request.
+	block := true
+	if _, err := svc.UpsertContactRelation(ctx, &dto.UpsertContactRelationReq{
+		OwnerUserID: "recipient", TargetUserID: "sender", IsBlocked: &block,
+	}); err != nil {
+		t.Fatalf("block failed: %v", err)
+	}
+	blkResp, err := svc.CheckBlocked(ctx, &dto.CheckBlockedReq{OwnerUserID: "recipient", TargetUserID: "sender"})
+	if err != nil || !blkResp.Blocked {
+		t.Fatalf("expected CheckBlocked=true, got %+v err=%v", blkResp, err)
+	}
+	if _, err := svc.SendContactRequest(ctx, &dto.SendContactRequestReq{
+		FromUserID: "sender", ToUserID: "recipient",
+	}); !errs.IsCode(err, errs.ContactBlockedError) {
+		t.Fatalf("expected ContactBlockedError, got %v", err)
+	}
+}
+
+func TestRestrictedSearchAndBlockOnlyGuardsAndBatchRequests(t *testing.T) {
+	showWork := false
+	db := &stubContactDB{
+		crossDepartmentProfileDetails: &showWork,
+		memberVisibility:              model.OrgMemberVisibilityOwnDept,
+		depts: []*model.OrgDepartment{
+			{DeptID: "dept_a", Name: "Dept A"},
+			{DeptID: "dept_b", Name: "Dept B"},
+		},
+		members: []*model.UserDepartmentMember{
+			{UserID: "me", DeptID: "dept_a"},
+			{UserID: "friend", DeptID: "dept_b"},
+			{UserID: "blocked_only", DeptID: "dept_b"},
+			{UserID: "stranger", DeptID: "dept_b"},
+		},
+		rels: map[[2]string]*model.ContactRelation{
+			{"me", "friend"}:       {OwnerUserID: "me", TargetUserID: "friend", SourceType: model.ContactSourcePersonalAdd},
+			{"me", "blocked_only"}: {OwnerUserID: "me", TargetUserID: "blocked_only", SourceType: model.ContactSourceBlockOnly, IsBlocked: true},
+		},
+		requests: []*model.ContactRequest{
+			{RequestID: "req_acc", FromUserID: "friend", ToUserID: "me", Status: model.ContactRequestAccepted},
+			{RequestID: "req_pend", FromUserID: "stranger", ToUserID: "me", Status: model.ContactRequestPending},
+		},
+	}
+	users := &stubUserStore{
+		users: map[string]*model.User{
+			"me":           {UserID: "me", Account: "me_acc", Nickname: "Me", PrimaryDeptIDs: []string{"dept_a"}},
+			"friend":       {UserID: "friend", Account: "peer_friend", Nickname: "Peer Friend", EmployeeNo: "E10", JobTitle: "Eng", Email: "f@example.invalid", Phone: "111", PrimaryDeptIDs: []string{"dept_b"}},
+			"blocked_only": {UserID: "blocked_only", Account: "peer_block_only", Nickname: "Peer BlockOnly", Email: "bo@example.invalid", PrimaryDeptIDs: []string{"dept_b"}},
+			"stranger":     {UserID: "stranger", Account: "peer_stranger", Nickname: "Peer Stranger", EmployeeNo: "E20", JobTitle: "PM", Email: "s@example.invalid", Phone: "222", PrimaryDeptIDs: []string{"dept_b"}},
+		},
+	}
+	svc := newTestContactService(t, db, users)
+	ctx := context.Background()
+
+	// 1. Restricted SearchDirectory(scope="all") includes accepted friend, excludes blocked_only & stranger.
+	searchResp, err := svc.SearchDirectory(ctx, &dto.SearchDirectoryReq{
+		OperatorUserID: "me", Scope: "all", Keyword: "peer_",
+	})
+	if err != nil || len(searchResp.Users) != 1 || searchResp.Users[0].UserID != "friend" {
+		t.Fatalf("expected only accepted friend, got %+v err=%v", searchResp, err)
+	}
+	if searchResp.Users[0].Email != "f@example.invalid" || searchResp.Users[0].EmployeeNo != "" {
+		t.Fatalf("unexpected friend projection: %+v", searchResp.Users[0])
+	}
+
+	// 2. Exact discovery finds stranger with identity only.
+	exactResp, err := svc.SearchDirectory(ctx, &dto.SearchDirectoryReq{
+		OperatorUserID: "me", Scope: "exact", Keyword: "peer_stranger",
+	})
+	if err != nil || len(exactResp.Users) != 1 || exactResp.Users[0].Email != "" || exactResp.Users[0].EmployeeNo != "" {
+		t.Fatalf("expected identity-only exact match, got %+v err=%v", exactResp, err)
+	}
+
+	// 3. UpsertContactRelation on BlockOnly rejects favorite/remark/groupIDs; unblocking removes relation.
+	fav := true
+	if _, err := svc.UpsertContactRelation(ctx, &dto.UpsertContactRelationReq{
+		OwnerUserID: "me", TargetUserID: "blocked_only", IsFavorite: &fav,
+	}); !errs.IsCode(err, errs.ContactNotFoundError) {
+		t.Fatalf("expected ContactNotFoundError on BlockOnly favorite, got %v", err)
+	}
+	unblock := false
+	if _, err := svc.UpsertContactRelation(ctx, &dto.UpsertContactRelationReq{
+		OwnerUserID: "me", TargetUserID: "blocked_only", IsBlocked: &unblock,
+	}); err != nil {
+		t.Fatalf("unblock BlockOnly failed: %v", err)
+	}
+	if _, err := db.GetRelation(ctx, "me", "blocked_only"); !errs.IsCode(err, errs.RecordNotFoundError) {
+		t.Fatalf("expected BlockOnly relation removed after unblock, got err=%v", err)
+	}
+
+	// 4. ListContactRequests batches dept queries without N+1.
+	db.singleDeptCalls = 0
+	db.batchDeptCalls = 0
+	reqResp, err := svc.ListContactRequests(ctx, &dto.ListContactRequestsReq{UserID: "me"})
+	if err != nil || len(reqResp.Requests) != 2 || reqResp.PendingCount != 1 {
+		t.Fatalf("unexpected ListContactRequests resp: %+v err=%v", reqResp, err)
+	}
+	if db.singleDeptCalls != 1 || db.batchDeptCalls != 1 {
+		t.Fatalf("expected 1 viewer lookup + 1 batched dept lookup, got single=%d batch=%d", db.singleDeptCalls, db.batchDeptCalls)
+	}
+
+	// 5. ManageContactGroup create/rename/delete lifecycle.
+	created, err := svc.ManageContactGroup(ctx, &dto.ManageContactGroupReq{
+		OwnerUserID: "me", Action: "create", Name: "VIP", SortOrder: 1,
+	})
+	if err != nil || created.Group == nil || len(created.Groups) != 1 {
+		t.Fatalf("create group failed: %+v err=%v", created, err)
+	}
+	renamed, err := svc.ManageContactGroup(ctx, &dto.ManageContactGroupReq{
+		OwnerUserID: "me", Action: "rename", GroupID: created.Group.GroupID, Name: "Core", SortOrder: 2,
+	})
+	if err != nil || renamed.Group.Name != "Core" {
+		t.Fatalf("rename group failed: %+v err=%v", renamed, err)
+	}
+	deleted, err := svc.ManageContactGroup(ctx, &dto.ManageContactGroupReq{
+		OwnerUserID: "me", Action: "delete", GroupID: created.Group.GroupID,
+	})
+	if err != nil || len(deleted.Groups) != 0 {
+		t.Fatalf("delete group failed: %+v err=%v", deleted, err)
+	}
+}

@@ -1,0 +1,195 @@
+// Copyright 2026 Cohavora Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+package publichttp
+
+import (
+	"net/http"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	goredis "github.com/redis/go-redis/v9"
+	"go.uber.org/zap"
+
+	"github.com/a980374208/cohavora-server/internal/pkg/errs"
+	"github.com/a980374208/cohavora-server/internal/transport/mw"
+)
+
+// WSGatewayHandler handles authenticated WebSocket event upgrades on GET /ws/events.
+type WSGatewayHandler interface {
+	HandleEvents(c *gin.Context)
+}
+
+// RouterDeps provides handlers, services, and middleware dependencies for RegisterRoutes.
+type RouterDeps struct {
+	Auth             *mw.AuthMiddleware
+	AuthService      AuthService
+	UserService      UserAccountService
+	ContactService   ContactService
+	CallService      CallService
+	MeetingService   MeetingService
+	AgentService     AgentService
+	WebhookService   WebhookService
+	WSGateway        WSGatewayHandler
+	Redis            goredis.UniversalClient
+	LoginLimiter     *mw.IPRateLimiter
+	RefreshLimiter   *mw.DualBucketLimiter
+	LiveKitAPIKey    string
+	LiveKitAPISecret string
+	Logger           *zap.Logger
+	ExtraMiddleware  []gin.HandlerFunc
+}
+
+func unavailableHTTPAuth() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{
+			"errCode": errs.ServerInternalError,
+			"errMsg":  "authentication service temporarily unavailable",
+		})
+	}
+}
+
+func unavailableWSAuth() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{
+			"code":    "service_unavailable",
+			"message": "authentication service temporarily unavailable",
+		})
+	}
+}
+
+// RegisterRoutes mounts CORS, operationID parsing, and all 45 public business HTTP/WS routes on engine.
+// Health probes (/healthz, /readyz) are owned by server.Runtime and are intentionally not registered here.
+func RegisterRoutes(engine *gin.Engine, deps RouterDeps) {
+	if engine == nil {
+		return
+	}
+
+	engine.Use(mw.PublicCorsHandler())
+	engine.Use(limitPublicRequestBody())
+	for _, extra := range deps.ExtraMiddleware {
+		if extra != nil {
+			engine.Use(extra)
+		}
+	}
+
+	srvSyntheticOpID := mw.EnsureSyntheticOperationID("srv-")
+	engine.Use(func(c *gin.Context) {
+		if c.Request != nil && c.Request.URL != nil {
+			switch c.Request.URL.Path {
+			case "/ws/events", "/webhook/livekit":
+				srvSyntheticOpID(c)
+				return
+			}
+		}
+		c.Next()
+	})
+	engine.Use(mw.ParseOperationID())
+
+	checkToken := unavailableHTTPAuth()
+	checkTokenWS := unavailableWSAuth()
+	if deps.Auth != nil {
+		checkToken = deps.Auth.CheckToken()
+		checkTokenWS = deps.Auth.CheckTokenWS()
+	}
+
+	loginLimiter := deps.LoginLimiter
+	if loginLimiter == nil {
+		loginLimiter = mw.NewRedisIPRateLimiter(deps.Redis, "login", 120, time.Minute)
+	}
+	refreshLimiter := deps.RefreshLimiter
+	if refreshLimiter == nil {
+		refreshLimiter = mw.NewDualBucketLimiter(deps.Redis, "refresh", 10, 600, time.Minute)
+	}
+
+	webhookSvc := deps.WebhookService
+	if webhookSvc == nil {
+		if ws, ok := deps.CallService.(WebhookService); ok {
+			webhookSvc = ws
+		}
+	}
+
+	userHandler := NewUserHandler(deps.AuthService, deps.UserService, refreshLimiter)
+	contactHandler := NewContactHandler(deps.ContactService)
+	callHandler := NewCallHandler(deps.CallService)
+	meetingHandler := NewMeetingHandler(deps.MeetingService, deps.AgentService)
+	webhookHandler := NewLiveKitWebhookHandler(deps.LiveKitAPIKey, deps.LiveKitAPISecret, webhookSvc, deps.Logger)
+
+	// /user group (11 routes)
+	userGroup := engine.Group("/user")
+	{
+		userGroup.POST("/login", loginLimiter.Middleware(), userHandler.Login)
+		userGroup.POST("/refresh_token", userHandler.RefreshToken)
+		userGroup.POST("/sessions", checkToken, userHandler.ListSessions)
+		userGroup.POST("/revoke_session", checkToken, userHandler.RevokeSession)
+		userGroup.POST("/get_users_info", checkToken, userHandler.GetUsersInfo)
+		userGroup.POST("/update_user_password", checkToken, userHandler.UpdateUserPassword)
+		userGroup.POST("/logout", checkToken, userHandler.Logout)
+		userGroup.POST("/get_profile", checkToken, contactHandler.GetUserProfile)
+		userGroup.POST("/update_profile", checkToken, contactHandler.UpdateUserProfile)
+		userGroup.POST("/register_push_token", checkToken, callHandler.RegisterPushToken)
+		userGroup.POST("/unregister_push_token", checkToken, callHandler.UnregisterPushToken)
+	}
+
+	// /directory group (3 routes)
+	dirGroup := engine.Group("/directory", checkToken)
+	{
+		dirGroup.POST("/search", contactHandler.SearchDirectory)
+		dirGroup.POST("/get_org_tree", contactHandler.GetOrgTree)
+		dirGroup.POST("/get_dept_members", contactHandler.GetDeptMembers)
+	}
+
+	// /contact group (7 routes)
+	contactGroup := engine.Group("/contact", checkToken)
+	{
+		contactGroup.POST("/sync_snapshot", contactHandler.SyncContactSnapshot)
+		contactGroup.POST("/upsert_relation", contactHandler.UpsertContactRelation)
+		contactGroup.POST("/remove_relation", contactHandler.RemoveContactRelation)
+		contactGroup.POST("/manage_group", contactHandler.ManageContactGroup)
+		contactGroup.POST("/send_request", contactHandler.SendContactRequest)
+		contactGroup.POST("/handle_request", contactHandler.HandleContactRequest)
+		contactGroup.POST("/list_requests", contactHandler.ListContactRequests)
+	}
+
+	// /call group (5 routes)
+	callGroup := engine.Group("/call", checkToken)
+	{
+		callGroup.POST("/start", callHandler.StartCall)
+		callGroup.POST("/accept", callHandler.AcceptCall)
+		callGroup.POST("/reject", callHandler.RejectCall)
+		callGroup.POST("/cancel", callHandler.CancelCall)
+		callGroup.POST("/active", callHandler.GetActiveIncomingCall)
+	}
+
+	// WebSocket & LiveKit Webhook (2 routes)
+	wsHandle := func(c *gin.Context) {
+		c.AbortWithStatus(http.StatusServiceUnavailable)
+	}
+	if deps.WSGateway != nil {
+		wsHandle = deps.WSGateway.HandleEvents
+	}
+	engine.GET("/ws/events", checkTokenWS, wsHandle)
+	engine.POST("/webhook/livekit", webhookHandler.HandleWebhook)
+
+	// /meeting group (17 routes)
+	meetingGroup := engine.Group("/meeting", checkToken)
+	{
+		meetingGroup.POST("/book_meeting", meetingHandler.BookMeeting)
+		meetingGroup.POST("/create_immediate_meeting", meetingHandler.CreateImmediateMeeting)
+		meetingGroup.POST("/join_meeting", meetingHandler.JoinMeeting)
+		meetingGroup.POST("/get_meeting_token", meetingHandler.GetMeetingToken)
+		meetingGroup.POST("/request_agent_token", meetingHandler.RequestAgentToken)
+		meetingGroup.POST("/get_agent_status", meetingHandler.GetAgentStatus)
+		meetingGroup.POST("/update_meeting", meetingHandler.UpdateMeeting)
+		meetingGroup.POST("/get_meeting", meetingHandler.GetMeeting)
+		meetingGroup.POST("/get_meetings", meetingHandler.GetMeetings)
+		meetingGroup.POST("/leave_meeting", meetingHandler.LeaveMeeting)
+		meetingGroup.POST("/end_meeting", meetingHandler.EndMeeting)
+		meetingGroup.POST("/set_personal_setting", meetingHandler.SetPersonalMeetingSettings)
+		meetingGroup.POST("/get_personal_setting", meetingHandler.GetPersonalMeetingSettings)
+		meetingGroup.POST("/operate_meeting_all_stream", meetingHandler.OperateMeetingAllStream)
+		meetingGroup.POST("/modify_meeting_participant_name", meetingHandler.ModifyMeetingParticipantNickName)
+		meetingGroup.POST("/remove_participants", meetingHandler.RemoveMeetingParticipants)
+		meetingGroup.POST("/set_meeting_host_info", meetingHandler.SetMeetingHostInfo)
+	}
+}

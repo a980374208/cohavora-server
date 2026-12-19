@@ -1,0 +1,528 @@
+{
+  "schema_version": 1,
+  "source_repo": "E:\\vsSource\\WebRTC\\openmeeting-server",
+  "source_head_commit": "6ea8664b37899a975444aabd3c771246a34703e1",
+  "upstream_baseline_ref": "origin/main",
+  "upstream_baseline_commit": "2a6e696df2c7a51993269973240e78e76df2e730",
+  "summary": {
+    "total_go_files": 45,
+    "total_go_lines": 12661,
+    "web_static_files": 4,
+    "web_static_lines": 2907
+  },
+  "go_files": [
+    {
+      "source_path": "cmd/cleanup-user-search/main.go",
+      "proposed_target_path": "cmd/cleanup-user-search/main.go",
+      "lines": 125,
+      "upstream_lines": 0,
+      "sha256": "bb1c1a67424109b5c83b438eaa5b15ed346db8dc8e8f1edfe0f05d0ee3098bf3",
+      "openimsdk_tools_imports": [
+        "github.com/openimsdk/tools/db/mongoutil"
+      ],
+      "openimsdk_proto_imports": []
+    },
+    {
+      "source_path": "internal/api/admin/org_admin.go",
+      "proposed_target_path": "internal/api/admin/org_admin.go",
+      "lines": 838,
+      "upstream_lines": 0,
+      "sha256": "2a367e7393feff519cd718abf2f66bdbac64771cf326424d22f1758d4a38441e",
+      "openimsdk_tools_imports": [
+        "github.com/openimsdk/tools/apiresp",
+        "github.com/openimsdk/tools/errs"
+      ],
+      "openimsdk_proto_imports": []
+    },
+    {
+      "source_path": "internal/api/admin/org_pages.go",
+      "proposed_target_path": "internal/api/admin/org_pages.go",
+      "lines": 441,
+      "upstream_lines": 0,
+      "sha256": "d9ce4bf324f80c82cd0dc20c7ad62a155b2cb6f921bd90832b3057844efa2859",
+      "openimsdk_tools_imports": [
+        "github.com/openimsdk/tools/apiresp",
+        "github.com/openimsdk/tools/errs"
+      ],
+      "openimsdk_proto_imports": []
+    },
+    {
+      "source_path": "internal/api/admin/org_write.go",
+      "proposed_target_path": "internal/api/admin/org_write.go",
+      "lines": 265,
+      "upstream_lines": 0,
+      "sha256": "5240ed08ee9b91ce858dbd8050d0bbd1be1a4ff3db98b302ee8f50920dd18f19",
+      "openimsdk_tools_imports": [
+        "github.com/openimsdk/tools/apiresp",
+        "github.com/openimsdk/tools/log"
+      ],
+      "openimsdk_proto_imports": []
+    },
+    {
+      "source_path": "internal/api/admin/web/embed.go",
+      "proposed_target_path": "internal/api/admin/web/embed.go",
+      "lines": 13,
+      "upstream_lines": 0,
+      "sha256": "856d4b2e564a648f8e2b2a4a943ba1515bd957ebf6ffdf718e671d5c7ebdb4ca",
+      "openimsdk_tools_imports": [],
+      "openimsdk_proto_imports": []
+    },
+    {
+      "source_path": "internal/api/call.go",
+      "proposed_target_path": "internal/api/call.go",
+      "lines": 118,
+      "upstream_lines": 0,
+      "sha256": "3863803144d031981875b6534d19740ec52a903ba8307366b4c379cf3689629c",
+      "openimsdk_tools_imports": [
+        "github.com/openimsdk/tools/apiresp",
+        "github.com/openimsdk/tools/errs"
+      ],
+      "openimsdk_proto_imports": []
+    },
+    {
+      "source_path": "internal/api/contact.go",
+      "proposed_target_path": "internal/api/contact.go",
+      "lines": 191,
+      "upstream_lines": 0,
+      "sha256": "5818b9b13f3d26ef9d6884e215e75921186ff51e2a1e03d168070b270ed0254f",
+      "openimsdk_tools_imports": [
+        "github.com/openimsdk/tools/apiresp",
+        "github.com/openimsdk/tools/errs"
+      ],
+      "openimsdk_proto_imports": [
+        "github.com/openimsdk/protocol/constant"
+      ]
+    },
+    {
+      "source_path": "internal/api/mw/ratelimit.go",
+      "proposed_target_path": "internal/api/mw/ratelimit.go",
+      "lines": 163,
+      "upstream_lines": 0,
+      "sha256": "1202d119106558c955ea82cdf15cc3c6e75aca0bd144fb7e860f16a50cc29582",
+      "openimsdk_tools_imports": [],
+      "openimsdk_proto_imports": []
+    },
+    {
+      "source_path": "internal/api/webhook_livekit.go",
+      "proposed_target_path": "internal/api/webhook_livekit.go",
+      "lines": 62,
+      "upstream_lines": 0,
+      "sha256": "18c5a5eb7165b279550ea5060dcf426383a97e5fd23162ff981b7cb92e767e1d",
+      "openimsdk_tools_imports": [
+        "github.com/openimsdk/tools/log"
+      ],
+      "openimsdk_proto_imports": []
+    },
+    {
+      "source_path": "internal/api/ws/gateway.go",
+      "proposed_target_path": "internal/api/ws/gateway.go",
+      "lines": 880,
+      "upstream_lines": 0,
+      "sha256": "96b4cddd5d33ed0a49c7588c2a81fb1bedeba30424c66b2ebda9495c08b77272",
+      "openimsdk_tools_imports": [
+        "github.com/openimsdk/tools/log"
+      ],
+      "openimsdk_proto_imports": [
+        "github.com/openimsdk/protocol/constant"
+      ]
+    },
+    {
+      "source_path": "internal/rpc/meeting/agent_token.go",
+      "proposed_target_path": "internal/service/meeting/agent_token.go",
+      "lines": 429,
+      "upstream_lines": 0,
+      "sha256": "7b1181dd1c85ac4394e592756573bba99a5d5ede7287ac56ed6c8c571bd948f0",
+      "openimsdk_tools_imports": [
+        "github.com/openimsdk/tools/errs",
+        "github.com/openimsdk/tools/log"
+      ],
+      "openimsdk_proto_imports": [
+        "github.com/openimsdk/protocol/constant",
+        "github.com/openimsdk/protocol/openmeeting/meeting"
+      ]
+    },
+    {
+      "source_path": "internal/rpc/meeting/call.go",
+      "proposed_target_path": "internal/service/meeting/call.go",
+      "lines": 1021,
+      "upstream_lines": 0,
+      "sha256": "83138ad498a50c28f642e3018967f7f5f3f47bd37cecd33284f7bc9957c2c4dc",
+      "openimsdk_tools_imports": [
+        "github.com/openimsdk/tools/errs",
+        "github.com/openimsdk/tools/log"
+      ],
+      "openimsdk_proto_imports": [
+        "github.com/openimsdk/protocol/openmeeting/meeting"
+      ]
+    },
+    {
+      "source_path": "internal/rpc/meeting/call_push.go",
+      "proposed_target_path": "internal/service/meeting/call_push.go",
+      "lines": 222,
+      "upstream_lines": 0,
+      "sha256": "7279fbb304ce511325c89970c888e33a32a5604d6a769b38778e38fd0dc54c7b",
+      "openimsdk_tools_imports": [
+        "github.com/openimsdk/tools/errs",
+        "github.com/openimsdk/tools/log"
+      ],
+      "openimsdk_proto_imports": []
+    },
+    {
+      "source_path": "internal/rpc/meeting/catalog.go",
+      "proposed_target_path": "internal/service/meeting/catalog.go",
+      "lines": 72,
+      "upstream_lines": 0,
+      "sha256": "df06163f43b5b61f2a5e1443d9d9c50016f9fdd5a3a016b59691acb81f54e9c0",
+      "openimsdk_tools_imports": [
+        "github.com/openimsdk/tools/errs"
+      ],
+      "openimsdk_proto_imports": [
+        "github.com/openimsdk/protocol/openmeeting/meeting"
+      ]
+    },
+    {
+      "source_path": "internal/rpc/meeting/invite_key_confirmation.go",
+      "proposed_target_path": "internal/service/meeting/invite_key_confirmation.go",
+      "lines": 121,
+      "upstream_lines": 0,
+      "sha256": "f7509119fcb6ad1bf3030e8a7e084613ba958d9db5651db234b1913a493ed195",
+      "openimsdk_tools_imports": [],
+      "openimsdk_proto_imports": []
+    },
+    {
+      "source_path": "internal/rpc/user/contact.go",
+      "proposed_target_path": "internal/service/user/contact.go",
+      "lines": 1247,
+      "upstream_lines": 0,
+      "sha256": "cf7fe99ea330087785d9a7091bbea109788d97bcf2e923511959a930e43bc1de",
+      "openimsdk_tools_imports": [
+        "github.com/openimsdk/tools/errs"
+      ],
+      "openimsdk_proto_imports": []
+    },
+    {
+      "source_path": "internal/rpc/user/session.go",
+      "proposed_target_path": "internal/service/user/session.go",
+      "lines": 875,
+      "upstream_lines": 0,
+      "sha256": "3ae4ed3f4c969dc746194f1c1948c89c8a21602a69fb2b1e020fc8af0010bd8b",
+      "openimsdk_tools_imports": [
+        "github.com/openimsdk/tools/errs",
+        "github.com/openimsdk/tools/log"
+      ],
+      "openimsdk_proto_imports": [
+        "github.com/openimsdk/protocol/openmeeting/meeting"
+      ]
+    },
+    {
+      "source_path": "pkg/agentrpc/agent_rpc.go",
+      "proposed_target_path": "internal/contracts/agent/agent_rpc.go",
+      "lines": 206,
+      "upstream_lines": 0,
+      "sha256": "f15e260055ccdabc070178a845ec224783e0a7303a9cb7747a87e86df24fc497",
+      "openimsdk_tools_imports": [],
+      "openimsdk_proto_imports": []
+    },
+    {
+      "source_path": "pkg/callrpc/call_rpc.go",
+      "proposed_target_path": "internal/contracts/call/call_rpc.go",
+      "lines": 325,
+      "upstream_lines": 0,
+      "sha256": "b37b6e610ce9ee271b51036ef57c23be4782f946b3f437d2b5aa308e913492a9",
+      "openimsdk_tools_imports": [],
+      "openimsdk_proto_imports": []
+    },
+    {
+      "source_path": "pkg/common/cachekey/session.go",
+      "proposed_target_path": "internal/storage/cachekey/session.go",
+      "lines": 35,
+      "upstream_lines": 0,
+      "sha256": "f10e86956bcf7ed8a2ad960f85f47df7317bdd0dd819979c612db6c43220d578",
+      "openimsdk_tools_imports": [],
+      "openimsdk_proto_imports": []
+    },
+    {
+      "source_path": "pkg/common/inflight/inflight.go",
+      "proposed_target_path": "internal/pkg/inflight/inflight.go",
+      "lines": 41,
+      "upstream_lines": 0,
+      "sha256": "f1129bd187acacc0d0e10db54704964dd66cde58d68c027c6de1dd5ae31ccbba",
+      "openimsdk_tools_imports": [],
+      "openimsdk_proto_imports": []
+    },
+    {
+      "source_path": "pkg/common/storage/cache/redis/session.go",
+      "proposed_target_path": "internal/storage/cache/redis/session.go",
+      "lines": 230,
+      "upstream_lines": 0,
+      "sha256": "c5fea23aa0a6d45894e256f118a4f878cb8ab8abdedaa83258a63d62d8fc8ae4",
+      "openimsdk_tools_imports": [
+        "github.com/openimsdk/tools/errs"
+      ],
+      "openimsdk_proto_imports": []
+    },
+    {
+      "source_path": "pkg/common/storage/cache/session.go",
+      "proposed_target_path": "internal/storage/cache/session.go",
+      "lines": 46,
+      "upstream_lines": 0,
+      "sha256": "87b4e285fe0ccdb38383b5c24fa5faec41a63aa411fb8049c8774df62a764c7d",
+      "openimsdk_tools_imports": [],
+      "openimsdk_proto_imports": []
+    },
+    {
+      "source_path": "pkg/common/storage/controller/session.go",
+      "proposed_target_path": "internal/storage/repo/session.go",
+      "lines": 245,
+      "upstream_lines": 0,
+      "sha256": "548f249a665b396a4a10e6cb2d147f829aa7e04801d2133cba11a4c964260b16",
+      "openimsdk_tools_imports": [
+        "github.com/openimsdk/tools/errs"
+      ],
+      "openimsdk_proto_imports": []
+    },
+    {
+      "source_path": "pkg/common/storage/database/contact.go",
+      "proposed_target_path": "internal/storage/store/contact.go",
+      "lines": 59,
+      "upstream_lines": 0,
+      "sha256": "9dc456280419b96ce58ae5ea57e5a9ca1647865c0bf073cd59fe332465ad85e7",
+      "openimsdk_tools_imports": [],
+      "openimsdk_proto_imports": []
+    },
+    {
+      "source_path": "pkg/common/storage/database/mgo/contact.go",
+      "proposed_target_path": "internal/storage/mgo/contact.go",
+      "lines": 877,
+      "upstream_lines": 0,
+      "sha256": "042c2c958aa9e200e23808d1af76d7bf7f3ae292efee2d14a8d24680d6b24499",
+      "openimsdk_tools_imports": [
+        "github.com/openimsdk/tools/db/mongoutil",
+        "github.com/openimsdk/tools/errs"
+      ],
+      "openimsdk_proto_imports": []
+    },
+    {
+      "source_path": "pkg/common/storage/database/mgo/push_token.go",
+      "proposed_target_path": "internal/storage/mgo/push_token.go",
+      "lines": 131,
+      "upstream_lines": 0,
+      "sha256": "d5a72504cfdaef174e9159eb8670844fedece3e1778eb490c2cecdc72d851df2",
+      "openimsdk_tools_imports": [
+        "github.com/openimsdk/tools/db/mongoutil",
+        "github.com/openimsdk/tools/errs"
+      ],
+      "openimsdk_proto_imports": []
+    },
+    {
+      "source_path": "pkg/common/storage/database/mgo/session.go",
+      "proposed_target_path": "internal/storage/mgo/session.go",
+      "lines": 250,
+      "upstream_lines": 0,
+      "sha256": "80f0cff982e7e03f71aa8c411d92907ed464b15d58da00beaceddd633b6e8447",
+      "openimsdk_tools_imports": [
+        "github.com/openimsdk/tools/db/mongoutil",
+        "github.com/openimsdk/tools/errs"
+      ],
+      "openimsdk_proto_imports": []
+    },
+    {
+      "source_path": "pkg/common/storage/database/push_token.go",
+      "proposed_target_path": "internal/storage/store/push_token.go",
+      "lines": 15,
+      "upstream_lines": 0,
+      "sha256": "d5f0ffda1316dd6cc30b1a9d02a4f266accdb9dbb44c58df2496c46d81a7c2ad",
+      "openimsdk_tools_imports": [],
+      "openimsdk_proto_imports": []
+    },
+    {
+      "source_path": "pkg/common/storage/database/session.go",
+      "proposed_target_path": "internal/storage/store/session.go",
+      "lines": 22,
+      "upstream_lines": 0,
+      "sha256": "f977d50898234317befa86926ad85b976a6ed237e7c4165bd8702a1776b3b850",
+      "openimsdk_tools_imports": [],
+      "openimsdk_proto_imports": []
+    },
+    {
+      "source_path": "pkg/common/storage/model/contact.go",
+      "proposed_target_path": "internal/storage/model/contact.go",
+      "lines": 122,
+      "upstream_lines": 0,
+      "sha256": "a7d495399091b19faac0ad1da995bc4df062f330888d99a58422b771b23b231a",
+      "openimsdk_tools_imports": [],
+      "openimsdk_proto_imports": []
+    },
+    {
+      "source_path": "pkg/common/storage/model/push_token.go",
+      "proposed_target_path": "internal/storage/model/push_token.go",
+      "lines": 12,
+      "upstream_lines": 0,
+      "sha256": "28fa59ad0dcb76027242fe3c3a071e33ae74d3f4f5c75aebd5c4a504c95ff3a8",
+      "openimsdk_tools_imports": [],
+      "openimsdk_proto_imports": []
+    },
+    {
+      "source_path": "pkg/common/storage/model/session.go",
+      "proposed_target_path": "internal/storage/model/session.go",
+      "lines": 104,
+      "upstream_lines": 0,
+      "sha256": "5482fd5da2e60d09e559c5e632e32ad062f37029bdd3aa7bb8e9201a82d914f5",
+      "openimsdk_tools_imports": [],
+      "openimsdk_proto_imports": []
+    },
+    {
+      "source_path": "pkg/contactrpc/contact_rpc.go",
+      "proposed_target_path": "internal/contracts/contact/contact_rpc.go",
+      "lines": 415,
+      "upstream_lines": 0,
+      "sha256": "b888e1121f63be1f593dfcfa17053ca9398f0d14270d09dad2f6b7545bd3e4c7",
+      "openimsdk_tools_imports": [],
+      "openimsdk_proto_imports": []
+    },
+    {
+      "source_path": "pkg/events/events.go",
+      "proposed_target_path": "internal/events/events.go",
+      "lines": 287,
+      "upstream_lines": 0,
+      "sha256": "9689864a9287bd8722e8f29267286f8de58606a0ecda64c4fa96f08dd2cc4edc",
+      "openimsdk_tools_imports": [],
+      "openimsdk_proto_imports": []
+    },
+    {
+      "source_path": "pkg/events/presence.go",
+      "proposed_target_path": "internal/events/presence.go",
+      "lines": 336,
+      "upstream_lines": 0,
+      "sha256": "9610a436260e771859da6406654f99c08d13b476d67daa65eec363d10ae67a6b",
+      "openimsdk_tools_imports": [],
+      "openimsdk_proto_imports": []
+    },
+    {
+      "source_path": "pkg/events/session_contract.go",
+      "proposed_target_path": "internal/events/session_contract.go",
+      "lines": 213,
+      "upstream_lines": 0,
+      "sha256": "af06fcd58cf3594b4e42c3ba0a5448303b449f79ffef8f0594d4ddeac02dd66d",
+      "openimsdk_tools_imports": [],
+      "openimsdk_proto_imports": []
+    },
+    {
+      "source_path": "pkg/push/dispatcher.go",
+      "proposed_target_path": "internal/push/dispatcher.go",
+      "lines": 145,
+      "upstream_lines": 0,
+      "sha256": "3669f49901c58443dd76c0d3309c5cd158d4055a73da210e29475b03cd5f8e3f",
+      "openimsdk_tools_imports": [
+        "github.com/openimsdk/tools/log"
+      ],
+      "openimsdk_proto_imports": []
+    },
+    {
+      "source_path": "pkg/push/fcm.go",
+      "proposed_target_path": "internal/push/fcm.go",
+      "lines": 351,
+      "upstream_lines": 0,
+      "sha256": "bbceb3873e3b2826ec049b104deee783b9a293641d2ef67e5bd399bd6254d014",
+      "openimsdk_tools_imports": [],
+      "openimsdk_proto_imports": []
+    },
+    {
+      "source_path": "pkg/push/mipush.go",
+      "proposed_target_path": "internal/push/mipush.go",
+      "lines": 144,
+      "upstream_lines": 0,
+      "sha256": "41fb5f977f8a9568204d3a18139daf5b4148c9e34c72ed26eff4c4d63d2e80b1",
+      "openimsdk_tools_imports": [],
+      "openimsdk_proto_imports": []
+    },
+    {
+      "source_path": "pkg/push/types.go",
+      "proposed_target_path": "internal/push/types.go",
+      "lines": 76,
+      "upstream_lines": 0,
+      "sha256": "8edd4bf071187a217e7f5e7f30f9132c685c56994d4dc7035d0beba8fe8b70d6",
+      "openimsdk_tools_imports": [],
+      "openimsdk_proto_imports": []
+    },
+    {
+      "source_path": "pkg/push/webhook.go",
+      "proposed_target_path": "internal/push/webhook.go",
+      "lines": 92,
+      "upstream_lines": 0,
+      "sha256": "91672ad258f6f0f7cc70de70b1907ccbc6449d11e2b2fe07ebb384ec370b2033",
+      "openimsdk_tools_imports": [],
+      "openimsdk_proto_imports": []
+    },
+    {
+      "source_path": "pkg/rtc/livekit/agent_token.go",
+      "proposed_target_path": "internal/rtc/livekit/agent_token.go",
+      "lines": 232,
+      "upstream_lines": 0,
+      "sha256": "31e1d4ff9d89dbe0ad869036c81b60eadf55dd3022295f4cb18104506fb367b3",
+      "openimsdk_tools_imports": [
+        "github.com/openimsdk/tools/errs",
+        "github.com/openimsdk/tools/log"
+      ],
+      "openimsdk_proto_imports": []
+    },
+    {
+      "source_path": "pkg/rtc/livekit/signal_admission.go",
+      "proposed_target_path": "internal/rtc/livekit/signal_admission.go",
+      "lines": 272,
+      "upstream_lines": 0,
+      "sha256": "38ae48b88b5ca32fb521b79d59c528b00f3250aa3ec47af5d84389f596379ad3",
+      "openimsdk_tools_imports": [],
+      "openimsdk_proto_imports": [
+        "github.com/openimsdk/protocol/openmeeting/meeting"
+      ]
+    },
+    {
+      "source_path": "pkg/sessionrpc/session_rpc.go",
+      "proposed_target_path": "internal/contracts/session/session_rpc.go",
+      "lines": 295,
+      "upstream_lines": 0,
+      "sha256": "0c2bff5a10485aa37e5796980c93fc0a1810edd89abee3e95bf15d13c6e08b92",
+      "openimsdk_tools_imports": [],
+      "openimsdk_proto_imports": []
+    }
+  ],
+  "web_static_files": [
+    {
+      "source_path": "internal/api/admin/web/app.css",
+      "proposed_target_path": "internal/api/admin/web/app.css",
+      "lines": 349,
+      "upstream_lines": 0,
+      "sha256": "cc3d33b00e5cd4e6f4c291537b9808eba3232803ff89ea3e57172592ff88f323",
+      "openimsdk_tools_imports": [],
+      "openimsdk_proto_imports": []
+    },
+    {
+      "source_path": "internal/api/admin/web/app.js",
+      "proposed_target_path": "internal/api/admin/web/app.js",
+      "lines": 1937,
+      "upstream_lines": 0,
+      "sha256": "e8e7cf3e55858e7a3e635a0a9885a211fadb5db6ddf63f34c8ddbf776e0da23c",
+      "openimsdk_tools_imports": [],
+      "openimsdk_proto_imports": []
+    },
+    {
+      "source_path": "internal/api/admin/web/index.html",
+      "proposed_target_path": "internal/api/admin/web/index.html",
+      "lines": 301,
+      "upstream_lines": 0,
+      "sha256": "78267986ab8afa4af31ac5ba4250bb34d2290b6547916cf41fa3fa7d1f3801a3",
+      "openimsdk_tools_imports": [],
+      "openimsdk_proto_imports": []
+    },
+    {
+      "source_path": "internal/api/admin/web/locale.js",
+      "proposed_target_path": "internal/api/admin/web/locale.js",
+      "lines": 320,
+      "upstream_lines": 0,
+      "sha256": "2ee5884a82a987bf4c9470cacd7dd5b27a0186f66d3e6b80ff83ac6d21003e99",
+      "openimsdk_tools_imports": [],
+      "openimsdk_proto_imports": []
+    }
+  ]
+}

@@ -1,0 +1,135 @@
+# Copyright 2026 Cohavora Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+services:
+  mongo:
+    image: mongo:6.0.2
+    container_name: cohavora-mongo
+    restart: unless-stopped
+    ports:
+      - "37017:27017"
+    environment:
+      MONGO_INITDB_DATABASE: openmeeting_v1
+      TZ: UTC
+    volumes:
+      - cohavora-mongo-data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')", "--quiet"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - cohavora
+
+  redis:
+    image: redis:7.0.0
+    container_name: cohavora-redis
+    restart: unless-stopped
+    ports:
+      - "16379:6379"
+    command:
+      - redis-server
+      - --appendonly
+      - "yes"
+      - --requirepass
+      - "${COHAVORA_REDIS_PASSWORD:-cohavora_dev_redis}"
+    environment:
+      TZ: UTC
+    volumes:
+      - cohavora-redis-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"${COHAVORA_REDIS_PASSWORD:-cohavora_dev_redis}\" ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    networks:
+      - cohavora
+
+  livekit:
+    image: livekit/livekit-server@sha256:25cd902de7cacbd5f1f779f6a6ac1eae20ba8f56b0935934ce6b0ab80d1e3d20
+    container_name: cohavora-livekit
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:17883:7880"
+      - "17881:7881"
+      - "17882:7882/udp"
+    command:
+      - --bind
+      - "0.0.0.0"
+    environment:
+      TZ: UTC
+      LIVEKIT_CONFIG: |
+        port: 7880
+        rtc:
+          tcp_port: 7881
+          udp_port: 7882
+          use_external_ip: false
+        redis:
+          address: redis:6379
+          password: "${COHAVORA_REDIS_PASSWORD:-cohavora_dev_redis}"
+        keys:
+          "${COHAVORA_LIVEKIT_API_KEY:-APICohavoraDevKey}": "${COHAVORA_LIVEKIT_API_SECRET:-CohavoraDevLiveKitSecret0123456789}"
+        webhook:
+          api_key: "${COHAVORA_LIVEKIT_API_KEY:-APICohavoraDevKey}"
+          urls:
+            - "http://cohavora-server:11102/webhook/livekit"
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - cohavora
+
+  cohavora-server:
+    build:
+      context: ..
+      dockerfile: deployments/Dockerfile
+    container_name: cohavora-server
+    restart: unless-stopped
+    ports:
+      - "11102:11102"
+      - "11022:11022"
+      - "17880:17880"
+      - "21100:21100"
+    environment:
+      TZ: UTC
+      COHAVORA_PUBLIC_TOKEN_SECRET: "${COHAVORA_PUBLIC_TOKEN_SECRET:-cohavora-dev-public-jwt-secret-change-in-production-32b}"
+      COHAVORA_ADMIN_TOKEN_SECRET: "${COHAVORA_ADMIN_TOKEN_SECRET:-cohavora-dev-admin-jwt-secret-change-in-production-32b}"
+      COHAVORA_MONGO_URI: "${COHAVORA_MONGO_URI:-mongodb://mongo:27017/openmeeting_v1}"
+      COHAVORA_REDIS_ADDR: "${COHAVORA_REDIS_ADDR:-redis:6379}"
+      COHAVORA_REDIS_PASSWORD: "${COHAVORA_REDIS_PASSWORD:-cohavora_dev_redis}"
+      COHAVORA_LIVEKIT_URL: "${COHAVORA_LIVEKIT_URL:-ws://127.0.0.1:17880}"
+      COHAVORA_LIVEKIT_INNER_URL: "${COHAVORA_LIVEKIT_INNER_URL:-http://livekit:7880}"
+      COHAVORA_LIVEKIT_API_KEY: "${COHAVORA_LIVEKIT_API_KEY:-APICohavoraDevKey}"
+      COHAVORA_LIVEKIT_API_SECRET: "${COHAVORA_LIVEKIT_API_SECRET:-CohavoraDevLiveKitSecret0123456789}"
+      COHAVORA_ALLOW_PUBLIC_REGISTER: "${COHAVORA_ALLOW_PUBLIC_REGISTER:-true}"
+      OPENMEETING_ORG_FOUNDERS: "${OPENMEETING_ORG_FOUNDERS:-}"
+    volumes:
+      - cohavora-logs:/app/logs
+      # Optional: mount a custom server.yml when overriding non-env settings:
+      # - ./server.yml:/app/config/server.yml:ro
+    depends_on:
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      livekit:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:11102/readyz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - cohavora
+
+volumes:
+  cohavora-mongo-data:
+  cohavora-redis-data:
+  cohavora-logs:
+
+networks:
+  cohavora:
+    driver: bridge

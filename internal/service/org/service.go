@@ -1,0 +1,449 @@
+// Copyright 2026 Cohavora Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+// Package org implements founder-managed organization tree snapshots, compact delta commits,
+// crash-recoverable WAL writes, and paginated organization directory read models.
+package org
+
+import (
+	"context"
+	"strings"
+	"sync"
+	"time"
+
+	goredis "github.com/redis/go-redis/v9"
+	"go.uber.org/zap"
+
+	"github.com/a980374208/cohavora-server/internal/dto"
+	"github.com/a980374208/cohavora-server/internal/events"
+	"github.com/a980374208/cohavora-server/internal/pkg/errs"
+	"github.com/a980374208/cohavora-server/internal/repo"
+	"github.com/a980374208/cohavora-server/internal/repo/model"
+	rediskeys "github.com/a980374208/cohavora-server/internal/repo/redis"
+)
+
+const (
+	orgWriteLockTTL         = 30 * time.Second
+	orgWriteLockWaitTimeout = 15 * time.Second
+)
+
+// SessionRevoker revokes all active sessions for a target user when needed by admin workflows.
+type SessionRevoker interface {
+	RevokeAllUserSessions(ctx context.Context, req *dto.RevokeAllUserSessionsReq) (*dto.RevokeAllUserSessionsResp, error)
+}
+
+// OrgPageStore provides aggregated overview and paginated query operations for the admin console.
+type OrgPageStore interface {
+	GetOverviewCounts(ctx context.Context, deptIDs []string) (*OrgOverviewCounts, error)
+	QueryUsers(ctx context.Context, req *OrgUserPageQuery) (*OrgUsersQueryResp, error)
+	QueryEmployeeRecords(ctx context.Context, req *OrgEmployeeRecordsQuery) (*OrgEmployeeRecordsResp, error)
+}
+
+// OrgJournalStore persists and replays pending WAL write plans in `org_meta`.
+type OrgJournalStore interface {
+	Pending(ctx context.Context) (*OrgWritePlan, error)
+	Save(ctx context.Context, plan *OrgWritePlan) error
+	Finish(ctx context.Context, key string) error
+}
+
+// Service defines the organization management service API.
+type Service interface {
+	ResumeOrgWrite(ctx context.Context) (applied bool, treeVersion int64, err error)
+	GetOrgSnapshot(ctx context.Context) (*OrgSnapshotResp, error)
+	ApplyOrgSnapshot(ctx context.Context, operatorUserID, operatorAccount string, req *ApplyOrgSnapshotReq) (*ApplyOrgSnapshotResp, error)
+	CommitOrgChanges(ctx context.Context, operatorUserID, operatorAccount string, req *CommitOrgChangesReq) (*CommitOrgChangesResp, error)
+	UpsertDepartment(ctx context.Context, req *UpsertDepartmentReq) (*UpsertDepartmentResp, error)
+	GetOrgOverview(ctx context.Context) (*OrgOverviewResp, error)
+	GetOrgMemberships(ctx context.Context, page int64) (*OrgMembershipsResp, error)
+	QueryOrgUsers(ctx context.Context, req *OrgUserPageQuery) (*OrgUsersQueryResp, error)
+	GetOrgEmployeeRecords(ctx context.Context, page int64) (*OrgEmployeeRecordsResp, error)
+	QueryOrgEmployeeRecords(ctx context.Context, req *OrgEmployeeRecordsQuery) (*OrgEmployeeRecordsResp, error)
+}
+
+// Dependencies configures an org Service instance.
+type Dependencies struct {
+	Users          repo.UserStore
+	Contacts       repo.ContactDB
+	Redis          goredis.UniversalClient
+	EventHub       *events.Hub
+	TxRunner       repo.TxRunner
+	SessionRevoker SessionRevoker
+	PageStore      OrgPageStore
+	Journal        OrgJournalStore
+	Logger         *zap.Logger
+}
+
+type service struct {
+	users          repo.UserStore
+	contacts       repo.ContactDB
+	rdb            goredis.UniversalClient
+	eventHub       *events.Hub
+	txRunner       repo.TxRunner
+	sessionRevoker SessionRevoker
+	pageStore      OrgPageStore
+	journal        OrgJournalStore
+	logger         *zap.Logger
+	orgMu          sync.RWMutex
+}
+
+// New constructs an organization Service from deps.
+func New(deps Dependencies) (Service, error) {
+	if deps.Contacts == nil {
+		return nil, errs.ErrInternalServer.WrapMsg("contact store is required")
+	}
+	log := deps.Logger
+	if log == nil {
+		log = zap.NewNop()
+	}
+	return &service{
+		users:          deps.Users,
+		contacts:       deps.Contacts,
+		rdb:            deps.Redis,
+		eventHub:       deps.EventHub,
+		txRunner:       deps.TxRunner,
+		sessionRevoker: deps.SessionRevoker,
+		pageStore:      deps.PageStore,
+		journal:        deps.Journal,
+		logger:         log,
+	}, nil
+}
+
+func (s *service) withOrgWriteLock(ctx context.Context, fn func() error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.orgMu.Lock()
+	defer s.orgMu.Unlock()
+
+	if s.rdb != nil {
+		lockCtx, cancel := context.WithTimeout(ctx, orgWriteLockWaitTimeout)
+		release, err := rediskeys.AcquireDistributedLock(
+			lockCtx,
+			s.rdb,
+			rediskeys.OrgWriteLockKey(),
+			orgWriteLockTTL,
+			25*time.Millisecond,
+		)
+		cancel()
+		if err != nil {
+			return errs.WrapMsg(err, "acquire organization write lock failed")
+		}
+		defer release()
+	}
+	return fn()
+}
+
+func (s *service) ResumeOrgWrite(ctx context.Context) (bool, int64, error) {
+	if s.journal == nil {
+		return false, 0, nil
+	}
+	var (
+		p       *OrgWritePlan
+		version int64
+	)
+	if err := s.withOrgWriteLock(ctx, func() error {
+		var rErr error
+		p, version, rErr = s.resumeOrgWrite(ctx)
+		return rErr
+	}); err != nil {
+		return false, 0, err
+	}
+	if p == nil {
+		return false, 0, nil
+	}
+	if s.eventHub != nil {
+		_ = s.eventHub.PublishOrgTreeUpdated(ctx, version)
+	}
+	return true, version, nil
+}
+
+func (s *service) GetOrgSnapshot(ctx context.Context) (*OrgSnapshotResp, error) {
+	var resp *OrgSnapshotResp
+	err := s.withSettledOrgRead(ctx, func() error {
+		var bErr error
+		resp, bErr = s.buildOrgSnapshotData(ctx)
+		return bErr
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resp, nil
+}
+
+func (s *service) ApplyOrgSnapshot(ctx context.Context, operatorUserID, operatorAccount string, req *ApplyOrgSnapshotReq) (*ApplyOrgSnapshotResp, error) {
+	if req == nil {
+		return nil, errs.ErrArgs.WrapMsg("invalid org snapshot payload")
+	}
+	version, notified, updatedUsersCount, _, err := s.applyOrgChanges(ctx, operatorUserID, operatorAccount, *req, false)
+	if err != nil {
+		return nil, err
+	}
+	// buildOrgSnapshotData is read-only and returns the newly applied state under the same orgMu lock or right after.
+	snap, err := s.GetOrgSnapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &ApplyOrgSnapshotResp{
+		OrgCode:                       snap.OrgCode,
+		TreeVersion:                   version,
+		MemberVisibility:              snap.MemberVisibility,
+		CrossDepartmentProfileDetails: snap.CrossDepartmentProfileDetails,
+		OrgTreeMemberCounts:           snap.OrgTreeMemberCounts,
+		Departments:                   snap.Departments,
+		Members:                       snap.Members,
+		Users:                         snap.Users,
+		EmployeeRecords:               snap.EmployeeRecords,
+		Notified:                      notified,
+		UpdatedUsersCount:             updatedUsersCount,
+	}, nil
+}
+
+func (s *service) CommitOrgChanges(ctx context.Context, operatorUserID, operatorAccount string, req *CommitOrgChangesReq) (*CommitOrgChangesResp, error) {
+	if req == nil {
+		return nil, errs.ErrArgs.WrapMsg("invalid org commit payload")
+	}
+	version, notified, updatedUsersCount, remap, err := s.applyOrgChanges(ctx, operatorUserID, operatorAccount, *req, true)
+	if err != nil {
+		return nil, err
+	}
+	return &CommitOrgChangesResp{
+		TreeVersion:       version,
+		Notified:          notified,
+		UpdatedUsersCount: updatedUsersCount,
+		DepartmentIDs:     remap,
+	}, nil
+}
+
+func (s *service) UpsertDepartment(ctx context.Context, req *UpsertDepartmentReq) (*UpsertDepartmentResp, error) {
+	if req == nil || strings.TrimSpace(req.Path) == "" {
+		return nil, errs.ErrArgs.WrapMsg("department path is required")
+	}
+	if s.contacts == nil {
+		return nil, errs.ErrInternalServer.WrapMsg("contact storage unavailable")
+	}
+	var (
+		depts []*model.OrgDepartment
+		ver   int64
+	)
+	if err := s.withOrgWriteLock(ctx, func() error {
+		if err := s.finishPendingOrgWrite(ctx); err != nil {
+			return err
+		}
+		var err error
+		depts, err = s.contacts.EnsureDepartmentPath(ctx, req.Path)
+		if err != nil {
+			return err
+		}
+		if len(depts) > 0 && req.SortOrder != 0 {
+			leaf := depts[len(depts)-1]
+			leaf.SortOrder = req.SortOrder
+			if err := s.contacts.UpsertDepartment(ctx, leaf); err != nil {
+				return err
+			}
+		}
+		ver, err = s.contacts.BumpOrgTreeVersion(ctx, time.Now().UnixMilli())
+		if err != nil {
+			return err
+		}
+		if s.eventHub != nil {
+			_ = s.eventHub.PublishOrgTreeUpdated(ctx, ver)
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	out := make([]OrgDeptPayload, 0, len(depts))
+	for _, d := range depts {
+		if d == nil {
+			continue
+		}
+		out = append(out, OrgDeptPayload{
+			DeptID:           d.DeptID,
+			DeptCode:         d.DeptCode,
+			ParentID:         d.ParentID,
+			Name:             d.Name,
+			AncestorPath:     d.AncestorPath,
+			SortOrder:        d.SortOrder,
+			MemberVisibility: model.NormalizeDeptMemberVisibility(d.MemberVisibility),
+			Version:          d.Version,
+		})
+	}
+	return &UpsertDepartmentResp{
+		Departments: out,
+		TreeVersion: ver,
+	}, nil
+}
+
+func (s *service) GetOrgOverview(ctx context.Context) (*OrgOverviewResp, error) {
+	var resp *OrgOverviewResp
+	err := s.withSettledOrgRead(ctx, func() error {
+		if s.pageStore == nil {
+			return errs.ErrInternalServer.WrapMsg("organization reader unavailable")
+		}
+		var err error
+		resp, err = s.orgOverview(ctx)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resp, nil
+}
+
+func (s *service) orgOverview(ctx context.Context) (*OrgOverviewResp, error) {
+	depts, version, err := s.contacts.ListDepartments(ctx)
+	if err != nil {
+		return nil, err
+	}
+	deptList := make([]OrgDeptPayload, 0, len(depts))
+	deptIDs := make([]string, 0, len(depts))
+	for _, d := range depts {
+		deptIDs = append(deptIDs, d.DeptID)
+		deptList = append(deptList, OrgDeptPayload{
+			DeptID:           d.DeptID,
+			DeptCode:         d.DeptCode,
+			Name:             d.Name,
+			ParentID:         d.ParentID,
+			AncestorPath:     d.AncestorPath,
+			SortOrder:        d.SortOrder,
+			MemberVisibility: model.NormalizeDeptMemberVisibility(d.MemberVisibility),
+			Version:          d.Version,
+		})
+	}
+	counts, err := s.pageStore.GetOverviewCounts(ctx, deptIDs)
+	if err != nil {
+		return nil, err
+	}
+	if counts == nil {
+		counts = &OrgOverviewCounts{}
+	}
+	if counts.DepartmentCounts == nil {
+		counts.DepartmentCounts = []OrgDepartmentCounts{}
+	}
+	if counts.TreeMemberGroups == nil {
+		counts.TreeMemberGroups = []OrgTreeMemberGroup{}
+	}
+	var orgCode string
+	if len(depts) > 0 {
+		orgCode, err = s.contacts.GetOrgCode(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+	visibility, err := s.contacts.GetOrgMemberVisibility(ctx)
+	if err != nil {
+		return nil, err
+	}
+	visibility = model.NormalizeOrgMemberVisibility(visibility)
+	details, err := s.contacts.GetCrossDepartmentProfileDetails(ctx)
+	if err != nil {
+		return nil, err
+	}
+	treeCounts, err := s.contacts.GetOrgTreeMemberCounts(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &OrgOverviewResp{
+		TreeVersion:                   version,
+		OrgCode:                       orgCode,
+		Departments:                   deptList,
+		DepartmentCounts:              counts.DepartmentCounts,
+		TreeMemberGroups:              counts.TreeMemberGroups,
+		UserCount:                     counts.UserCount,
+		OrgUserCount:                  counts.OrgUserCount,
+		RecordCount:                   counts.RecordCount,
+		MemberVisibility:              visibility,
+		CrossDepartmentProfileDetails: details,
+		OrgTreeMemberCounts:           treeCounts,
+	}, nil
+}
+
+func (s *service) GetOrgMemberships(ctx context.Context, _ int64) (*OrgMembershipsResp, error) {
+	var version int64
+	var rows []OrgMemberPayload
+	err := s.withSettledOrgRead(ctx, func() error {
+		depts, v, err := s.contacts.ListDepartments(ctx)
+		if err != nil {
+			return err
+		}
+		links, err := s.contacts.ListAllDepartmentMembers(ctx)
+		if err != nil {
+			return err
+		}
+		version = v
+		deptIDs := make(map[string]bool, len(depts))
+		for _, dept := range depts {
+			deptIDs[dept.DeptID] = true
+		}
+		rows = make([]OrgMemberPayload, 0, len(links))
+		for _, m := range links {
+			if deptIDs[m.DeptID] {
+				rows = append(rows, OrgMemberPayload{
+					DeptID:    m.DeptID,
+					UserID:    m.UserID,
+					IsLeader:  m.IsLeader,
+					SortOrder: m.SortOrder,
+				})
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &OrgMembershipsResp{
+		TreeVersion: version,
+		Members:     rows,
+	}, nil
+}
+
+func (s *service) QueryOrgUsers(ctx context.Context, req *OrgUserPageQuery) (*OrgUsersQueryResp, error) {
+	if req == nil {
+		return nil, errs.ErrArgs.WrapMsg("invalid user page query")
+	}
+	var resp *OrgUsersQueryResp
+	err := s.withSettledOrgRead(ctx, func() error {
+		if s.pageStore == nil {
+			return errs.ErrInternalServer.WrapMsg("organization reader unavailable")
+		}
+		var err error
+		resp, err = s.pageStore.QueryUsers(ctx, req)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	if resp != nil && resp.Rows == nil {
+		resp.Rows = []OrgUserPageRow{}
+	}
+	return resp, nil
+}
+
+func (s *service) GetOrgEmployeeRecords(ctx context.Context, page int64) (*OrgEmployeeRecordsResp, error) {
+	return s.QueryOrgEmployeeRecords(ctx, &OrgEmployeeRecordsQuery{Page: page})
+}
+
+func (s *service) QueryOrgEmployeeRecords(ctx context.Context, req *OrgEmployeeRecordsQuery) (*OrgEmployeeRecordsResp, error) {
+	if req == nil {
+		req = &OrgEmployeeRecordsQuery{}
+	}
+	var resp *OrgEmployeeRecordsResp
+	err := s.withSettledOrgRead(ctx, func() error {
+		if s.pageStore == nil {
+			return errs.ErrInternalServer.WrapMsg("organization reader unavailable")
+		}
+		var err error
+		resp, err = s.pageStore.QueryEmployeeRecords(ctx, req)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	if resp != nil && resp.Rows == nil {
+		resp.Rows = []OrgEmployeeRecordPayload{}
+	}
+	return resp, nil
+}

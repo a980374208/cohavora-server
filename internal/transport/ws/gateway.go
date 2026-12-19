@@ -1,0 +1,1040 @@
+// Copyright 2026 Cohavora Authors.
+// SPDX-License-Identifier: Apache-2.0
+
+// Package ws implements the WebSocket real-time event and presence gateway.
+package ws
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
+	goredis "github.com/redis/go-redis/v9"
+	"go.uber.org/zap"
+
+	"github.com/a980374208/cohavora-server/internal/config"
+	"github.com/a980374208/cohavora-server/internal/dto"
+	"github.com/a980374208/cohavora-server/internal/events"
+	"github.com/a980374208/cohavora-server/internal/pkg/errs"
+	"github.com/a980374208/cohavora-server/internal/pkg/logger"
+	"github.com/a980374208/cohavora-server/internal/pkg/metrics"
+	"github.com/a980374208/cohavora-server/internal/pkg/reqctx"
+	"github.com/a980374208/cohavora-server/internal/pkg/safe"
+	"github.com/a980374208/cohavora-server/internal/repo/model"
+	redisrepo "github.com/a980374208/cohavora-server/internal/repo/redis"
+)
+
+const (
+	maxViewportWatch   = 200
+	maxFixedWatch      = 500
+	presenceBatchTick  = 200 * time.Millisecond
+	writeWait          = 10 * time.Second
+	pongWait           = 55 * time.Second
+	closeCodeKicked    = 4001
+	maxInboundMsgBytes = 64 * 1024
+)
+
+const (
+	ctxUserIDKey        = "opUserID"
+	ctxSessionIDKey     = "cohavora_session_id"
+	ctxDeviceIDKey      = "cohavora_device_id"
+	ctxPlatformKey      = "cohavora_platform"
+	ctxPlatformGroupKey = "cohavora_platform_group"
+	ctxOperationIDKey   = "operationID"
+)
+
+// SessionValidator validates live session state and enumerates active user sessions.
+type SessionValidator interface {
+	ValidateAccessToken(ctx context.Context, req *dto.ValidateAccessTokenReq) (*dto.ValidateAccessTokenResp, error)
+	ListUserSessions(ctx context.Context, req *dto.ListUserSessionsReq) (*dto.ListUserSessionsResp, error)
+}
+
+type sessionLivenessValidator interface {
+	ValidateSessionLiveness(ctx context.Context, userID, sessionID string) error
+}
+
+// ActiveCallFinder resolves a user's currently ringing incoming call during WS hello handshake.
+type ActiveCallFinder interface {
+	GetActiveIncomingCall(ctx context.Context, req *dto.GetActiveIncomingCallReq) (*dto.GetActiveIncomingCallResp, error)
+}
+
+// Options configures a WebSocket Gateway instance.
+type Options struct {
+	Redis       goredis.UniversalClient
+	EventHub    *events.Hub
+	CallFinder  ActiveCallFinder
+	Sessions    SessionValidator
+	TokenConfig config.TokenConfig
+	Metrics     *metrics.Registry
+	Logger      *zap.Logger
+}
+
+var upgrader = websocket.Upgrader{
+	ReadBufferSize:  4096,
+	WriteBufferSize: 4096,
+	CheckOrigin:     func(r *http.Request) bool { return true },
+}
+
+type clientFrame struct {
+	Type         string   `json:"type"`
+	ManualStatus string   `json:"manualStatus,omitempty"`
+	FixedUserIDs []string `json:"fixedUserIDs,omitempty"`
+	UserIDs      []string `json:"userIDs,omitempty"`
+}
+
+type clientConn struct {
+	id            string
+	userID        string
+	token         string
+	sessionID     string
+	deviceID      string
+	platform      string
+	platformGroup string
+	pingCount     int
+	ws            *websocket.Conn
+	sendCh        chan []byte
+	closeCh       chan struct{}
+	closeOne      sync.Once
+	log           *zap.Logger
+
+	watchMu       sync.RWMutex
+	fixedWatch    map[string]struct{}
+	viewportWatch map[string]struct{}
+
+	// indexedWatches mirrors the targets registered for this conn in Gateway.watchers.
+	// Guarded exclusively by Gateway.mu (never acquire watchMu under Gateway.mu).
+	indexedWatches map[string]struct{}
+
+	presMu      sync.Mutex
+	pendingPres map[string]events.PresenceRecord
+	manualState string
+}
+
+func (c *clientConn) closeSignal() {
+	c.closeOne.Do(func() { close(c.closeCh) })
+}
+
+func (c *clientConn) isWatching(targetUserID string) bool {
+	if targetUserID == c.userID {
+		return true
+	}
+	c.watchMu.RLock()
+	defer c.watchMu.RUnlock()
+	if _, ok := c.fixedWatch[targetUserID]; ok {
+		return true
+	}
+	_, ok := c.viewportWatch[targetUserID]
+	return ok
+}
+
+func (c *clientConn) queuePresence(rec events.PresenceRecord) {
+	c.presMu.Lock()
+	if c.pendingPres == nil {
+		c.pendingPres = make(map[string]events.PresenceRecord)
+	}
+	c.pendingPres[rec.UserID] = rec
+	c.presMu.Unlock()
+}
+
+func (c *clientConn) drainPresence() []events.PresenceRecord {
+	c.presMu.Lock()
+	defer c.presMu.Unlock()
+	if len(c.pendingPres) == 0 {
+		return nil
+	}
+	out := make([]events.PresenceRecord, 0, len(c.pendingPres))
+	for _, r := range c.pendingPres {
+		out = append(out, r)
+	}
+	c.pendingPres = make(map[string]events.PresenceRecord)
+	return out
+}
+
+func (c *clientConn) enqueue(raw []byte) {
+	select {
+	case c.sendCh <- raw:
+	default:
+		// Slow consumer: close cleanly instead of dropping events so client reconnects via since_seq.
+		if c.log != nil {
+			c.log.Warn("ws slow consumer send buffer full; closing connection",
+				zap.String("userID", c.userID),
+				zap.String("connID", c.id),
+			)
+		}
+		c.closeSignal()
+	}
+}
+
+// Gateway manages WebSocket event connections, sharded Redis Pub/Sub fan-out, and presence watches.
+type Gateway struct {
+	gatewayID string
+	rdb       goredis.UniversalClient
+	eventHub  *events.Hub
+	calls     ActiveCallFinder
+	sessions  SessionValidator
+	tokCfg    config.TokenConfig
+	metrics   *metrics.Registry
+	log       *zap.Logger
+	ctx       context.Context
+	cancel    context.CancelFunc
+
+	subReady     chan struct{}
+	subReadyOnce sync.Once
+
+	mu       sync.RWMutex
+	conns    map[string]map[string]*clientConn // userID -> connID -> conn
+	watchers map[string]map[*clientConn]struct{}
+}
+
+// NewGateway initializes a Gateway from opts and starts sharded Redis Pub/Sub listeners when Redis is configured.
+func NewGateway(opts Options) *Gateway {
+	log := opts.Logger
+	if log == nil {
+		log = zap.NewNop()
+	}
+	hub := opts.EventHub
+	if hub == nil && opts.Redis != nil {
+		hub = events.NewHub(opts.Redis)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	var subReady chan struct{}
+	if opts.Redis != nil {
+		subReady = make(chan struct{})
+	}
+	gw := &Gateway{
+		gatewayID: "gw_" + uuid.New().String()[:8],
+		rdb:       opts.Redis,
+		eventHub:  hub,
+		calls:     opts.CallFinder,
+		sessions:  opts.Sessions,
+		tokCfg:    opts.TokenConfig,
+		metrics:   opts.Metrics,
+		log:       log,
+		ctx:       ctx,
+		cancel:    cancel,
+		subReady:  subReady,
+		conns:     make(map[string]map[string]*clientConn),
+		watchers:  make(map[string]map[*clientConn]struct{}),
+	}
+	if opts.Redis != nil {
+		safe.Go(ctx, log, "ws-global-pubsub", gw.onPanic, func(context.Context) {
+			gw.runGlobalPubSub()
+		})
+	}
+	return gw
+}
+
+func (g *Gateway) onPanic(name string) {
+	if g != nil && g.metrics != nil {
+		g.metrics.IncBackgroundPanic(name)
+	}
+}
+
+func (g *Gateway) markSubReady() {
+	g.subReadyOnce.Do(func() {
+		if g.subReady != nil {
+			close(g.subReady)
+		}
+	})
+}
+
+func (g *Gateway) baseCtx() context.Context {
+	if g != nil && g.ctx != nil {
+		return g.ctx
+	}
+	return context.Background()
+}
+
+func (g *Gateway) updateConnMetricLocked() {
+	if g.metrics == nil {
+		return
+	}
+	total := 0
+	for _, userConns := range g.conns {
+		total += len(userConns)
+	}
+	g.metrics.SetWSConnections(float64(total))
+}
+
+// ActiveConnCount returns the number of currently tracked WebSocket connections.
+func (g *Gateway) ActiveConnCount() int {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	total := 0
+	for _, userConns := range g.conns {
+		total += len(userConns)
+	}
+	return total
+}
+
+// Close stops background Pub/Sub workers and closes all active WebSocket connections.
+func (g *Gateway) Close() {
+	if g.cancel != nil {
+		g.cancel()
+	}
+	g.markSubReady()
+	g.mu.Lock()
+	var active []*clientConn
+	for _, userConns := range g.conns {
+		for _, conn := range userConns {
+			active = append(active, conn)
+			conn.indexedWatches = nil
+		}
+	}
+	g.conns = make(map[string]map[string]*clientConn)
+	g.watchers = make(map[string]map[*clientConn]struct{})
+	g.updateConnMetricLocked()
+	g.mu.Unlock()
+	for _, conn := range active {
+		conn.closeSignal()
+		if conn.ws != nil {
+			_ = conn.ws.Close()
+		}
+	}
+}
+
+func (g *Gateway) handlePubSubMessage(msg *goredis.Message) {
+	if msg == nil {
+		return
+	}
+	switch {
+	case msg.Channel == events.PresencePubSubChannel():
+		var rec events.PresenceRecord
+		if err := json.Unmarshal([]byte(msg.Payload), &rec); err != nil {
+			return
+		}
+		g.fanoutPresence(rec)
+	case msg.Channel == events.OrgBroadcastPubSubChannel():
+		g.broadcastRaw([]byte(msg.Payload))
+	case strings.HasPrefix(msg.Channel, events.UserShardChannelPrefix):
+		if uid, rawEnv, ok := events.ParseShardedUserEvent([]byte(msg.Payload)); ok {
+			g.deliverToUser(uid, rawEnv)
+		}
+	}
+}
+
+func (g *Gateway) runGlobalPubSub() {
+	defer g.markSubReady()
+	ctx := g.baseCtx()
+	channels := make([]string, 0, 2+events.UserPubSubShards)
+	channels = append(channels, events.PresencePubSubChannel(), events.OrgBroadcastPubSubChannel())
+	channels = append(channels, events.UserShardPubSubChannels()...)
+
+	backoff := 200 * time.Millisecond
+	for ctx.Err() == nil {
+		sub := g.rdb.Subscribe(ctx, channels...)
+		deadline := time.Now().Add(2 * time.Second)
+		confirmed := 0
+		for confirmed < len(channels) {
+			rem := time.Until(deadline)
+			if rem <= 0 {
+				break
+			}
+			msg, err := sub.ReceiveTimeout(ctx, rem)
+			if err != nil {
+				break
+			}
+			switch m := msg.(type) {
+			case *goredis.Subscription:
+				confirmed = m.Count
+			case *goredis.Message:
+				g.handlePubSubMessage(m)
+			}
+		}
+		g.markSubReady()
+
+		ch := sub.Channel()
+		for {
+			select {
+			case <-ctx.Done():
+				_ = sub.Close()
+				return
+			case msg, ok := <-ch:
+				if !ok {
+					goto reconnect
+				}
+				backoff = 200 * time.Millisecond
+				g.handlePubSubMessage(msg)
+			}
+		}
+	reconnect:
+		_ = sub.Close()
+		if ctx.Err() != nil {
+			return
+		}
+		logger.FromContext(ctx, g.log).Warn("ws global redis pubsub disconnected; reconnecting",
+			zap.String("backoff", backoff.String()),
+		)
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		backoff *= 2
+		if backoff > 5*time.Second {
+			backoff = 5 * time.Second
+		}
+	}
+}
+
+func (g *Gateway) fanoutPresence(rec events.PresenceRecord) {
+	g.mu.RLock()
+	targets := g.watchers[rec.UserID]
+	for conn := range targets {
+		conn.queuePresence(rec)
+	}
+	g.mu.RUnlock()
+}
+
+func (g *Gateway) broadcastRaw(raw []byte) {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	for _, userConns := range g.conns {
+		for _, conn := range userConns {
+			conn.enqueue(raw)
+		}
+	}
+}
+
+func shouldDeliverSessionKick(c *clientConn, kick events.SessionKickedPayload) bool {
+	if len(kick.TargetSessionIDs) > 0 {
+		for _, tid := range kick.TargetSessionIDs {
+			if tid != "" && c.sessionID == tid {
+				return true
+			}
+		}
+		return false
+	}
+	if kick.KeepSessionID != "" {
+		return c.sessionID != kick.KeepSessionID
+	}
+	return true
+}
+
+func (g *Gateway) closeWithKick(target *clientConn, reason string) {
+	if target == nil {
+		return
+	}
+	if reason == "" {
+		reason = model.RevokeReasonDuplicatedLogin
+	}
+	if target.ws != nil {
+		_ = target.ws.WriteControl(
+			websocket.CloseMessage,
+			websocket.FormatCloseMessage(closeCodeKicked, reason),
+			time.Now().Add(2*time.Second),
+		)
+	}
+	target.closeSignal()
+	if target.ws != nil {
+		_ = target.ws.Close()
+	}
+}
+
+func (g *Gateway) closeSuperseded(target *clientConn) {
+	if target == nil {
+		return
+	}
+	if target.ws != nil {
+		_ = target.ws.WriteControl(
+			websocket.CloseMessage,
+			websocket.FormatCloseMessage(websocket.CloseNormalClosure, "superseded"),
+			time.Now().Add(time.Second),
+		)
+		_ = target.ws.Close()
+	}
+	target.closeSignal()
+}
+
+func (g *Gateway) deliverToUser(userID string, raw []byte) {
+	var env events.Envelope
+	if json.Unmarshal(raw, &env) != nil {
+		return
+	}
+	var kickPayload events.SessionKickedPayload
+	isKick := env.Type == events.TypeSessionKicked
+	outboundRaw := raw
+	kickReason := ""
+	if strings.HasPrefix(env.Type, "session.") {
+		var err error
+		kickPayload, err = events.DecodeSessionEvent(raw)
+		if err != nil {
+			return
+		}
+	}
+	if isKick {
+		kickReason = kickPayload.Reason
+		ts := env.TimestampMs
+		if ts == 0 {
+			ts = time.Now().UnixMilli()
+		}
+		outboundRaw = events.KickNotice(kickReason, ts)
+	}
+
+	g.mu.RLock()
+	userConns := make([]*clientConn, 0, len(g.conns[userID]))
+	for _, c := range g.conns[userID] {
+		userConns = append(userConns, c)
+	}
+	g.mu.RUnlock()
+
+	for _, c := range userConns {
+		if isKick && !shouldDeliverSessionKick(c, kickPayload) {
+			continue
+		}
+		c.enqueue(outboundRaw)
+		if isKick {
+			target := c
+			reason := kickReason
+			safe.Go(g.baseCtx(), g.log, "ws-kick-close", g.onPanic, func(context.Context) {
+				timer := time.NewTimer(150 * time.Millisecond)
+				defer timer.Stop()
+				select {
+				case <-g.baseCtx().Done():
+				case <-target.closeCh:
+				case <-timer.C:
+				}
+				g.closeWithKick(target, reason)
+			})
+		}
+	}
+}
+
+func (g *Gateway) addWatcherLocked(targetUserID string, conn *clientConn) {
+	if targetUserID == "" {
+		return
+	}
+	if g.watchers == nil {
+		g.watchers = make(map[string]map[*clientConn]struct{})
+	}
+	set := g.watchers[targetUserID]
+	if set == nil {
+		set = make(map[*clientConn]struct{})
+		g.watchers[targetUserID] = set
+	}
+	set[conn] = struct{}{}
+}
+
+func (g *Gateway) removeWatcherLocked(targetUserID string, conn *clientConn) {
+	if set, ok := g.watchers[targetUserID]; ok {
+		delete(set, conn)
+		if len(set) == 0 {
+			delete(g.watchers, targetUserID)
+		}
+	}
+}
+
+func isSingleActivePlatformGroup(group string) bool {
+	return group == model.PlatformGroupDesktop || group == model.PlatformGroupMobile
+}
+
+func backgroundRPCCtx(prefix string, userID string, timeout time.Duration) (context.Context, context.CancelFunc) {
+	opID := prefix + "-" + uuid.New().String()[:12]
+	ctx := reqctx.WithContext(context.Background(), reqctx.RequestContext{
+		OperationID: opID,
+		UserID:      userID,
+	})
+	return context.WithTimeout(ctx, timeout)
+}
+
+func (g *Gateway) notifySessionDevicesChanged(userID, trigger, platform string) {
+	if g == nil || g.eventHub == nil || g.sessions == nil || userID == "" {
+		return
+	}
+	ctx, cancel := backgroundRPCCtx("ws-dev", userID, 3*time.Second)
+	defer cancel()
+	resp, err := g.sessions.ListUserSessions(ctx, &dto.ListUserSessionsReq{
+		UserID: userID,
+	})
+	if err != nil {
+		logger.FromContext(ctx, g.log).Warn("ws notifySessionDevicesChanged ListUserSessions failed",
+			zap.Error(err),
+			zap.String("userID", userID),
+			zap.String("trigger", trigger),
+		)
+		return
+	}
+	if resp == nil {
+		return
+	}
+	sessions := resp.Sessions
+	if sessions == nil {
+		sessions = []dto.SessionDTO{}
+	}
+	_ = g.eventHub.PublishSessionDevicesChanged(ctx, userID, map[string]any{
+		"activeSessions":  sessions,
+		"trigger":         trigger,
+		"changedPlatform": platform,
+	})
+}
+
+func (g *Gateway) registerConn(conn *clientConn) ([]*clientConn, <-chan struct{}) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.conns == nil {
+		g.conns = make(map[string]map[string]*clientConn)
+	}
+	if g.conns[conn.userID] == nil {
+		g.conns[conn.userID] = make(map[string]*clientConn)
+	}
+	var stale []*clientConn
+	for _, existing := range g.conns[conn.userID] {
+		if existing.id == conn.id {
+			continue
+		}
+		sameSession := existing.sessionID == conn.sessionID
+		sameExclusiveGroup := conn.sessionID != "" &&
+			existing.sessionID != "" &&
+			existing.sessionID != conn.sessionID &&
+			isSingleActivePlatformGroup(conn.platformGroup) &&
+			existing.platformGroup == conn.platformGroup
+		if sameSession || sameExclusiveGroup {
+			stale = append(stale, existing)
+		}
+	}
+	g.conns[conn.userID][conn.id] = conn
+	conn.indexedWatches = map[string]struct{}{conn.userID: {}}
+	g.addWatcherLocked(conn.userID, conn)
+	g.updateConnMetricLocked()
+	return stale, g.subReady
+}
+
+func (g *Gateway) unregisterConn(conn *clientConn) {
+	g.mu.Lock()
+	for tid := range conn.indexedWatches {
+		g.removeWatcherLocked(tid, conn)
+	}
+	conn.indexedWatches = nil
+	if m, ok := g.conns[conn.userID]; ok {
+		delete(m, conn.id)
+		if len(m) == 0 {
+			delete(g.conns, conn.userID)
+		}
+	}
+	g.updateConnMetricLocked()
+	g.mu.Unlock()
+	if g.eventHub != nil {
+		_ = g.eventHub.ClearConnection(context.Background(), conn.userID, conn.id)
+		if conn.sessionID != "" {
+			uid, plat := conn.userID, conn.platform
+			safe.Go(g.baseCtx(), g.log, "ws-devices-offline", g.onPanic, func(context.Context) {
+				g.notifySessionDevicesChanged(uid, "offline", plat)
+			})
+		}
+	}
+}
+
+func extractCallerIdentity(c *gin.Context) reqctx.RequestContext {
+	rc := reqctx.FromContext(c.Request.Context())
+	if strings.TrimSpace(rc.UserID) == "" {
+		rc.UserID = strings.TrimSpace(c.GetString(ctxUserIDKey))
+	}
+	if strings.TrimSpace(rc.SessionID) == "" {
+		rc.SessionID = strings.TrimSpace(c.GetString(ctxSessionIDKey))
+	}
+	if strings.TrimSpace(rc.DeviceID) == "" {
+		rc.DeviceID = strings.TrimSpace(c.GetString(ctxDeviceIDKey))
+	}
+	if strings.TrimSpace(rc.Platform) == "" {
+		rc.Platform = strings.TrimSpace(c.GetString(ctxPlatformKey))
+	}
+	if strings.TrimSpace(rc.PlatformGroup) == "" {
+		rc.PlatformGroup = strings.TrimSpace(c.GetString(ctxPlatformGroupKey))
+	}
+	if strings.TrimSpace(rc.OperationID) == "" {
+		rc.OperationID = strings.TrimSpace(c.GetString(ctxOperationIDKey))
+	}
+	if strings.TrimSpace(rc.OperationID) == "" {
+		rc.OperationID = strings.TrimSpace(c.GetHeader("operationID"))
+	}
+	return rc
+}
+
+// HandleEvents handles GET /ws/events?since_seq=<int64> with token authenticated prior to upgrade.
+func (g *Gateway) HandleEvents(c *gin.Context) {
+	rc := extractCallerIdentity(c)
+	userID := strings.TrimSpace(rc.UserID)
+	sessionID := strings.TrimSpace(rc.SessionID)
+	if userID == "" || sessionID == "" {
+		c.AbortWithStatus(http.StatusUnauthorized)
+		return
+	}
+	userToken := strings.TrimSpace(c.GetHeader("token"))
+	sinceSeq, _ := strconv.ParseInt(c.Query("since_seq"), 10, 64)
+
+	wsConn, err := upgrader.Upgrade(c.Writer, c.Request, nil)
+	if err != nil {
+		logger.FromContext(c.Request.Context(), g.log).Warn("ws upgrade failed", zap.Error(err))
+		return
+	}
+
+	conn := &clientConn{
+		id:            uuid.New().String()[:12],
+		userID:        userID,
+		token:         userToken,
+		sessionID:     sessionID,
+		deviceID:      strings.TrimSpace(rc.DeviceID),
+		platform:      strings.TrimSpace(rc.Platform),
+		platformGroup: strings.TrimSpace(rc.PlatformGroup),
+		ws:            wsConn,
+		sendCh:        make(chan []byte, 128),
+		closeCh:       make(chan struct{}),
+		log:           g.log,
+		fixedWatch:    make(map[string]struct{}),
+		viewportWatch: make(map[string]struct{}),
+		manualState:   events.PresenceOnline,
+	}
+
+	stale, subReady := g.registerConn(conn)
+	if subReady != nil {
+		select {
+		case <-subReady:
+		case <-time.After(2 * time.Second):
+		}
+	}
+	for _, old := range stale {
+		target := old
+		if conn.sessionID != "" && target.sessionID == conn.sessionID {
+			safe.Go(g.baseCtx(), g.log, "ws-supersede-close", g.onPanic, func(context.Context) {
+				g.closeSuperseded(target)
+			})
+		} else if (target.token != "" && target.token != conn.token) ||
+			(conn.sessionID != "" && target.sessionID != "" && target.sessionID != conn.sessionID &&
+				isSingleActivePlatformGroup(conn.platformGroup) &&
+				target.platformGroup == conn.platformGroup) {
+			kickRaw := events.KickNotice(model.RevokeReasonDuplicatedLogin, time.Now().UnixMilli())
+			target.enqueue(kickRaw)
+			safe.Go(g.baseCtx(), g.log, "ws-group-kick-close", g.onPanic, func(context.Context) {
+				timer := time.NewTimer(100 * time.Millisecond)
+				defer timer.Stop()
+				select {
+				case <-g.baseCtx().Done():
+				case <-target.closeCh:
+				case <-timer.C:
+				}
+				g.closeWithKick(target, model.RevokeReasonDuplicatedLogin)
+			})
+		} else {
+			safe.Go(g.baseCtx(), g.log, "ws-stale-close", g.onPanic, func(context.Context) {
+				g.closeSuperseded(target)
+			})
+		}
+	}
+
+	opID := strings.TrimSpace(rc.OperationID)
+	if opID == "" {
+		opID = "ws-" + conn.id
+	}
+	rc.OperationID = opID
+	ctx := reqctx.WithContext(context.Background(), rc)
+
+	selfPres, _ := g.eventHub.SetConnectionOnlineWithSession(ctx, userID, conn.id, g.gatewayID, conn.sessionID, events.PresenceOnline)
+	missed, latestSeq, resetRequired, _ := g.eventHub.ListSince(ctx, userID, sinceSeq)
+
+	var activeCall *dto.CallSessionDTO
+	if g.calls != nil {
+		if resp, cErr := g.calls.GetActiveIncomingCall(ctx, &dto.GetActiveIncomingCallReq{UserID: userID}); cErr == nil && resp != nil {
+			activeCall = resp.Session
+		}
+	}
+
+	var activeSessions []dto.SessionDTO
+	if g.sessions != nil {
+		if resp, sErr := g.sessions.ListUserSessions(ctx, &dto.ListUserSessionsReq{
+			UserID:           userID,
+			CurrentSessionID: conn.sessionID,
+		}); sErr == nil && resp != nil {
+			activeSessions = resp.Sessions
+		}
+	}
+
+	helloPayloadMap := map[string]any{
+		"serverTimeMs":       time.Now().UnixMilli(),
+		"latestSeq":          latestSeq,
+		"syncResetRequired":  resetRequired,
+		"missedEvents":       missed,
+		"activeIncomingCall": activeCall,
+		"selfPresence":       selfPres,
+	}
+	if activeSessions != nil {
+		helloPayloadMap["activeSessions"] = activeSessions
+	}
+	helloPayload, _ := json.Marshal(helloPayloadMap)
+	helloEnv, _ := json.Marshal(events.Envelope{
+		Type:        events.TypeHelloOK,
+		Seq:         latestSeq,
+		TimestampMs: time.Now().UnixMilli(),
+		Payload:     helloPayload,
+	})
+	conn.enqueue(helloEnv)
+	if conn.sessionID != "" && len(activeSessions) > 1 {
+		plat := conn.platform
+		safe.Go(ctx, g.log, "ws-devices-online", g.onPanic, func(context.Context) {
+			g.notifySessionDevicesChanged(userID, "online", plat)
+		})
+	}
+
+	safe.Go(ctx, g.log, "ws-write-loop", g.onPanic, func(context.Context) {
+		g.writeLoop(conn)
+	})
+	g.readLoop(conn)
+}
+
+func (g *Gateway) writeLoop(conn *clientConn) {
+	ticker := time.NewTicker(presenceBatchTick)
+	defer func() {
+		ticker.Stop()
+		if conn.ws != nil {
+			_ = conn.ws.Close()
+		}
+	}()
+	for {
+		select {
+		case <-conn.closeCh:
+			return
+		case raw := <-conn.sendCh:
+			_ = conn.ws.SetWriteDeadline(time.Now().Add(writeWait))
+			if err := conn.ws.WriteMessage(websocket.TextMessage, raw); err != nil {
+				conn.closeSignal()
+				return
+			}
+		case <-ticker.C:
+			batch := conn.drainPresence()
+			if len(batch) == 0 {
+				continue
+			}
+			payload, err := json.Marshal(map[string]any{"items": batch})
+			if err != nil {
+				continue
+			}
+			raw, err := json.Marshal(events.Envelope{
+				Type:        events.TypePresenceChangedBatch,
+				TimestampMs: time.Now().UnixMilli(),
+				Payload:     payload,
+			})
+			if err != nil {
+				continue
+			}
+			_ = conn.ws.SetWriteDeadline(time.Now().Add(writeWait))
+			if err := conn.ws.WriteMessage(websocket.TextMessage, raw); err != nil {
+				conn.closeSignal()
+				return
+			}
+		}
+	}
+}
+
+func wsKickReasonFromErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	switch {
+	case errs.ErrAccountDisabled.Is(err):
+		return model.RevokeReasonAccountDisabled
+	case errs.ErrPasswordChanged.Is(err):
+		return model.RevokeReasonPasswordChanged
+	case errs.ErrKickOffMeeting.Is(err):
+		return model.RevokeReasonDuplicatedLogin
+	case errs.ErrRefreshTokenReuse.Is(err):
+		return model.RevokeReasonReuseDetected
+	case errs.ErrSessionRevoked.Is(err):
+		return model.RevokeReasonTokenRevoked
+	case errs.ErrRefreshTokenExpired.Is(err):
+		return "session_expired"
+	default:
+		return ""
+	}
+}
+
+func (g *Gateway) checkHeartbeatSession(ctx context.Context, conn *clientConn) string {
+	if g == nil || conn == nil {
+		return ""
+	}
+	if conn.sessionID == "" {
+		return model.RevokeReasonTokenRevoked
+	}
+	if g.rdb != nil {
+		sessEntry, epochEntry, rErr := redisrepo.GetSessionAndUserEpochDirect(ctx, g.rdb, conn.sessionID, conn.userID)
+		if rErr == nil {
+			if epochEntry != nil && epochEntry.Status == model.UserStatusDisabled {
+				return model.RevokeReasonAccountDisabled
+			}
+			if sessEntry != nil {
+				if model.IsRetiredLegacySession(sessEntry.DeviceID, sessEntry.Platform, sessEntry.PlatformGroup, sessEntry.LegacySingleToken) {
+					return model.RevokeReasonTokenRevoked
+				}
+				if sessEntry.UserID != "" && sessEntry.UserID != conn.userID {
+					return model.RevokeReasonTokenRevoked
+				}
+				if sessEntry.Status != model.SessionStatusActive {
+					if sessEntry.RevokedReason != "" {
+						return sessEntry.RevokedReason
+					}
+					return model.RevokeReasonTokenRevoked
+				}
+				if epochEntry != nil && sessEntry.AuthEpoch != epochEntry.AuthEpoch {
+					return model.RevokeReasonPasswordChanged
+				}
+				if sessEntry.ExpiresAtMs <= 0 || time.Now().UnixMilli() >= sessEntry.ExpiresAtMs {
+					return "session_expired"
+				}
+				return ""
+			}
+		}
+	}
+	if conn.sessionID != "" && g.sessions != nil {
+		rc := reqctx.FromContext(ctx)
+		if strings.TrimSpace(rc.OperationID) == "" {
+			rc.OperationID = "ws-hb-" + uuid.New().String()[:12]
+		}
+		if strings.TrimSpace(rc.UserID) == "" {
+			rc.UserID = conn.userID
+		}
+		rpcCtx := reqctx.WithContext(ctx, rc)
+		if liveness, ok := g.sessions.(sessionLivenessValidator); ok {
+			return wsKickReasonFromErr(liveness.ValidateSessionLiveness(rpcCtx, conn.userID, conn.sessionID))
+		}
+		if conn.token != "" {
+			_, valErr := g.sessions.ValidateAccessToken(rpcCtx, &dto.ValidateAccessTokenReq{Token: conn.token})
+			return wsKickReasonFromErr(valErr)
+		}
+	}
+	return ""
+}
+
+func (g *Gateway) readLoop(conn *clientConn) {
+	defer func() {
+		conn.closeSignal()
+		g.unregisterConn(conn)
+		if conn.ws != nil {
+			_ = conn.ws.Close()
+		}
+	}()
+	conn.ws.SetReadLimit(maxInboundMsgBytes)
+	_ = conn.ws.SetReadDeadline(time.Now().Add(pongWait))
+	conn.ws.SetPongHandler(func(string) error {
+		_ = conn.ws.SetReadDeadline(time.Now().Add(pongWait))
+		return nil
+	})
+	for {
+		_, data, err := conn.ws.ReadMessage()
+		if err != nil {
+			return
+		}
+		_ = conn.ws.SetReadDeadline(time.Now().Add(pongWait))
+		var frame clientFrame
+		if err := json.Unmarshal(data, &frame); err != nil {
+			continue
+		}
+		switch frame.Type {
+		case "ping":
+			if frame.ManualStatus != "" {
+				conn.manualState = frame.ManualStatus
+			}
+			conn.pingCount++
+			if conn.pingCount%3 == 0 && (g.rdb != nil || g.sessions != nil) {
+				checkCtx, cancel := backgroundRPCCtx("ws-hb", conn.userID, time.Second)
+				kickReason := g.checkHeartbeatSession(checkCtx, conn)
+				cancel()
+				if kickReason != "" {
+					kickEnv := events.KickNotice(kickReason, time.Now().UnixMilli())
+					conn.enqueue(kickEnv)
+					time.Sleep(80 * time.Millisecond)
+					g.closeWithKick(conn, kickReason)
+					return
+				}
+			}
+			rec, _, _ := g.eventHub.RefreshConnectionWithSession(context.Background(), conn.userID, conn.id, conn.sessionID, conn.manualState)
+			payload, _ := json.Marshal(map[string]any{
+				"serverTimeMs": time.Now().UnixMilli(),
+				"selfPresence": rec,
+			})
+			pongRaw, _ := json.Marshal(events.Envelope{
+				Type:        events.TypePong,
+				TimestampMs: time.Now().UnixMilli(),
+				Payload:     payload,
+			})
+			conn.enqueue(pongRaw)
+		case "presence.watch":
+			g.handlePresenceWatch(conn, frame)
+		}
+	}
+}
+
+func (g *Gateway) handlePresenceWatch(conn *clientConn, frame clientFrame) {
+	var queryIDs []string
+	conn.watchMu.Lock()
+	if frame.FixedUserIDs != nil {
+		conn.fixedWatch = make(map[string]struct{}, min(len(frame.FixedUserIDs), maxFixedWatch))
+		for _, id := range frame.FixedUserIDs {
+			id = strings.TrimSpace(id)
+			if id == "" {
+				continue
+			}
+			conn.fixedWatch[id] = struct{}{}
+			queryIDs = append(queryIDs, id)
+			if len(conn.fixedWatch) >= maxFixedWatch {
+				break
+			}
+		}
+	}
+	if frame.UserIDs != nil {
+		conn.viewportWatch = make(map[string]struct{}, min(len(frame.UserIDs), maxViewportWatch))
+		for _, id := range frame.UserIDs {
+			id = strings.TrimSpace(id)
+			if id == "" {
+				continue
+			}
+			conn.viewportWatch[id] = struct{}{}
+			queryIDs = append(queryIDs, id)
+			if len(conn.viewportWatch) >= maxViewportWatch {
+				break
+			}
+		}
+	}
+	desired := make(map[string]struct{}, 1+len(conn.fixedWatch)+len(conn.viewportWatch))
+	if conn.userID != "" {
+		desired[conn.userID] = struct{}{}
+	}
+	for id := range conn.fixedWatch {
+		desired[id] = struct{}{}
+	}
+	for id := range conn.viewportWatch {
+		desired[id] = struct{}{}
+	}
+	conn.watchMu.Unlock()
+
+	g.mu.Lock()
+	if g.conns[conn.userID][conn.id] == conn {
+		for oldID := range conn.indexedWatches {
+			if _, keep := desired[oldID]; !keep {
+				g.removeWatcherLocked(oldID, conn)
+			}
+		}
+		for newID := range desired {
+			if _, have := conn.indexedWatches[newID]; !have {
+				g.addWatcherLocked(newID, conn)
+			}
+		}
+		conn.indexedWatches = desired
+	}
+	g.mu.Unlock()
+
+	if len(queryIDs) > 0 && g.eventHub != nil {
+		batch, err := g.eventHub.GetPresenceBatch(context.Background(), queryIDs)
+		if err == nil {
+			for _, rec := range batch {
+				conn.queuePresence(rec)
+			}
+		}
+	}
+}
