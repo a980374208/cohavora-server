@@ -2,7 +2,7 @@
 
 [English](README.md) · **简体中文**
 
-Cohavora Server 是用 [Go](go.mod) 独立实现的服务端，支持 Windows、Android 和 HarmonyOS 客户端。一个可执行文件提供登录、联系人、通话、会议控制、实时事件和管理控制台，音视频由 LiveKit 传输。
+Cohavora Server 是用 [Go](go.mod) 独立实现的服务端，支持 Windows、Linux、Android 和 HarmonyOS 客户端。一个可执行文件提供登录、联系人、通话、会议控制、实时事件和管理控制台，音视频由 LiveKit 传输。
 
 [快速开始](#快速开始) · [源码运行](#源码运行) · [配置](#配置) · [接口](#接口) · [运维](#运维) · [开发](#开发)
 
@@ -32,6 +32,12 @@ curl -fsS http://127.0.0.1:11102/readyz
 打开[管理控制台](http://127.0.0.1:11022/admin/ui)。默认的组织创始人名单为空，需将已有账号加入名单才能登录。
 
 1. 在全新的隔离环境中，向 `11022` 端口的 `POST /admin/user/register` 提交包含 `account`、`nickname` 和 `password` 的 JSON 对象来创建用户。已有账号可跳过这一步。
+
+   ```bash
+   curl -fsS http://127.0.0.1:11022/admin/user/register \
+     -H 'Content-Type: application/json' \
+     -d '{"account":"your-account","nickname":"Admin","password":"<your-strong-password>"}'
+   ```
 2. 将该账号或用户 ID 加入 `OPENMEETING_ORG_FOUNDERS`，完成账号初始化后关闭公开注册。
 3. 重新创建服务端容器，再用这个账号登录。以下 Bash 示例中的 `your-account` 需替换为实际账号。
 
@@ -71,12 +77,12 @@ docker compose -f deployments/docker-compose.yml up -d cohavora-server
 
 | 监听服务 | 默认端口 | 生效模式 | 入口 |
 | --- | --- | --- | --- |
-| 公开 HTTP 和 WebSocket | `11102` | `all`、`public` | `/user/*`、`/meeting/*`、`/ws/events`、`/webhook/livekit` |
+| 公开 HTTP 和 WebSocket | `11102` | `all`、`public` | `/user/*`、`/directory/*`、`/contact/*`、`/call/*`、`/meeting/*`、`/ws/events`、`/webhook/livekit`、`/healthz`、`/readyz` |
 | 管理 HTTP | `11022` | `all`、`admin` | `/`、`/admin/ui`、`/admin/*` |
 | LiveKit 信令 | `17880` | `all`、`public` | `/rtc`、`/rtc/v1` 及各自的 `/validate` 路径 |
 | Prometheus | `21100` | 启用后适用于所有模式 | `/metrics` |
 
-默认模式为 `all`。在同一台主机上分进程运行 `public` 和 `admin` 时，请分别设置指标端口，或在其中一个进程中关闭指标服务。
+默认模式为 `all`。在同一台主机上分进程运行 `public` 和 `admin` 时，请分别设置指标端口，或在其中一个进程中关闭指标服务。在容器编排中以 `admin` 模式单独运行镜像时，请将容器健康检查覆盖为探测 `http://127.0.0.1:11022/healthz`（镜像默认探测 `11102` 端口）。
 
 ```mermaid
 flowchart LR
@@ -117,6 +123,8 @@ flowchart LR
 | LiveKit 控制接口 | `http://127.0.0.1:17883` | `http://livekit:7880` |
 
 手机或其他远程客户端接入时，将默认的 `ws://127.0.0.1:17880` 改为设备可访问的信令地址。LiveKit 内部 HTTP 端口只应对内开放。Compose 为媒体传输单独映射了 `17881/tcp` 和 `17882/udp`。
+
+服务端进程仅监听明文 HTTP 和 WebSocket；生产环境请通过反向代理提供 TLS（`https://` 与 `wss://`），并在 YAML 中配置 `server.public.trustedProxies` 和 `server.admin.trustedProxies`，使基于 IP 的限流识别真实客户端地址而非代理地址。移动端来电推送唤醒（`push.fcm`、`push.mipush` 和 `push.webhook`）同样通过 [YAML 配置](config/server.example.yml) 启用，不设环境变量覆盖。
 
 ## 接口
 
@@ -181,7 +189,7 @@ curl -sS http://127.0.0.1:11102/meeting/get_meetings \
 
 - 轮换签名密钥时可通过 `previousSecrets` 保留旧密钥。当前和历史密钥去除首尾空白后均须至少 32 字节。公开 API 的会话支持刷新令牌轮换、宽限期和分平台会话数限制。
 - 服务端通过 Redis 锁串行处理组织写入和房间元数据更新。会议服务会在关房前复查房间状态，并在元数据更新失败后回读 LiveKit。日志中出现 `sync_uncertain` 时，请比对数据库中的会议记录与在线房间的实际状态。
-- Redis 缺少参会记录时，参会检查会直接放行，跳过 LiveKit 查询。若 Redis 数据丢失后参会状态异常，请对照房间内的实际参与者核查。
+- 参会状态采用 Redis 三态缓存：活跃房间记录、允许跳过 LiveKit 查询直接放行的短时确认空闲标记（TTL 5 分钟）以及未知/缺失状态。当 Redis 键缺失或数据丢失时，通话与状态检查会主动查询 LiveKit 在线房间并回填自愈缓存。
 
 ### 维护工具
 
@@ -217,7 +225,7 @@ go run ./cmd/cleanup-user-search -config config/server.yml
 
 ### 验证
 
-项目要求独立实现服务端，不复用上游代码或依赖其即时通信 SDK。[独立实现检查脚本](scripts/check_cleanroom.py)扫描源码头部声明、代码来源标记和依赖许可证。请先下载 Go 模块。使用自定义模块缓存时，可运行 `python scripts/check_cleanroom.py --gomodcache /path/to/go/pkg/mod`。
+项目要求以 Apache-2.0 独立实现服务端，不引入上游传染性许可证代码或依赖其即时通信 SDK。[独立实现检查脚本](scripts/check_cleanroom.py)扫描源码头部声明、代码来源标记和依赖许可证。请先下载 Go 模块。使用自定义模块缓存时，可运行 `python scripts/check_cleanroom.py --gomodcache /path/to/go/pkg/mod`。
 
 ```bash
 go mod download

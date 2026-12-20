@@ -2,7 +2,7 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-Cohavora Server is a clean-room [Go](go.mod) backend for the Cohavora Windows, Android and HarmonyOS clients. One binary handles sign-in, contacts, calls, meeting controls, real-time events and the admin console. LiveKit carries the audio and video.
+Cohavora Server is a clean-room [Go](go.mod) backend for the Cohavora Windows, Linux, Android and HarmonyOS clients. One binary handles sign-in, contacts, calls, meeting controls, real-time events and the admin console. LiveKit carries the audio and video.
 
 [Quick start](#quick-start) · [Run from source](#run-from-source) · [Configuration](#configuration) · [API](#api) · [Operations](#operations) · [Development](#development)
 
@@ -32,6 +32,12 @@ Both endpoints should return HTTP 200 with `{"status":"ok"}`. Readiness checks M
 Open the [admin console](http://127.0.0.1:11022/admin/ui). The default founder list is empty. Adding a founder grants access to an existing account.
 
 1. On a fresh, isolated stack, create a user with `POST /admin/user/register` on port `11022`. Send a JSON object with `account`, `nickname` and `password`. Skip this step if the account already exists.
+
+   ```bash
+   curl -fsS http://127.0.0.1:11022/admin/user/register \
+     -H 'Content-Type: application/json' \
+     -d '{"account":"your-account","nickname":"Admin","password":"<your-strong-password>"}'
+   ```
 2. Add the account or user ID to `OPENMEETING_ORG_FOUNDERS`. Disable public registration once provisioning is complete.
 3. Recreate the server container, then sign in with that account. In Bash, replace `your-account` with the account you created.
 
@@ -71,12 +77,12 @@ The server is a modular monolith. MongoDB stores user, organization and meeting 
 
 | Listener | Default port | Active modes | Entry points |
 | --- | --- | --- | --- |
-| Public HTTP and WebSocket | `11102` | `all`, `public` | `/user/*`, `/meeting/*`, `/ws/events`, `/webhook/livekit` |
+| Public HTTP and WebSocket | `11102` | `all`, `public` | `/user/*`, `/directory/*`, `/contact/*`, `/call/*`, `/meeting/*`, `/ws/events`, `/webhook/livekit`, `/healthz`, `/readyz` |
 | Admin HTTP | `11022` | `all`, `admin` | `/`, `/admin/ui`, `/admin/*` |
 | LiveKit signaling | `17880` | `all`, `public` | `/rtc`, `/rtc/v1` and their `/validate` paths |
 | Prometheus | `21100` | All modes when enabled | `/metrics` |
 
-The default mode is `all`. When running `public` and `admin` as separate processes on the same host, give them different metrics ports or disable metrics on one of them.
+The default mode is `all`. When running `public` and `admin` as separate processes on the same host, give them different metrics ports or disable metrics on one of them. When running the container image in `admin` mode, override its default health check to probe `http://127.0.0.1:11022/healthz` instead of port `11102`.
 
 ```mermaid
 flowchart LR
@@ -117,6 +123,8 @@ The [loader](internal/config/config.go) reads YAML, applies non-empty environmen
 | LiveKit control API | `http://127.0.0.1:17883` | `http://livekit:7880` |
 
 For phones and other remote clients, replace the default `ws://127.0.0.1:17880` with a signaling URL they can reach. Keep the internal LiveKit HTTP port private. Compose maps LiveKit media separately on `17881/tcp` and `17882/udp`.
+
+The server listens over plain HTTP and WebSocket; terminate TLS (`https://` and `wss://`) at a reverse proxy for production clients and configure `server.public.trustedProxies` and `server.admin.trustedProxies` in YAML so IP rate limits see real client addresses instead of the proxy IP. Optional mobile call-wakeup push channels (`push.fcm`, `push.mipush` and `push.webhook`) are also configured in [YAML](config/server.example.yml) rather than environment variables.
 
 ## API
 
@@ -181,7 +189,7 @@ Prometheus scrapes `http://127.0.0.1:21100/metrics` in the default setup. Config
 
 - Use `previousSecrets` during signing key rotation. Each current and previous key must be at least 32 bytes after trimming. Public sessions support refresh rotation, grace periods and per-platform limits.
 - Redis locks serialize organization writes and room metadata updates. The meeting service checks room state before closing a room and reads back LiveKit metadata after a failed update. Investigate `sync_uncertain` log entries by comparing the stored meeting with the live room.
-- A missing Redis presence key permits the fast path without querying LiveKit. If presence looks stale after Redis data loss, compare it with actual room participants.
+- Meeting presence uses a tri-state Redis cache: active room keys, short-lived confirmed-idle markers (5-minute TTL) that permit the fast path without querying LiveKit, and unknown/missing entries. When keys are missing or lost, call and presence checks query LiveKit rooms directly and backfill Redis.
 
 ### Maintenance tools
 
