@@ -18,7 +18,7 @@ docker compose -f deployments/docker-compose.yml up -d --build
 docker compose -f deployments/docker-compose.yml ps
 ```
 
-Compose 会启动 MongoDB 6.0.2、Redis 7.0.0、按镜像摘要固定版本的 LiveKit 和 Cohavora Server。等待服务端进入健康状态后，检查公开 API。
+Compose 会启动 MongoDB 6.0.2、Redis 7.0.0、LiveKit（默认按镜像摘要锁定为 `v1.14.1`，也可通过 `COHAVORA_LIVEKIT_IMAGE` 设为 `livekit/livekit-server:latest` 或其他指定版本）和 Cohavora Server。等待服务端进入健康状态后，检查公开 API。
 
 ```bash
 curl -fsS http://127.0.0.1:11102/healthz
@@ -113,6 +113,7 @@ flowchart LR
 | `COHAVORA_LIVEKIT_API_SECRET` | `livekit.apiSecret` | 对应的 LiveKit Secret |
 | `COHAVORA_ALLOW_PUBLIC_REGISTER` | `server.admin.allowPublicRegister` | 是否允许未登录用户注册，默认为 `true` |
 | `OPENMEETING_ORG_FOUNDERS` | `server.admin.orgFounders` | 向 YAML 中的创始人名单追加账号或用户 ID，多个值用逗号分隔 |
+| `COHAVORA_LIVEKIT_IMAGE` | *仅 Compose* | [Compose](deployments/docker-compose.yml) 使用的 LiveKit 容器镜像（默认按摘要锁定 `v1.14.1`，可设为 `livekit/livekit-server:latest` 或其他指定版本） |
 
 ### 网络地址
 

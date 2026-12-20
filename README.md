@@ -18,7 +18,7 @@ docker compose -f deployments/docker-compose.yml up -d --build
 docker compose -f deployments/docker-compose.yml ps
 ```
 
-Compose starts MongoDB 6.0.2, Redis 7.0.0, a digest-pinned LiveKit image and Cohavora Server. Once the server is healthy, check the public API.
+Compose starts MongoDB 6.0.2, Redis 7.0.0, LiveKit (pinned to `v1.14.1` by digest by default; override via `COHAVORA_LIVEKIT_IMAGE`, e.g. `livekit/livekit-server:latest` or a specific tag) and Cohavora Server. Once the server is healthy, check the public API.
 
 ```bash
 curl -fsS http://127.0.0.1:11102/healthz
@@ -113,6 +113,7 @@ The [loader](internal/config/config.go) reads YAML, applies non-empty environmen
 | `COHAVORA_LIVEKIT_API_SECRET` | `livekit.apiSecret` | Corresponding LiveKit secret |
 | `COHAVORA_ALLOW_PUBLIC_REGISTER` | `server.admin.allowPublicRegister` | Allow unauthenticated registration (default `true`) |
 | `OPENMEETING_ORG_FOUNDERS` | `server.admin.orgFounders` | Adds comma-separated accounts or user IDs to the YAML list |
+| `COHAVORA_LIVEKIT_IMAGE` | *Compose only* | LiveKit container image in [Compose](deployments/docker-compose.yml) (defaults to digest-pinned `v1.14.1`; set `livekit/livekit-server:latest` or a specific tag to override) |
 
 ### Network addresses
 
