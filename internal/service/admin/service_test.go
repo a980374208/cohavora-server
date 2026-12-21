@@ -219,14 +219,21 @@ type stubAdminContactDB struct {
 	members     []*model.UserDepartmentMember
 	records     []*model.OrgEmployeeRecord
 	orgCode     string
-	deptSeq     int64
-	empSeq      int64
-	treeVersion int64
+	deptSeq      int64
+	empSeq       int64
+	treeVersion  int64
+	listDeptsErr error
+	ensureErrAt  int
+	ensureCalls  int
+	bumpCalls    int
 }
 
 func (s *stubAdminContactDB) ListDepartments(_ context.Context) ([]*model.OrgDepartment, int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.listDeptsErr != nil {
+		return nil, 0, s.listDeptsErr
+	}
 	return append([]*model.OrgDepartment(nil), s.depts...), s.treeVersion, nil
 }
 
@@ -257,6 +264,10 @@ func (s *stubAdminContactDB) UpsertDepartment(_ context.Context, dept *model.Org
 func (s *stubAdminContactDB) EnsureDepartmentPath(_ context.Context, slashPath string) ([]*model.OrgDepartment, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.ensureCalls++
+	if s.ensureErrAt > 0 && s.ensureCalls == s.ensureErrAt {
+		return nil, errs.ErrInternalServer.WrapMsg("injected dept write failure")
+	}
 	if s.orgCode == "" {
 		s.orgCode = "O00001"
 	}
@@ -342,6 +353,7 @@ func (s *stubAdminContactDB) ReplaceOrgSnapshot(_ context.Context, _ []*model.Or
 func (s *stubAdminContactDB) BumpOrgTreeVersion(_ context.Context, minVersion int64) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.bumpCalls++
 	next := minVersion
 	if s.treeVersion >= next {
 		next = s.treeVersion + 1
@@ -442,6 +454,9 @@ func (s *stubAdminContactDB) UpsertRelation(_ context.Context, _ *model.ContactR
 func (s *stubAdminContactDB) RemoveRelation(_ context.Context, _, _ string) error { return nil }
 func (s *stubAdminContactDB) IsBlocked(_ context.Context, _, _ string) (bool, error) {
 	return false, nil
+}
+func (s *stubAdminContactDB) FindUsersBlockingViewer(_ context.Context, _ []string, _ string) (map[string]bool, error) {
+	return map[string]bool{}, nil
 }
 func (s *stubAdminContactDB) ListGroups(_ context.Context, _ string) ([]*model.ContactGroup, error) {
 	return nil, nil
@@ -1389,5 +1404,91 @@ func TestImportUsersAcquiresOrgWriteLock(t *testing.T) {
 	}
 	if _, err := rdb.Get(context.Background(), lockKey).Result(); err != goredis.Nil {
 		t.Fatalf("expected om:org:write_lock released after ImportUsers finished, err=%v", err)
+	}
+}
+
+func TestImportUsersSnapshotRereadAndDeferredVersionBumpOnPartialFailure(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. ListDepartments failure inside lock fails closed with zero org mutations and zero version bumps.
+	users1 := newStubAdminUserStore()
+	contacts1 := &stubAdminContactDB{listDeptsErr: errs.ErrInternalServer.WrapMsg("mongo read failed")}
+	svc1 := NewService(Options{
+		Users:    users1,
+		Contacts: contacts1,
+		Redis:    newStubAdminRedis(),
+		HashFunc: func(p string) (string, error) { return "hashed:" + p, nil },
+	})
+	if _, err := svc1.ImportUsers(ctx, []xlsx.ImportUserRow{
+		{Account: "fail_read_user", Password: "Password1", Department: "Eng/A"},
+	}); err == nil {
+		t.Fatal("expected ImportUsers to fail closed when ListDepartments fails inside org write lock")
+	}
+	if contacts1.bumpCalls != 0 || contacts1.treeVersion != 0 || contacts1.ensureCalls != 0 {
+		t.Fatalf("expected no mutations/bumps on snapshot read failure, got bumps=%d ver=%d ensure=%d",
+			contacts1.bumpCalls, contacts1.treeVersion, contacts1.ensureCalls)
+	}
+
+	// 2. Partial failure on row 2 after row 1 mutated org still bumps OrgTreeVersion via defer and publishes org.tree_updated.
+	users2 := newStubAdminUserStore()
+	contacts2 := &stubAdminContactDB{ensureErrAt: 2}
+	rdb2 := newStubAdminRedis()
+	svc2 := NewService(Options{
+		Users:    users2,
+		Contacts: contacts2,
+		Redis:    rdb2,
+		EventHub: events.NewHub(rdb2),
+		HashFunc: func(p string) (string, error) { return "hashed:" + p, nil },
+	})
+	if _, err := svc2.ImportUsers(ctx, []xlsx.ImportUserRow{
+		{Account: "partial_1", Password: "Password1", Department: "Eng/One"},
+		{Account: "partial_2", Password: "Password1", Department: "Eng/Two"},
+	}); err == nil {
+		t.Fatal("expected ImportUsers to return injected error on row 2")
+	}
+	if contacts2.bumpCalls != 1 || contacts2.treeVersion == 0 {
+		t.Fatalf("expected deferred BumpOrgTreeVersion after partial org mutation, got bumps=%d ver=%d",
+			contacts2.bumpCalls, contacts2.treeVersion)
+	}
+	if len(rdb2.published) == 0 {
+		t.Fatal("expected org.tree_updated published after partial org mutation bumped version")
+	}
+
+	// 3. Re-reads user snapshot inside lock so a concurrent create during hashing updates instead of failing duplicate key.
+	users3 := newStubAdminUserStore()
+	contacts3 := &stubAdminContactDB{}
+	svc3 := NewService(Options{
+		Users:    users3,
+		Contacts: contacts3,
+		Redis:    newStubAdminRedis(),
+		HashFunc: func(p string) (string, error) {
+			users3.seed(&model.User{
+				UserID:     "00000777",
+				Account:    "race_user",
+				Nickname:   "Race Created",
+				EmployeeNo: "E00777",
+				Status:     model.UserStatusActive,
+				AuthEpoch:  1,
+			})
+			contacts3.records = append(contacts3.records, &model.OrgEmployeeRecord{
+				RecordID:   "emprec_race",
+				OrgCode:    "O00001",
+				EmployeeNo: "E00777",
+				UserID:     "00000777",
+				Account:    "race_user",
+				Nickname:   "Race Created",
+				Status:     model.OrgEmployeeStatusActive,
+			})
+			return "hashed:" + p, nil
+		},
+	})
+	resp, err := svc3.ImportUsers(ctx, []xlsx.ImportUserRow{
+		{Account: "race_user", Nickname: "Race Updated", Password: "Password1", Department: "Eng/Race"},
+	})
+	if err != nil {
+		t.Fatalf("expected ImportUsers to re-read user inside lock and update existing record, got %v", err)
+	}
+	if resp.CreatedCount != 0 || resp.UpdatedCount != 1 || len(resp.UpdatedUserIDs) != 1 || resp.UpdatedUserIDs[0] != "00000777" {
+		t.Fatalf("expected update of concurrently created user 00000777, got %+v", resp)
 	}
 }

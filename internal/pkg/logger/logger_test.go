@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/a980374208/cohavora-server/internal/config"
@@ -146,5 +147,66 @@ func TestFromContextAttachesOperationAndUserID(t *testing.T) {
 	}
 	if FromContext(context.Background(), base) != base {
 		t.Fatal("expected unchanged base logger when RequestContext is empty")
+	}
+}
+
+func TestRedactingCoreRedactsDiagnosticFieldsAndLeavesInfoMessageUntouched(t *testing.T) {
+	obsCore, recorded := observer.New(zap.InfoLevel)
+	log := zap.New(wrapRedactingCore(obsCore))
+
+	// Normal Info message and non-diagnostic string field must remain untouched (no regex scan on Info messages).
+	infoMsg := "diagnostic sample token=keep_info_msg_raw"
+	log.Info(infoMsg, zap.String("detail", "password=keep_detail_raw"))
+
+	// Error, panic, and stack fields must be redacted both on Write and on With.
+	log.Error("request failed",
+		zap.Error(errors.New("dial failed with Authorization: Bearer supersecretbearer12345")),
+		zap.String("panic", "panic with token=panic_tok_secret"),
+		zap.String("stack", "goroutine 1: https://alice:topsecret@example.com/ws"),
+	)
+	log.With(zap.Error(errors.New("wrapped secret password=with_secret_pw"))).Warn("with field redacted")
+
+	entries := recorded.All()
+	if len(entries) != 3 {
+		t.Fatalf("expected 3 log entries, got %d", len(entries))
+	}
+	if entries[0].Message != infoMsg {
+		t.Fatalf("info message was altered: got %q want %q", entries[0].Message, infoMsg)
+	}
+	if got := entries[0].ContextMap()["detail"]; got != "password=keep_detail_raw" {
+		t.Fatalf("non-diagnostic info field was altered: got %q", got)
+	}
+
+	errFields := entries[1].ContextMap()
+	for _, tc := range []struct {
+		key    string
+		leaked string
+	}{
+		{"error", "supersecretbearer12345"},
+		{"panic", "panic_tok_secret"},
+		{"stack", "alice:topsecret"},
+	} {
+		val, _ := errFields[tc.key].(string)
+		if strings.Contains(val, tc.leaked) || !strings.Contains(val, "[REDACTED]") {
+			t.Fatalf("field %q not redacted: got %q", tc.key, val)
+		}
+	}
+
+	withFields := entries[2].ContextMap()
+	withErr, _ := withFields["error"].(string)
+	if strings.Contains(withErr, "with_secret_pw") || !strings.Contains(withErr, "[REDACTED]") {
+		t.Fatalf("With(zap.Error) field not redacted: got %q", withErr)
+	}
+
+	// Verify entry.Stack is also redacted when attached via zapcore.Core.Write.
+	stackCore := wrapRedactingCore(obsCore)
+	_ = stackCore.Write(zapcore.Entry{
+		Level:   zapcore.ErrorLevel,
+		Message: "stack check",
+		Stack:   "main.go:1 token=entry_stack_secret",
+	}, nil)
+	stackEntry := recorded.All()[3]
+	if strings.Contains(stackEntry.Stack, "entry_stack_secret") || !strings.Contains(stackEntry.Stack, "[REDACTED]") {
+		t.Fatalf("entry.Stack not redacted: got %q", stackEntry.Stack)
 	}
 }

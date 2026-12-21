@@ -51,10 +51,16 @@ type AuthAdminOps interface {
 	SetUserAccountStatus(ctx context.Context, req *dto.SetUserAccountStatusReq) (*dto.SetUserAccountStatusResp, error)
 }
 
+// OrgWriteCoordinator serializes org mutations with the shared org write lock and drains any interrupted WAL plan first.
+type OrgWriteCoordinator interface {
+	WithOrgWriteLockAndResume(ctx context.Context, fn func(context.Context) error) error
+}
+
 // Options configures an admin Service instance.
 type Options struct {
 	Users         repo.UserStore
 	Contacts      repo.ContactDB
+	OrgWrite      OrgWriteCoordinator
 	Auth          AuthAdminOps
 	Redis         goredis.UniversalClient
 	AdminJWT      *jwt.Manager
@@ -73,6 +79,7 @@ type Options struct {
 type Service struct {
 	users           repo.UserStore
 	contacts        repo.ContactDB
+	orgWrite        OrgWriteCoordinator
 	auth            AuthAdminOps
 	rdb             goredis.UniversalClient
 	adminJWT        *jwt.Manager
@@ -114,6 +121,7 @@ func NewService(opts Options) *Service {
 	return &Service{
 		users:         opts.Users,
 		contacts:      opts.Contacts,
+		orgWrite:      opts.OrgWrite,
 		auth:          opts.Auth,
 		rdb:           opts.Redis,
 		adminJWT:      opts.AdminJWT,

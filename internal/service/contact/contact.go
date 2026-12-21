@@ -261,11 +261,14 @@ func (s *service) GetUserProfile(ctx context.Context, req *dto.GetUserProfileReq
 			relDTO := toRelationDTO(rel, nil)
 			resp.Relation = &relDTO
 		}
-		blockedByTarget, err := s.contacts.IsBlocked(ctx, targetID, operatorID)
-		if err != nil {
-			return nil, err
+		isAccepted := acceptedRelation(rel) && (rel == nil || !rel.IsBlocked)
+		if isAccepted {
+			blockedByTarget, err := s.contacts.IsBlocked(ctx, targetID, operatorID)
+			if err != nil {
+				return nil, err
+			}
+			isAccepted = !blockedByTarget
 		}
-		isAccepted := acceptedRelation(rel) && (rel == nil || !rel.IsBlocked) && !blockedByTarget
 		view, err := s.profileView(ctx, operatorID)
 		if err != nil {
 			return nil, err
@@ -352,22 +355,42 @@ func (s *service) UpdateUserProfile(ctx context.Context, req *dto.UpdateUserProf
 	}, nil
 }
 
-func (s *service) isAcceptedAndUnblocked(ctx context.Context, viewerID string, r *model.ContactRelation) (bool, error) {
-	if r == nil || r.IsBlocked || !acceptedRelation(r) {
-		return false, nil
+func (s *service) acceptedAndUnblockedSet(ctx context.Context, viewerID string, rels []*model.ContactRelation) (map[string]bool, error) {
+	out := make(map[string]bool)
+	viewer := strings.TrimSpace(viewerID)
+	candidates := make([]string, 0, len(rels))
+	seen := make(map[string]struct{}, len(rels))
+	for _, r := range rels {
+		if r == nil || r.IsBlocked || !acceptedRelation(r) {
+			continue
+		}
+		tid := strings.TrimSpace(r.TargetUserID)
+		if tid == "" {
+			continue
+		}
+		if viewer == "" || viewer == tid || s.contacts == nil {
+			out[tid] = true
+			continue
+		}
+		if _, dup := seen[tid]; dup {
+			continue
+		}
+		seen[tid] = struct{}{}
+		candidates = append(candidates, tid)
 	}
-	targetID := strings.TrimSpace(r.TargetUserID)
-	if targetID == "" {
-		return false, nil
+	if len(candidates) == 0 {
+		return out, nil
 	}
-	if viewerID == "" || viewerID == targetID || s.contacts == nil {
-		return true, nil
-	}
-	blockedByTarget, err := s.contacts.IsBlocked(ctx, targetID, viewerID)
+	blocking, err := s.contacts.FindUsersBlockingViewer(ctx, candidates, viewer)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	return !blockedByTarget, nil
+	for _, tid := range candidates {
+		if !blocking[tid] {
+			out[tid] = true
+		}
+	}
+	return out, nil
 }
 
 func (s *service) SearchDirectory(ctx context.Context, req *dto.SearchDirectoryReq) (*dto.SearchDirectoryResp, error) {
@@ -440,15 +463,15 @@ func (s *service) SearchDirectory(ctx context.Context, req *dto.SearchDirectoryR
 		if err != nil {
 			return nil, err
 		}
+		unblocked, bErr := s.acceptedAndUnblockedSet(ctx, view.viewer, rels)
+		if bErr != nil {
+			return nil, bErr
+		}
 		restrictIDs = make([]string, 0, len(rels))
 		for _, r := range rels {
-			if !r.IsBlocked && acceptedRelation(r) {
+			if r != nil && !r.IsBlocked && acceptedRelation(r) {
 				restrictIDs = append(restrictIDs, r.TargetUserID)
-				ok, bErr := s.isAcceptedAndUnblocked(ctx, req.OperatorUserID, r)
-				if bErr != nil {
-					return nil, bErr
-				}
-				if ok {
+				if unblocked[r.TargetUserID] {
 					acceptedSet[r.TargetUserID] = struct{}{}
 				}
 			}
@@ -482,15 +505,13 @@ func (s *service) SearchDirectory(ctx context.Context, req *dto.SearchDirectoryR
 			if err != nil {
 				return nil, err
 			}
-			for _, r := range rels {
-				ok, bErr := s.isAcceptedAndUnblocked(ctx, view.viewer, r)
-				if bErr != nil {
-					return nil, bErr
-				}
-				if ok {
-					acceptedSet[r.TargetUserID] = struct{}{}
-					allowedSet[r.TargetUserID] = struct{}{}
-				}
+			unblocked, bErr := s.acceptedAndUnblockedSet(ctx, view.viewer, rels)
+			if bErr != nil {
+				return nil, bErr
+			}
+			for id := range unblocked {
+				acceptedSet[id] = struct{}{}
+				allowedSet[id] = struct{}{}
 			}
 		}
 		restrictIDs = make([]string, 0, len(allowedSet))
@@ -503,14 +524,12 @@ func (s *service) SearchDirectory(ctx context.Context, req *dto.SearchDirectoryR
 			if err != nil {
 				return nil, err
 			}
-			for _, r := range rels {
-				ok, bErr := s.isAcceptedAndUnblocked(ctx, view.viewer, r)
-				if bErr != nil {
-					return nil, bErr
-				}
-				if ok {
-					acceptedSet[r.TargetUserID] = struct{}{}
-				}
+			unblocked, bErr := s.acceptedAndUnblockedSet(ctx, view.viewer, rels)
+			if bErr != nil {
+				return nil, bErr
+			}
+			for id := range unblocked {
+				acceptedSet[id] = struct{}{}
 			}
 		}
 		if reqDept == "" {
@@ -569,15 +588,7 @@ func (s *service) SearchDirectory(ctx context.Context, req *dto.SearchDirectoryR
 	if scope == "all" && keyword != "" && req.DeptID == "" && req.Offset == 0 {
 		if exact, err := s.users.TakeByExactIdentifier(ctx, keyword); err == nil && exact != nil {
 			if _, ok := seen[exact.UserID]; !ok {
-				if _, isAccepted := acceptedSet[exact.UserID]; isAccepted && view.viewer != "" && exact.UserID != view.viewer {
-					blockedByTarget, bErr := s.contacts.IsBlocked(ctx, exact.UserID, view.viewer)
-					if bErr != nil {
-						return nil, bErr
-					}
-					if blockedByTarget {
-						delete(acceptedSet, exact.UserID)
-					}
-				}
+				// acceptedSet already excluded users who blocked view.viewer via FindUsersBlockingViewer.
 				match, err := profile(exact)
 				if err != nil {
 					return nil, err
@@ -916,15 +927,9 @@ func (s *service) SyncContactSnapshot(ctx context.Context, req *dto.SyncContactS
 	if err != nil {
 		return nil, err
 	}
-	acceptedByTarget := make(map[string]bool, len(rels))
-	for _, r := range rels {
-		ok, bErr := s.isAcceptedAndUnblocked(ctx, userID, r)
-		if bErr != nil {
-			return nil, bErr
-		}
-		if ok {
-			acceptedByTarget[r.TargetUserID] = true
-		}
+	acceptedByTarget, bErr := s.acceptedAndUnblockedSet(ctx, userID, rels)
+	if bErr != nil {
+		return nil, bErr
 	}
 	needDeptIDs := make([]string, 0, len(rels))
 	for _, r := range rels {
@@ -1032,7 +1037,15 @@ func (s *service) UpsertContactRelation(ctx context.Context, req *dto.UpsertCont
 	if err != nil {
 		return nil, err
 	}
-	prof, err := s.visibleProfile(ctx, view, targetUsers[0], acceptedRelation(rel), false)
+	isAccepted := acceptedRelation(rel) && !rel.IsBlocked
+	if isAccepted {
+		blockedByTarget, bErr := s.contacts.IsBlocked(ctx, targetID, ownerID)
+		if bErr != nil {
+			return nil, bErr
+		}
+		isAccepted = !blockedByTarget
+	}
+	prof, err := s.visibleProfile(ctx, view, targetUsers[0], isAccepted, false)
 	if err != nil {
 		return nil, err
 	}
@@ -1367,11 +1380,17 @@ func (s *service) ListContactRequests(ctx context.Context, req *dto.ListContactR
 	if err != nil {
 		return nil, err
 	}
-	acceptedPeers := make(map[string]bool, len(rels))
+	acceptedCandidates := make([]*model.ContactRelation, 0, len(rels))
 	for _, r := range rels {
-		if acceptedRelation(r) {
-			acceptedPeers[r.TargetUserID] = true
+		if r != nil && !r.IsBlocked && acceptedRelation(r) {
+			if _, needed := userMap[r.TargetUserID]; needed {
+				acceptedCandidates = append(acceptedCandidates, r)
+			}
 		}
+	}
+	acceptedPeers, err := s.acceptedAndUnblockedSet(ctx, userID, acceptedCandidates)
+	if err != nil {
+		return nil, err
 	}
 	needDeptIDs := make([]string, 0, len(userMap))
 	for id := range userMap {
@@ -1463,9 +1482,23 @@ func (s *service) FilterWatchablePresenceTargets(ctx context.Context, viewerUser
 		}
 	}
 
-	remaining := make([]string, 0, len(candidates))
+	nonBlocked := make([]string, 0, len(candidates))
 	for _, tid := range candidates {
 		if _, blocked := blockedByViewer[tid]; blocked {
+			continue
+		}
+		nonBlocked = append(nonBlocked, tid)
+	}
+	if len(nonBlocked) == 0 {
+		return allowed, nil
+	}
+	blockingViewer, err := s.contacts.FindUsersBlockingViewer(ctx, nonBlocked, viewer)
+	if err != nil {
+		return nil, err
+	}
+	remaining := make([]string, 0, len(nonBlocked))
+	for _, tid := range nonBlocked {
+		if blockingViewer[tid] {
 			continue
 		}
 		if _, ok := personalAccepted[tid]; ok {
@@ -1565,11 +1598,22 @@ func (s *service) ProjectPublicUsersInfo(ctx context.Context, viewerUserID strin
 	}
 
 	otherIDs := make([]string, 0, len(users))
+	acceptedCheckIDs := make([]string, 0)
 	for _, u := range users {
 		if u == nil || u.UserID == viewer || u.Status == model.UserStatusDisabled {
 			continue
 		}
 		otherIDs = append(otherIDs, u.UserID)
+		if acceptedPeers[u.UserID] {
+			acceptedCheckIDs = append(acceptedCheckIDs, u.UserID)
+		}
+	}
+	var blockingViewer map[string]bool
+	if len(acceptedCheckIDs) > 0 {
+		blockingViewer, err = s.contacts.FindUsersBlockingViewer(ctx, acceptedCheckIDs, viewer)
+		if err != nil {
+			return nil, err
+		}
 	}
 	var deptMap map[string][]*model.UserDepartmentMember
 	if view.hasOrg && len(otherIDs) > 0 {
@@ -1602,16 +1646,7 @@ func (s *service) ProjectPublicUsersInfo(ctx context.Context, viewerUserID strin
 			continue
 		}
 
-		isAccepted := acceptedPeers[u.UserID]
-		if isAccepted {
-			blockedByTarget, bErr := s.contacts.IsBlocked(ctx, u.UserID, viewer)
-			if bErr != nil {
-				return nil, bErr
-			}
-			if blockedByTarget {
-				isAccepted = false
-			}
-		}
+		isAccepted := acceptedPeers[u.UserID] && !blockingViewer[u.UserID]
 
 		orgVisible := false
 		if view.hasOrg {

@@ -922,6 +922,54 @@ func (c *ContactMongo) IsBlocked(ctx context.Context, ownerUserID, targetUserID 
 	return cnt > 0, nil
 }
 
+// FindUsersBlockingViewer returns the subset of ownerIDs that have blocked viewerID
+// using a single $in query against `contact_relation`.
+func (c *ContactMongo) FindUsersBlockingViewer(ctx context.Context, ownerIDs []string, viewerID string) (map[string]bool, error) {
+	out := make(map[string]bool)
+	viewerID = strings.TrimSpace(viewerID)
+	if viewerID == "" || len(ownerIDs) == 0 || c.relColl == nil {
+		return out, nil
+	}
+	seen := make(map[string]struct{}, len(ownerIDs))
+	unique := make([]string, 0, len(ownerIDs))
+	for _, raw := range ownerIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" || id == viewerID {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	if len(unique) == 0 {
+		return out, nil
+	}
+	opts := options.Find().SetProjection(bson.M{"owner_user_id": 1, "_id": 0})
+	cursor, err := c.relColl.Find(ctx, bson.M{
+		"owner_user_id":  bson.M{"$in": unique},
+		"target_user_id": viewerID,
+		"is_blocked":     true,
+	}, opts)
+	if err != nil {
+		return nil, errs.Wrap(err)
+	}
+	defer cursor.Close(ctx)
+	var docs []struct {
+		OwnerUserID string `bson:"owner_user_id"`
+	}
+	if err := cursor.All(ctx, &docs); err != nil {
+		return nil, errs.Wrap(err)
+	}
+	for _, doc := range docs {
+		if doc.OwnerUserID != "" {
+			out[doc.OwnerUserID] = true
+		}
+	}
+	return out, nil
+}
+
 // ListGroups returns all personal contact groups owned by ownerUserID.
 func (c *ContactMongo) ListGroups(ctx context.Context, ownerUserID string) ([]*model.ContactGroup, error) {
 	opts := options.Find().SetSort(bson.D{{Key: "sort_order", Value: 1}, {Key: "updated_at", Value: 1}})

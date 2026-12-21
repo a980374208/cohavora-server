@@ -5,6 +5,7 @@
 package ws
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -40,6 +41,7 @@ const (
 	pongWait           = 55 * time.Second
 	closeCodeKicked    = 4001
 	maxInboundMsgBytes = 64 * 1024
+	maxAckCallIDLen    = 128
 )
 
 const (
@@ -72,7 +74,8 @@ type PresenceAuthorizer interface {
 }
 
 type pendingAcceptedCallRecoverer interface {
-	ConsumePendingAcceptedCall(ctx context.Context, userID, sessionID string) (json.RawMessage, error)
+	PeekPendingAcceptedCall(ctx context.Context, userID, sessionID string) (json.RawMessage, error)
+	AckPendingAcceptedCall(ctx context.Context, userID, sessionID, callID string) error
 }
 
 // Options configures a WebSocket Gateway instance.
@@ -95,6 +98,7 @@ var upgrader = websocket.Upgrader{
 
 type clientFrame struct {
 	Type         string   `json:"type"`
+	CallID       string   `json:"callID,omitempty"`
 	ManualStatus string   `json:"manualStatus,omitempty"`
 	FixedUserIDs []string `json:"fixedUserIDs,omitempty"`
 	UserIDs      []string `json:"userIDs,omitempty"`
@@ -130,6 +134,22 @@ type clientConn struct {
 
 func (c *clientConn) closeSignal() {
 	c.closeOne.Do(func() { close(c.closeCh) })
+}
+
+func (c *clientConn) hasRemoteWatches() bool {
+	c.watchMu.RLock()
+	defer c.watchMu.RUnlock()
+	for id := range c.fixedWatch {
+		if id != "" && id != c.userID {
+			return true
+		}
+	}
+	for id := range c.viewportWatch {
+		if id != "" && id != c.userID {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *clientConn) isWatching(targetUserID string) bool {
@@ -204,8 +224,13 @@ type Gateway struct {
 	subReadyOnce sync.Once
 
 	mu       sync.RWMutex
+	closed   bool
 	conns    map[string]map[string]*clientConn // userID -> connID -> conn
 	watchers map[string]map[*clientConn]struct{}
+
+	orgPruneMu      sync.Mutex
+	orgPruneRunning bool
+	orgPrunePending bool
 }
 
 // NewGateway initializes a Gateway from opts and starts sharded Redis Pub/Sub listeners when Redis is configured.
@@ -290,13 +315,24 @@ func (g *Gateway) ActiveConnCount() int {
 	return total
 }
 
+func (g *Gateway) isClosed() bool {
+	if g == nil {
+		return true
+	}
+	g.mu.RLock()
+	closed := g.closed
+	g.mu.RUnlock()
+	return closed
+}
+
 // Close stops background Pub/Sub workers and closes all active WebSocket connections.
 func (g *Gateway) Close() {
-	if g.cancel != nil {
-		g.cancel()
-	}
-	g.markSubReady()
 	g.mu.Lock()
+	if g.closed {
+		g.mu.Unlock()
+		return
+	}
+	g.closed = true
 	var active []*clientConn
 	for _, userConns := range g.conns {
 		for _, conn := range userConns {
@@ -308,6 +344,11 @@ func (g *Gateway) Close() {
 	g.watchers = make(map[string]map[*clientConn]struct{})
 	g.updateConnMetricLocked()
 	g.mu.Unlock()
+
+	if g.cancel != nil {
+		g.cancel()
+	}
+	g.markSubReady()
 	for _, conn := range active {
 		conn.closeSignal()
 		if conn.ws != nil {
@@ -404,6 +445,10 @@ func (g *Gateway) runGlobalPubSub() {
 
 func (g *Gateway) fanoutPresence(rec events.PresenceRecord) {
 	g.mu.RLock()
+	if g.closed {
+		g.mu.RUnlock()
+		return
+	}
 	targets := g.watchers[rec.UserID]
 	for conn := range targets {
 		conn.queuePresence(rec)
@@ -413,10 +458,21 @@ func (g *Gateway) fanoutPresence(rec events.PresenceRecord) {
 
 func (g *Gateway) broadcastRaw(raw []byte) {
 	g.mu.RLock()
-	defer g.mu.RUnlock()
+	if g.closed {
+		g.mu.RUnlock()
+		return
+	}
 	for _, userConns := range g.conns {
 		for _, conn := range userConns {
 			conn.enqueue(raw)
+		}
+	}
+	g.mu.RUnlock()
+
+	if g.presenceAuth != nil && bytes.Contains(raw, []byte(events.TypeOrgTreeUpdated)) {
+		var env events.Envelope
+		if json.Unmarshal(raw, &env) == nil && env.Type == events.TypeOrgTreeUpdated {
+			g.scheduleOrgWatchPrune()
 		}
 	}
 }
@@ -501,11 +557,19 @@ func (g *Gateway) deliverToUserRouted(userID string, raw []byte, targetSessionID
 	}
 
 	g.mu.RLock()
+	if g.closed {
+		g.mu.RUnlock()
+		return
+	}
 	userConns := make([]*clientConn, 0, len(g.conns[userID]))
 	for _, c := range g.conns[userID] {
 		userConns = append(userConns, c)
 	}
 	g.mu.RUnlock()
+
+	if env.Type == events.TypeContactRelationUpdated && g.presenceAuth != nil && len(userConns) > 0 {
+		g.scheduleUserWatchPrune(userID, userConns)
+	}
 
 	for _, c := range userConns {
 		if len(targetSessionIDs) > 0 && (c.sessionID == "" || !slices.Contains(targetSessionIDs, c.sessionID)) {
@@ -603,9 +667,12 @@ func (g *Gateway) notifySessionDevicesChanged(userID, trigger, platform string) 
 	})
 }
 
-func (g *Gateway) registerConn(conn *clientConn) ([]*clientConn, <-chan struct{}) {
+func (g *Gateway) registerConn(conn *clientConn) ([]*clientConn, <-chan struct{}, bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.closed {
+		return nil, nil, false
+	}
 	if g.conns == nil {
 		g.conns = make(map[string]map[string]*clientConn)
 	}
@@ -631,11 +698,12 @@ func (g *Gateway) registerConn(conn *clientConn) ([]*clientConn, <-chan struct{}
 	conn.indexedWatches = map[string]struct{}{conn.userID: {}}
 	g.addWatcherLocked(conn.userID, conn)
 	g.updateConnMetricLocked()
-	return stale, g.subReady
+	return stale, g.subReady, true
 }
 
 func (g *Gateway) unregisterConn(conn *clientConn) {
 	g.mu.Lock()
+	closed := g.closed
 	for tid := range conn.indexedWatches {
 		g.removeWatcherLocked(tid, conn)
 	}
@@ -650,7 +718,7 @@ func (g *Gateway) unregisterConn(conn *clientConn) {
 	g.mu.Unlock()
 	if g.eventHub != nil {
 		_ = g.eventHub.ClearConnection(context.Background(), conn.userID, conn.id)
-		if conn.sessionID != "" {
+		if !closed && conn.sessionID != "" {
 			uid, plat := conn.userID, conn.platform
 			safe.Go(g.baseCtx(), g.log, "ws-devices-offline", g.onPanic, func(context.Context) {
 				g.notifySessionDevicesChanged(uid, "offline", plat)
@@ -694,6 +762,10 @@ func (g *Gateway) HandleEvents(c *gin.Context) {
 		c.AbortWithStatus(http.StatusUnauthorized)
 		return
 	}
+	if g.isClosed() {
+		c.AbortWithStatus(http.StatusServiceUnavailable)
+		return
+	}
 	userToken := strings.TrimSpace(c.GetHeader("token"))
 	sinceSeq, _ := strconv.ParseInt(c.Query("since_seq"), 10, 64)
 
@@ -726,7 +798,12 @@ func (g *Gateway) HandleEvents(c *gin.Context) {
 		manualState:   events.PresenceOnline,
 	}
 
-	stale, subReady := g.registerConn(conn)
+	stale, subReady, ok := g.registerConn(conn)
+	if !ok {
+		conn.closeSignal()
+		_ = wsConn.Close()
+		return
+	}
 	if subReady != nil {
 		select {
 		case <-subReady:
@@ -810,7 +887,7 @@ func (g *Gateway) HandleEvents(c *gin.Context) {
 	conn.enqueue(helloEnv)
 	if conn.sessionID != "" {
 		if recoverer, ok := g.calls.(pendingAcceptedCallRecoverer); ok {
-			if rawPayload, rErr := recoverer.ConsumePendingAcceptedCall(ctx, userID, conn.sessionID); rErr == nil && len(rawPayload) > 0 {
+			if rawPayload, rErr := recoverer.PeekPendingAcceptedCall(ctx, userID, conn.sessionID); rErr == nil && len(rawPayload) > 0 {
 				if acceptedEnv, mErr := json.Marshal(events.Envelope{
 					Type:        events.TypeCallAccepted,
 					TimestampMs: time.Now().UnixMilli(),
@@ -844,15 +921,25 @@ func (g *Gateway) writeLoop(conn *clientConn) {
 	}()
 	for {
 		select {
+		case <-g.baseCtx().Done():
+			return
 		case <-conn.closeCh:
 			return
 		case raw := <-conn.sendCh:
+			if g.isClosed() {
+				conn.closeSignal()
+				return
+			}
 			_ = conn.ws.SetWriteDeadline(time.Now().Add(writeWait))
 			if err := conn.ws.WriteMessage(websocket.TextMessage, raw); err != nil {
 				conn.closeSignal()
 				return
 			}
 		case <-ticker.C:
+			if g.isClosed() {
+				conn.closeSignal()
+				return
+			}
 			batch := conn.drainPresence()
 			if len(batch) == 0 {
 				continue
@@ -932,7 +1019,10 @@ func (g *Gateway) checkHeartbeatSession(ctx context.Context, conn *clientConn) s
 				if sessEntry.ExpiresAtMs <= 0 || time.Now().UnixMilli() >= sessEntry.ExpiresAtMs {
 					return "session_expired"
 				}
-				return ""
+				if epochEntry != nil {
+					return ""
+				}
+				// epochEntry == nil (cache miss/eviction): fall through to ValidateSessionLiveness to verify and self-heal Redis.
 			}
 		}
 	}
@@ -999,11 +1089,6 @@ func (g *Gateway) readLoop(conn *clientConn) {
 						return
 					}
 				}
-				if g.presenceAuth != nil {
-					pruneCtx, pruneCancel := backgroundRPCCtx("ws-pres-prune", conn.userID, 2*time.Second)
-					g.pruneUnauthorizedWatches(pruneCtx, conn)
-					pruneCancel()
-				}
 			}
 			rec, _, _ := g.eventHub.RefreshConnectionWithSession(context.Background(), conn.userID, conn.id, conn.sessionID, conn.manualState)
 			payload, _ := json.Marshal(map[string]any{
@@ -1018,6 +1103,21 @@ func (g *Gateway) readLoop(conn *clientConn) {
 			conn.enqueue(pongRaw)
 		case "presence.watch":
 			g.handlePresenceWatch(conn, frame)
+		case "call.accepted.ack":
+			callID := strings.TrimSpace(frame.CallID)
+			if callID == "" || len(callID) > maxAckCallIDLen || conn.sessionID == "" {
+				continue
+			}
+			if recoverer, ok := g.calls.(pendingAcceptedCallRecoverer); ok {
+				ackCtx, cancel := backgroundRPCCtx("ws-call-ack", conn.userID, 2*time.Second)
+				if err := recoverer.AckPendingAcceptedCall(ackCtx, conn.userID, conn.sessionID, callID); err != nil {
+					logger.FromContext(ackCtx, g.log).Warn("ws call.accepted.ack failed",
+						zap.String("callID", callID),
+						logger.SafeError(err),
+					)
+				}
+				cancel()
+			}
 		}
 	}
 }
@@ -1047,7 +1147,7 @@ func normalizeCappedWatchIDs(raw []string, capLimit int) []string {
 
 func (g *Gateway) syncConnWatchers(conn *clientConn, desired map[string]struct{}) {
 	g.mu.Lock()
-	if g.conns[conn.userID][conn.id] == conn {
+	if !g.closed && g.conns[conn.userID][conn.id] == conn {
 		for oldID := range conn.indexedWatches {
 			if _, keep := desired[oldID]; !keep {
 				g.removeWatcherLocked(oldID, conn)
@@ -1061,6 +1161,85 @@ func (g *Gateway) syncConnWatchers(conn *clientConn, desired map[string]struct{}
 		conn.indexedWatches = desired
 	}
 	g.mu.Unlock()
+}
+
+func (g *Gateway) scheduleUserWatchPrune(userID string, conns []*clientConn) {
+	targets := make([]*clientConn, 0, len(conns))
+	for _, conn := range conns {
+		if conn != nil && conn.hasRemoteWatches() {
+			targets = append(targets, conn)
+		}
+	}
+	if len(targets) == 0 || g.isClosed() {
+		return
+	}
+	safe.Go(g.baseCtx(), g.log, "ws-pres-prune-user", g.onPanic, func(ctx context.Context) {
+		for _, conn := range targets {
+			if ctx.Err() != nil || g.isClosed() {
+				return
+			}
+			pruneCtx, cancel := backgroundRPCCtx("ws-pres-prune", userID, 2*time.Second)
+			g.pruneUnauthorizedWatches(pruneCtx, conn)
+			cancel()
+		}
+	})
+}
+
+func (g *Gateway) scheduleOrgWatchPrune() {
+	if g == nil || g.presenceAuth == nil || g.isClosed() {
+		return
+	}
+	g.orgPruneMu.Lock()
+	if g.orgPruneRunning {
+		g.orgPrunePending = true
+		g.orgPruneMu.Unlock()
+		return
+	}
+	g.orgPruneRunning = true
+	g.orgPrunePending = false
+	g.orgPruneMu.Unlock()
+
+	safe.Go(g.baseCtx(), g.log, "ws-pres-prune-org", g.onPanic, func(ctx context.Context) {
+		for {
+			if ctx.Err() != nil || g.isClosed() {
+				g.orgPruneMu.Lock()
+				g.orgPruneRunning = false
+				g.orgPrunePending = false
+				g.orgPruneMu.Unlock()
+				return
+			}
+			g.mu.RLock()
+			var snapshot []*clientConn
+			for _, userConns := range g.conns {
+				for _, conn := range userConns {
+					snapshot = append(snapshot, conn)
+				}
+			}
+			g.mu.RUnlock()
+
+			for _, conn := range snapshot {
+				if ctx.Err() != nil || g.isClosed() {
+					break
+				}
+				if !conn.hasRemoteWatches() {
+					continue
+				}
+				pruneCtx, cancel := backgroundRPCCtx("ws-pres-prune-org", conn.userID, 2*time.Second)
+				g.pruneUnauthorizedWatches(pruneCtx, conn)
+				cancel()
+			}
+
+			g.orgPruneMu.Lock()
+			if !g.orgPrunePending || ctx.Err() != nil || g.isClosed() {
+				g.orgPruneRunning = false
+				g.orgPrunePending = false
+				g.orgPruneMu.Unlock()
+				return
+			}
+			g.orgPrunePending = false
+			g.orgPruneMu.Unlock()
+		}
+	})
 }
 
 func (g *Gateway) pruneUnauthorizedWatches(ctx context.Context, conn *clientConn) {

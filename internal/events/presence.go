@@ -6,10 +6,17 @@ package events
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"hash/fnv"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	goredis "github.com/redis/go-redis/v9"
+
+	rediskeys "github.com/a980374208/cohavora-server/internal/repo/redis"
 )
 
 const (
@@ -21,7 +28,135 @@ const (
 	PresenceConnTTL        = 45 * time.Second
 	PresenceMeetingTTL     = 4 * time.Hour
 	PresenceMeetingIdleTTL = 5 * time.Minute
+
+	userJoinLockKeyPrefix   = "om:meeting:user_join_lock:"
+	userJoinLockTTL         = 15 * time.Second
+	userJoinLockWaitTimeout = 8 * time.Second
+	userJoinLockShardCount  = 64
 )
+
+var localUserJoinLocks [userJoinLockShardCount]sync.Mutex
+
+type heldUserJoinLocksContextKey struct{}
+
+type heldUserJoinLocks struct {
+	users  map[string]struct{}
+	shards map[uint32]struct{}
+}
+
+// UserJoinLockKey returns the per-user distributed lock key serializing room join/accept operations.
+func UserJoinLockKey(userID string) string {
+	return userJoinLockKeyPrefix + userID
+}
+
+func userJoinLockShard(userID string) uint32 {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(userID))
+	return h.Sum32() % userJoinLockShardCount
+}
+
+// WithUserJoinLocks acquires distributed and in-process join locks for userIDs in strict
+// sorted order (distributed locks by userID first, then deduplicated sorted local shards).
+// Lock order across services MUST stay user_join_lock -> withRoomLock.
+// Already-held locks recorded in ctx are skipped to keep nested AcceptCall -> CreateDirectCallMeeting reentrant.
+func WithUserJoinLocks(
+	ctx context.Context,
+	rdb goredis.UniversalClient,
+	userIDs []string,
+	fn func(lockCtx context.Context) error,
+) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	prev, _ := ctx.Value(heldUserJoinLocksContextKey{}).(*heldUserJoinLocks)
+	toLock := make([]string, 0, len(userIDs))
+	for _, raw := range userIDs {
+		uid := strings.TrimSpace(raw)
+		if uid == "" {
+			continue
+		}
+		if prev != nil {
+			if _, held := prev.users[uid]; held {
+				continue
+			}
+		}
+		toLock = append(toLock, uid)
+	}
+	slices.Sort(toLock)
+	toLock = slices.Compact(toLock)
+	if len(toLock) == 0 {
+		return fn(ctx)
+	}
+
+	releases := make([]func(), 0, len(toLock))
+	defer func() {
+		for i := len(releases) - 1; i >= 0; i-- {
+			releases[i]()
+		}
+	}()
+	if rdb != nil {
+		for _, uid := range toLock {
+			lockCtx, cancel := context.WithTimeout(ctx, userJoinLockWaitTimeout)
+			release, err := rediskeys.AcquireDistributedLock(
+				lockCtx,
+				rdb,
+				UserJoinLockKey(uid),
+				userJoinLockTTL,
+				15*time.Millisecond,
+			)
+			cancel()
+			if err != nil {
+				return fmt.Errorf("acquire user join lock failed: %w", err)
+			}
+			releases = append(releases, release)
+		}
+	}
+
+	shards := make([]uint32, 0, len(toLock))
+	for _, uid := range toLock {
+		idx := userJoinLockShard(uid)
+		if prev != nil {
+			if _, held := prev.shards[idx]; held {
+				continue
+			}
+		}
+		shards = append(shards, idx)
+	}
+	slices.Sort(shards)
+	shards = slices.Compact(shards)
+	for _, idx := range shards {
+		localUserJoinLocks[idx].Lock()
+	}
+	defer func() {
+		for i := len(shards) - 1; i >= 0; i-- {
+			localUserJoinLocks[shards[i]].Unlock()
+		}
+	}()
+
+	next := &heldUserJoinLocks{
+		users:  make(map[string]struct{}, len(toLock)),
+		shards: make(map[uint32]struct{}, len(shards)),
+	}
+	if prev != nil {
+		for uid := range prev.users {
+			next.users[uid] = struct{}{}
+		}
+		for idx := range prev.shards {
+			next.shards[idx] = struct{}{}
+		}
+	}
+	for _, uid := range toLock {
+		next.users[uid] = struct{}{}
+	}
+	for _, idx := range shards {
+		next.shards[idx] = struct{}{}
+	}
+	return fn(context.WithValue(ctx, heldUserJoinLocksContextKey{}, next))
+}
 
 // MeetingPresenceState classifies the cached active-meeting state of a user.
 type MeetingPresenceState int
@@ -272,7 +407,9 @@ func (h *Hub) SetUserInMeeting(ctx context.Context, userID, meetingID string) er
 	pipe.Set(ctx, presenceMeetingKey(userID), meetingID, PresenceMeetingTTL)
 	pipe.Del(ctx, presenceMeetingIdleKey(userID))
 	if _, err := pipe.Exec(ctx); err != nil {
-		h.markIdleBypass()
+		if !errors.Is(err, context.Canceled) {
+			h.markIdleBypass()
+		}
 		return err
 	}
 	rec, err := h.GetPresence(ctx, userID)
@@ -288,7 +425,9 @@ func (h *Hub) ClearUserInMeetingIdle(ctx context.Context, userID string) error {
 		return nil
 	}
 	if err := h.rdb.Del(ctx, presenceMeetingIdleKey(userID)).Err(); err != nil {
-		h.markIdleBypass()
+		if !errors.Is(err, context.Canceled) {
+			h.markIdleBypass()
+		}
 		return err
 	}
 	return nil
@@ -343,14 +482,40 @@ func (h *Hub) ClearUserInMeeting(ctx context.Context, userID, meetingID string) 
 	return err
 }
 
-// ClearUserInMeetingAndMarkIdle clears the in_meeting key via CAS and records a confirmed-idle marker only when removed.
+var clearMeetingAndMarkIdleScript = goredis.NewScript(`
+local cur = redis.call("GET", KEYS[1])
+if not cur then
+    return 0
+end
+if ARGV[1] == "" or cur == ARGV[1] then
+    redis.call("DEL", KEYS[1])
+    redis.call("SET", KEYS[2], "1", "EX", tonumber(ARGV[2]))
+    return 1
+end
+return 0
+`)
+
+// ClearUserInMeetingAndMarkIdle atomically clears the in_meeting key via CAS and records a
+// confirmed-idle marker in a single Redis Lua script when removed.
 func (h *Hub) ClearUserInMeetingAndMarkIdle(ctx context.Context, userID, meetingID string) error {
-	deleted, err := h.clearUserInMeetingCount(ctx, userID, meetingID)
+	if h == nil || h.rdb == nil || userID == "" {
+		return nil
+	}
+	deleted, err := clearMeetingAndMarkIdleScript.Run(
+		ctx,
+		h.rdb,
+		[]string{presenceMeetingKey(userID), presenceMeetingIdleKey(userID)},
+		meetingID,
+		int(PresenceMeetingIdleTTL.Seconds()),
+	).Int()
 	if err != nil {
 		return err
 	}
 	if deleted > 0 {
-		return h.MarkUserMeetingIdle(ctx, userID)
+		rec, err := h.GetPresence(ctx, userID)
+		if err == nil {
+			_ = h.publishPresence(ctx, rec)
+		}
 	}
 	return nil
 }

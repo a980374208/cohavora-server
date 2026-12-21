@@ -29,9 +29,12 @@ type stubContactDB struct {
 	rels           map[[2]string]*model.ContactRelation
 	groups         map[string]*model.ContactGroup
 	requests       []*model.ContactRequest
-	request        *model.ContactRequest
-	failOwner      string
-	updatedEmpNick string
+	request          *model.ContactRequest
+	failOwner        string
+	updatedEmpNick   string
+	singleBlockCalls int
+	batchBlockCalls  int
+	lastBlockOwners  []string
 }
 
 func (s *stubContactDB) ListDepartments(_ context.Context) ([]*model.OrgDepartment, int64, error) {
@@ -234,11 +237,29 @@ func (s *stubContactDB) RemoveRelation(_ context.Context, owner, target string) 
 }
 
 func (s *stubContactDB) IsBlocked(_ context.Context, owner, target string) (bool, error) {
+	s.singleBlockCalls++
 	rel, err := s.GetRelation(context.Background(), owner, target)
 	if err != nil {
 		return false, nil
 	}
 	return rel.IsBlocked, nil
+}
+
+func (s *stubContactDB) FindUsersBlockingViewer(_ context.Context, ownerIDs []string, viewerID string) (map[string]bool, error) {
+	s.batchBlockCalls++
+	s.lastBlockOwners = append([]string(nil), ownerIDs...)
+	out := make(map[string]bool)
+	for _, raw := range ownerIDs {
+		owner := strings.TrimSpace(raw)
+		if owner == "" || owner == viewerID {
+			continue
+		}
+		rel, err := s.GetRelation(context.Background(), owner, viewerID)
+		if err == nil && rel != nil && rel.IsBlocked {
+			out[owner] = true
+		}
+	}
+	return out, nil
 }
 
 func (s *stubContactDB) ListGroups(_ context.Context, owner string) ([]*model.ContactGroup, error) {
@@ -987,5 +1008,149 @@ func TestExternalUserDirectoryIsolationAndBatchPublicInfoMinimization(t *testing
 	}
 	if colInfo := restrictedProj["org_b"]; colInfo == nil || colInfo.Nickname != "Org Beta" || colInfo.Account != "" || colInfo.EmployeeNo != "" || colInfo.Email != "" || colInfo.Signature != "" {
 		t.Fatalf("restricted cross-dept batch projection leaked fields: %+v", colInfo)
+	}
+}
+
+func TestReverseBlockAndBatchBlockQueriesEliminateNPlusOne(t *testing.T) {
+	ctx := context.Background()
+	db := &stubContactDB{
+		memberVisibility: model.OrgMemberVisibilityAll,
+		depts: []*model.OrgDepartment{
+			{DeptID: "dept_a", Name: "Dept A"},
+		},
+		members: []*model.UserDepartmentMember{
+			{DeptID: "dept_a", UserID: "viewer"},
+			{DeptID: "dept_a", UserID: "col_ok"},
+			{DeptID: "dept_a", UserID: "col_blk_me"},
+		},
+		rels: map[[2]string]*model.ContactRelation{
+			{"viewer", "friend_ok"}:     {OwnerUserID: "viewer", TargetUserID: "friend_ok", SourceType: model.ContactSourcePersonalAdd},
+			{"viewer", "friend_blk_me"}: {OwnerUserID: "viewer", TargetUserID: "friend_blk_me", SourceType: model.ContactSourcePersonalAdd},
+			{"viewer", "i_blk_friend"}:  {OwnerUserID: "viewer", TargetUserID: "i_blk_friend", SourceType: model.ContactSourcePersonalAdd, IsBlocked: true},
+			{"friend_blk_me", "viewer"}: {OwnerUserID: "friend_blk_me", TargetUserID: "viewer", SourceType: model.ContactSourceBlockOnly, IsBlocked: true},
+			{"col_blk_me", "viewer"}:    {OwnerUserID: "col_blk_me", TargetUserID: "viewer", SourceType: model.ContactSourceBlockOnly, IsBlocked: true},
+		},
+		requests: []*model.ContactRequest{
+			{RequestID: "req_1", FromUserID: "friend_blk_me", ToUserID: "viewer", Status: model.ContactRequestPending},
+			{RequestID: "req_2", FromUserID: "i_blk_friend", ToUserID: "viewer", Status: model.ContactRequestPending},
+			{RequestID: "req_3", FromUserID: "friend_ok", ToUserID: "viewer", Status: model.ContactRequestPending},
+		},
+	}
+	users := &stubUserStore{
+		users: map[string]*model.User{
+			"viewer":        {UserID: "viewer", Account: "viewer", Nickname: "Viewer", PrimaryDeptIDs: []string{"dept_a"}, Status: model.UserStatusActive},
+			"friend_ok":     {UserID: "friend_ok", Account: "f_ok", Nickname: "Friend OK", Email: "ok@example.invalid", Phone: "13800000001", Signature: "OkSig", Status: model.UserStatusActive},
+			"friend_blk_me": {UserID: "friend_blk_me", Account: "f_blk", Nickname: "Friend Blk", Email: "fblk@example.invalid", Phone: "13800000002", Signature: "BlkSig", Status: model.UserStatusActive},
+			"i_blk_friend":  {UserID: "i_blk_friend", Account: "i_blk", Nickname: "I Blk", Email: "iblk@example.invalid", Phone: "13800000003", Signature: "IBlkSig", Status: model.UserStatusActive},
+			"col_ok":        {UserID: "col_ok", Account: "c_ok", Nickname: "Col OK", PrimaryDeptIDs: []string{"dept_a"}, Status: model.UserStatusActive},
+			"col_blk_me":    {UserID: "col_blk_me", Account: "c_blk", Nickname: "Col Blk", PrimaryDeptIDs: []string{"dept_a"}, Status: model.UserStatusActive},
+		},
+	}
+	svc := newTestContactService(t, db, users)
+
+	// 1. FilterWatchablePresenceTargets excludes both personal contact and org colleague who blocked viewer in a single batch query.
+	db.singleBlockCalls, db.batchBlockCalls = 0, 0
+	allowed, err := svc.FilterWatchablePresenceTargets(ctx, "viewer", []string{"viewer", "friend_ok", "friend_blk_me", "i_blk_friend", "col_ok", "col_blk_me"})
+	if err != nil {
+		t.Fatalf("FilterWatchablePresenceTargets failed: %v", err)
+	}
+	if db.singleBlockCalls != 0 || db.batchBlockCalls != 1 {
+		t.Fatalf("FilterWatchablePresenceTargets calls: single=%d batch=%d, want single=0 batch=1", db.singleBlockCalls, db.batchBlockCalls)
+	}
+	for _, allow := range []string{"viewer", "friend_ok", "col_ok"} {
+		if _, ok := allowed[allow]; !ok {
+			t.Fatalf("expected %q allowed, got %+v", allow, allowed)
+		}
+	}
+	for _, deny := range []string{"friend_blk_me", "i_blk_friend", "col_blk_me"} {
+		if _, ok := allowed[deny]; ok {
+			t.Fatalf("expected %q denied, got %+v", deny, allowed)
+		}
+	}
+
+	// 2. ListContactRequests masks PII for both viewer-blocked and reverse-blocked peers in a single batch query.
+	db.singleBlockCalls, db.batchBlockCalls = 0, 0
+	reqResp, err := svc.ListContactRequests(ctx, &dto.ListContactRequestsReq{UserID: "viewer"})
+	if err != nil {
+		t.Fatalf("ListContactRequests failed: %v", err)
+	}
+	if db.singleBlockCalls != 0 || db.batchBlockCalls != 1 {
+		t.Fatalf("ListContactRequests calls: single=%d batch=%d, want single=0 batch=1", db.singleBlockCalls, db.batchBlockCalls)
+	}
+	for _, r := range reqResp.Requests {
+		switch r.FromUserID {
+		case "friend_ok":
+			if r.FromProfile == nil || r.FromProfile.Email != "ok@example.invalid" {
+				t.Fatalf("expected unblocked friend PII visible in ListContactRequests, got %+v", r.FromProfile)
+			}
+		case "friend_blk_me", "i_blk_friend":
+			if r.FromProfile != nil && (r.FromProfile.Email != "" || r.FromProfile.Phone != "" || r.FromProfile.Signature != "") {
+				t.Fatalf("ListContactRequests leaked blocked peer PII for %s: %+v", r.FromUserID, r.FromProfile)
+			}
+		}
+	}
+
+	// 3. UpsertContactRelation masks PII when peer blocked viewer or viewer sets IsBlocked=true.
+	remark := "Updated"
+	upRev, err := svc.UpsertContactRelation(ctx, &dto.UpsertContactRelationReq{
+		OwnerUserID:  "viewer",
+		TargetUserID: "friend_blk_me",
+		Remark:       &remark,
+	})
+	if err != nil {
+		t.Fatalf("UpsertContactRelation reverse-blocked failed: %v", err)
+	}
+	if upRev.Relation.Profile != nil && (upRev.Relation.Profile.Email != "" || upRev.Relation.Profile.Phone != "" || upRev.Relation.Profile.Signature != "") {
+		t.Fatalf("UpsertContactRelation leaked reverse-blocked peer PII: %+v", upRev.Relation.Profile)
+	}
+	block := true
+	upSelf, err := svc.UpsertContactRelation(ctx, &dto.UpsertContactRelationReq{
+		OwnerUserID:  "viewer",
+		TargetUserID: "friend_ok",
+		IsBlocked:    &block,
+	})
+	if err != nil {
+		t.Fatalf("UpsertContactRelation self-block failed: %v", err)
+	}
+	if upSelf.Relation.Profile != nil && (upSelf.Relation.Profile.Email != "" || upSelf.Relation.Profile.Phone != "" || upSelf.Relation.Profile.Signature != "") {
+		t.Fatalf("UpsertContactRelation leaked self-blocked peer PII: %+v", upSelf.Relation.Profile)
+	}
+	// Restore friend_ok unblocked for subsequent batch tests.
+	unblock := false
+	_, _ = svc.UpsertContactRelation(ctx, &dto.UpsertContactRelationReq{
+		OwnerUserID:  "viewer",
+		TargetUserID: "friend_ok",
+		IsBlocked:    &unblock,
+	})
+
+	// 4. SearchDirectory, SyncContactSnapshot, and ProjectPublicUsersInfo each issue 1 batch block query and 0 per-row IsBlocked calls.
+	for _, scope := range []string{"contacts", "all"} {
+		db.singleBlockCalls, db.batchBlockCalls = 0, 0
+		if _, err := svc.SearchDirectory(ctx, &dto.SearchDirectoryReq{OperatorUserID: "viewer", Scope: scope, Keyword: "Friend"}); err != nil {
+			t.Fatalf("SearchDirectory(%s) failed: %v", scope, err)
+		}
+		if db.singleBlockCalls != 0 || db.batchBlockCalls != 1 {
+			t.Fatalf("SearchDirectory(%s) calls: single=%d batch=%d, want single=0 batch=1", scope, db.singleBlockCalls, db.batchBlockCalls)
+		}
+	}
+
+	db.singleBlockCalls, db.batchBlockCalls = 0, 0
+	if _, err := svc.SyncContactSnapshot(ctx, &dto.SyncContactSnapshotReq{UserID: "viewer"}); err != nil {
+		t.Fatalf("SyncContactSnapshot failed: %v", err)
+	}
+	if db.singleBlockCalls != 0 || db.batchBlockCalls != 1 {
+		t.Fatalf("SyncContactSnapshot calls: single=%d batch=%d, want single=0 batch=1", db.singleBlockCalls, db.batchBlockCalls)
+	}
+
+	db.singleBlockCalls, db.batchBlockCalls = 0, 0
+	proj, err := svc.ProjectPublicUsersInfo(ctx, "viewer", []*model.User{users.users["friend_ok"], users.users["friend_blk_me"]})
+	if err != nil {
+		t.Fatalf("ProjectPublicUsersInfo failed: %v", err)
+	}
+	if db.singleBlockCalls != 0 || db.batchBlockCalls != 1 {
+		t.Fatalf("ProjectPublicUsersInfo calls: single=%d batch=%d, want single=0 batch=1", db.singleBlockCalls, db.batchBlockCalls)
+	}
+	if proj["friend_blk_me"] == nil || proj["friend_blk_me"].Signature != "" || proj["friend_blk_me"].Account != "" {
+		t.Fatalf("ProjectPublicUsersInfo leaked reverse-blocked friend fields: %+v", proj["friend_blk_me"])
 	}
 }

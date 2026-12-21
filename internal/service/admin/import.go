@@ -78,12 +78,42 @@ func (s *Service) ImportUsers(ctx context.Context, rows []xlsx.ImportUserRow) (*
 
 	var (
 		newVer           int64
+		dirtyOrg         bool
 		createdUserIDs   []string
 		updatedUserIDs   []string
 		createdDeptPaths []string
 	)
-	if err := s.withOrgWriteLock(ctx, func() error {
-		existingDeptIDs, deptNameByID := s.loadDepartmentCatalog(ctx)
+	markDirty := func() { dirtyOrg = true }
+	runWithOrgLock := func(fn func() error) error {
+		if s.orgWrite != nil {
+			return s.orgWrite.WithOrgWriteLockAndResume(ctx, func(context.Context) error {
+				return fn()
+			})
+		}
+		return s.withOrgWriteLock(ctx, fn)
+	}
+	lockErr := runWithOrgLock(func() (fnErr error) {
+		defer func() {
+			if !dirtyOrg {
+				return
+			}
+			bumpCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			bumpedVer, bumpErr := s.contacts.BumpOrgTreeVersion(bumpCtx, time.Now().UnixMilli())
+			if bumpErr != nil {
+				s.log.Warn("bump org tree version failed after org mutation", zap.Error(bumpErr))
+				if fnErr == nil {
+					fnErr = bumpErr
+				}
+				return
+			}
+			newVer = bumpedVer
+		}()
+
+		existingDeptIDs, deptNameByID, loadErr := s.loadDepartmentCatalog(ctx)
+		if loadErr != nil {
+			return loadErr
+		}
 		deptCache := make(map[string]deptResolveEntry)
 		var orgCode string
 
@@ -100,13 +130,29 @@ func (s *Service) ImportUsers(ctx context.Context, rows []xlsx.ImportUserRow) (*
 		}
 
 		for i := range items {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			item := &items[i]
+			// Re-read the user snapshot under the org write lock so concurrent writes are not overwritten.
+			fresh, getErr := s.users.GetByAccount(ctx, item.account)
+			if getErr != nil {
+				if !errs.IsCode(getErr, errs.RecordNotFoundError) && !errs.IsCode(getErr, errs.NotFoundAccountErr) {
+					return getErr
+				}
+				fresh = nil
+			}
+			item.existing = fresh
+			if item.existing == nil && item.hashedPassword == "" {
+				return errs.ErrArgs.WrapMsg(fmt.Sprintf("row %d (%s): password is required for new user", i+1, item.account))
+			}
+
 			var (
 				deptIDs   []string
 				deptNames []string
 			)
 			if item.deptPath != "" {
-				resolved, created, deptErr := s.resolveImportDepartment(ctx, item.deptPath, existingDeptIDs, deptNameByID, deptCache)
+				resolved, created, deptErr := s.resolveImportDepartment(ctx, item.deptPath, existingDeptIDs, deptNameByID, deptCache, markDirty)
 				if deptErr != nil {
 					return deptErr
 				}
@@ -122,13 +168,13 @@ func (s *Service) ImportUsers(ctx context.Context, rows []xlsx.ImportUserRow) (*
 			}
 
 			if item.existing == nil {
-				uid, createErr := s.createImportedUser(ctx, item, deptIDs, deptNames, ensureOrgCode)
+				uid, createErr := s.createImportedUser(ctx, item, deptIDs, deptNames, ensureOrgCode, markDirty)
 				if createErr != nil {
 					return createErr
 				}
 				createdUserIDs = append(createdUserIDs, uid)
 			} else {
-				uid, updateErr := s.updateImportedUser(ctx, item, deptIDs, deptNames, deptNameByID, ensureOrgCode)
+				uid, updateErr := s.updateImportedUser(ctx, item, deptIDs, deptNames, deptNameByID, ensureOrgCode, markDirty)
 				if updateErr != nil {
 					return updateErr
 				}
@@ -136,20 +182,21 @@ func (s *Service) ImportUsers(ctx context.Context, rows []xlsx.ImportUserRow) (*
 			}
 		}
 
-		var bumpErr error
-		newVer, bumpErr = s.contacts.BumpOrgTreeVersion(ctx, time.Now().UnixMilli())
-		return bumpErr
-	}); err != nil {
-		return nil, err
-	}
+		return nil
+	})
 
 	var notifiedTo int64
-	if s.eventHub != nil {
-		if pubErr := s.eventHub.PublishOrgTreeUpdated(ctx, newVer); pubErr != nil {
+	if newVer > 0 && s.eventHub != nil {
+		pubCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		if pubErr := s.eventHub.PublishOrgTreeUpdated(pubCtx, newVer); pubErr != nil {
 			s.log.Warn("publish org tree updated failed after import", zap.Int64("treeVersion", newVer), zap.Error(pubErr))
 		} else {
 			notifiedTo = newVer
 		}
+		cancel()
+	}
+	if lockErr != nil {
+		return nil, lockErr
 	}
 
 	return &dto.ImportUsersResp{
@@ -303,12 +350,12 @@ func (s *Service) hashImportPasswords(ctx context.Context, items []preparedImpor
 	return ctx.Err()
 }
 
-func (s *Service) loadDepartmentCatalog(ctx context.Context) (map[string]struct{}, map[string]string) {
+func (s *Service) loadDepartmentCatalog(ctx context.Context) (map[string]struct{}, map[string]string, error) {
 	existingIDs := make(map[string]struct{})
 	nameByID := make(map[string]string)
 	depts, _, err := s.contacts.ListDepartments(ctx)
 	if err != nil {
-		return existingIDs, nameByID
+		return nil, nil, err
 	}
 	for _, d := range depts {
 		if d == nil || d.DeptID == "" {
@@ -317,7 +364,7 @@ func (s *Service) loadDepartmentCatalog(ctx context.Context) (map[string]struct{
 		existingIDs[d.DeptID] = struct{}{}
 		nameByID[d.DeptID] = d.Name
 	}
-	return existingIDs, nameByID
+	return existingIDs, nameByID, nil
 }
 
 func (s *Service) resolveImportDepartment(
@@ -326,10 +373,12 @@ func (s *Service) resolveImportDepartment(
 	existingDeptIDs map[string]struct{},
 	deptNameByID map[string]string,
 	cache map[string]deptResolveEntry,
+	markDirty func(),
 ) (entry deptResolveEntry, newlyCreated bool, err error) {
 	if cached, ok := cache[normalizedPath]; ok {
 		return cached, false, nil
 	}
+	markDirty()
 	depts, err := s.contacts.EnsureDepartmentPath(ctx, normalizedPath)
 	if err != nil {
 		return deptResolveEntry{}, false, err
@@ -361,6 +410,7 @@ func (s *Service) createImportedUser(
 	deptIDs []string,
 	deptNames []string,
 	ensureOrgCode func() (string, error),
+	markDirty func(),
 ) (string, error) {
 	userID, err := s.users.NextUserID(ctx)
 	if err != nil {
@@ -414,6 +464,7 @@ func (s *Service) createImportedUser(
 		return "", err
 	}
 	if len(deptIDs) > 0 {
+		markDirty()
 		if err := s.contacts.SetUserDepartments(ctx, userID, deptIDs, item.isLeader); err != nil {
 			return "", err
 		}
@@ -430,6 +481,7 @@ func (s *Service) createImportedUser(
 		Status:     model.OrgEmployeeStatusActive,
 		JoinedAt:   now,
 	}
+	markDirty()
 	if err := s.contacts.CreateEmployeeRecord(ctx, rec); err != nil {
 		return "", err
 	}
@@ -445,6 +497,7 @@ func (s *Service) updateImportedUser(
 	deptNames []string,
 	deptNameByID map[string]string,
 	ensureOrgCode func() (string, error),
+	markDirty func(),
 ) (string, error) {
 	u := *item.existing
 	updateFields := make(map[string]any, 10)
@@ -490,6 +543,7 @@ func (s *Service) updateImportedUser(
 	}
 
 	if len(deptIDs) > 0 {
+		markDirty()
 		if err := s.contacts.SetUserDepartments(ctx, u.UserID, deptIDs, item.isLeader); err != nil {
 			return "", err
 		}
@@ -551,10 +605,12 @@ func (s *Service) updateImportedUser(
 			Status:     model.OrgEmployeeStatusActive,
 			JoinedAt:   time.Now().UnixMilli(),
 		}
+		markDirty()
 		if err := s.contacts.CreateEmployeeRecord(ctx, rec); err != nil {
 			return "", err
 		}
 	} else {
+		markDirty()
 		if err := s.contacts.UpdateActiveEmployeeRecord(ctx, u.UserID, u.Nickname, u.JobTitle, deptNames); err != nil {
 			return "", err
 		}

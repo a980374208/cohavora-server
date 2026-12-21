@@ -133,6 +133,7 @@ type ContactDB interface {
 	UpsertRelation(ctx context.Context, rel *model.ContactRelation) error
 	RemoveRelation(ctx context.Context, ownerUserID, targetUserID string) error
 	IsBlocked(ctx context.Context, ownerUserID, targetUserID string) (bool, error)
+	FindUsersBlockingViewer(ctx context.Context, ownerIDs []string, viewerID string) (map[string]bool, error)
 	ListGroups(ctx context.Context, ownerUserID string) ([]*model.ContactGroup, error)
 	UpsertGroup(ctx context.Context, group *model.ContactGroup) error
 	DeleteGroup(ctx context.Context, ownerUserID, groupID string) error

@@ -265,6 +265,9 @@ func (c *Client) CreateRoomWithGrant(ctx context.Context, roomID, identity strin
 
 	token, liveURL, err := c.GetJoinTokenWithGrant(ctx, roomID, identity, participantMeta, grant)
 	if err != nil {
+		closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		_ = c.CloseRoom(closeCtx, roomID)
+		cancel()
 		return "", "", "", err
 	}
 	return room.GetSid(), token, liveURL, nil
@@ -500,11 +503,23 @@ func (c *Client) MuteDisallowedParticipantTracks(ctx context.Context, roomID, us
 		}
 		return mapped
 	}
+	return c.MuteDisallowedTracks(ctx, roomID, userID, participant.GetTracks(), allowedSources)
+}
+
+// MuteDisallowedTracks mutes any active published tracks in tracks belonging to revoked sources
+// without issuing a redundant GetParticipant RPC when track metadata is already available.
+func (c *Client) MuteDisallowedTracks(ctx context.Context, roomID, userID string, tracks []*lkproto.TrackInfo, allowedSources []lkproto.TrackSource) error {
+	if err := c.ensureRoomClient(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(roomID) == "" || strings.TrimSpace(userID) == "" {
+		return errs.ErrArgs.WrapMsg("roomID and userID are required")
+	}
 	allowed := make(map[lkproto.TrackSource]struct{}, len(allowedSources))
 	for _, s := range NormalizeTrackSources(allowedSources) {
 		allowed[s] = struct{}{}
 	}
-	for _, track := range participant.GetTracks() {
+	for _, track := range tracks {
 		if track == nil || track.GetSid() == "" || track.GetMuted() {
 			continue
 		}

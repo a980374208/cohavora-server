@@ -114,15 +114,16 @@ func computeInvitedMeetingMediaGrant(room *lklivekit.Room, info *model.MeetingIn
 	}
 
 	var setting *dto.MeetingSetting
-	if hasMeta && meta.Detail != nil && meta.Detail.Setting != nil {
-		setting = meta.Detail.Setting
-	} else if info != nil {
+	if info != nil {
 		if rawSetting := strings.TrimSpace(info.Setting); rawSetting != "" && strings.HasPrefix(rawSetting, "{") {
 			var parsed dto.MeetingSetting
 			if err := json.Unmarshal([]byte(rawSetting), &parsed); err == nil {
 				setting = &parsed
 			}
 		}
+	}
+	if setting == nil && hasMeta && meta.Detail != nil && meta.Detail.Setting != nil {
+		setting = meta.Detail.Setting
 	}
 	if setting == nil {
 		return livekit.FullMediaPublishGrant()
@@ -514,65 +515,187 @@ func isNotFoundError(err error) bool {
 		strings.Contains(lower, "participant not found")
 }
 
+var luaAckPendingAcceptedCall = goredis.NewScript(`
+local raw = redis.call("GET", KEYS[1])
+if not raw then
+    return 0
+end
+local ok, data = pcall(cjson.decode, raw)
+if not ok or type(data) ~= "table" then
+    return 0
+end
+local got = ""
+if type(data.session) == "table" and type(data.session.callID) == "string" then
+    got = data.session.callID
+elseif type(data.callID) == "string" then
+    got = data.callID
+end
+if got ~= "" and got == ARGV[1] then
+    return redis.call("DEL", KEYS[1])
+end
+return 0
+`)
+
+var luaClearPendingAcceptedCallForMeeting = goredis.NewScript(`
+local raw = redis.call("GET", KEYS[1])
+if not raw then
+    return 0
+end
+if ARGV[1] == "" then
+    return redis.call("DEL", KEYS[1])
+end
+local ok, data = pcall(cjson.decode, raw)
+if not ok or type(data) ~= "table" then
+    return 0
+end
+local got = ""
+if type(data.session) == "table" and type(data.session.meetingID) == "string" then
+    got = data.session.meetingID
+elseif type(data.liveKit) == "table" and type(data.liveKit.meetingID) == "string" then
+    got = data.liveKit.meetingID
+end
+if got == ARGV[1] then
+    return redis.call("DEL", KEYS[1])
+end
+return 0
+`)
+
+const maxRoomScanConcurrency = 8
+
 func (s *Service) checkUserInMeeting(ctx context.Context, userID string) (bool, error) {
-	if s.eventHub != nil {
-		state, cachedRoomID, err := s.eventHub.GetUserMeetingState(ctx, userID)
-		if err == nil {
-			switch state {
-			case events.MeetingPresenceConfirmedIdle:
-				return false, nil
-			case events.MeetingPresenceInMeeting:
-				if s.rtc == nil {
-					return true, nil
-				}
-				userIDs, lErr := s.rtc.GetParticipantUserIDs(ctx, cachedRoomID)
-				if lErr != nil {
-					if !isNotFoundError(lErr) {
-						return true, errs.WrapMsg(lErr, "verify user meeting presence failed")
+	_, busy, err := s.checkUsersInMeeting(ctx, []string{userID}, "")
+	return busy, err
+}
+
+func (s *Service) checkUsersInMeeting(ctx context.Context, userIDs []string, excludeMeetingID string) (string, bool, error) {
+	seen := make(map[string]struct{}, len(userIDs))
+	unknown := make([]string, 0, len(userIDs))
+	for _, raw := range userIDs {
+		userID := strings.TrimSpace(raw)
+		if userID == "" {
+			continue
+		}
+		if _, dup := seen[userID]; dup {
+			continue
+		}
+		seen[userID] = struct{}{}
+
+		if s.eventHub != nil {
+			state, cachedRoomID, err := s.eventHub.GetUserMeetingState(ctx, userID)
+			if err == nil {
+				switch state {
+				case events.MeetingPresenceConfirmedIdle:
+					continue
+				case events.MeetingPresenceInMeeting:
+					if excludeMeetingID != "" && cachedRoomID == excludeMeetingID {
+						continue
 					}
-					_ = s.eventHub.ClearUserInMeeting(ctx, userID, cachedRoomID)
-				} else if slices.Contains(userIDs, userID) {
-					return true, nil
-				} else {
-					_ = s.eventHub.ClearUserInMeeting(ctx, userID, cachedRoomID)
+					if s.rtc == nil {
+						return userID, true, nil
+					}
+					pIDs, lErr := s.rtc.GetParticipantUserIDs(ctx, cachedRoomID)
+					if lErr != nil {
+						if !isNotFoundError(lErr) {
+							return userID, true, errs.WrapMsg(lErr, "verify user meeting presence failed")
+						}
+						_ = s.eventHub.ClearUserInMeeting(ctx, userID, cachedRoomID)
+					} else if slices.Contains(pIDs, userID) {
+						return userID, true, nil
+					} else {
+						_ = s.eventHub.ClearUserInMeeting(ctx, userID, cachedRoomID)
+					}
+				case events.MeetingPresenceUnknown:
+					// Proceed to merged room scan below.
 				}
-			case events.MeetingPresenceUnknown:
-				// Proceed to authoritative room scan below.
 			}
 		}
+		unknown = append(unknown, userID)
 	}
 
-	if s.rtc == nil {
-		return false, nil
+	if len(unknown) == 0 || s.rtc == nil {
+		return "", false, nil
 	}
 	rooms, err := s.rtc.GetAllRooms(ctx)
 	if err != nil {
-		return true, err
+		return "", true, err
 	}
+
+	scanCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	sem := make(chan struct{}, maxRoomScanConcurrency)
+	var (
+		wg          sync.WaitGroup
+		mu          sync.Mutex
+		foundUserID string
+		foundRoomID string
+		firstErr    error
+	)
 	for _, room := range rooms {
-		if room == nil || room.Name == "" {
+		if room == nil || room.Name == "" || (excludeMeetingID != "" && room.Name == excludeMeetingID) {
 			continue
 		}
-		// LiveKit ListRooms can lag NumParticipants at 0 while ListParticipants
-		// already returns the active member; verify every returned room.
-		userIDs, err := s.rtc.GetParticipantUserIDs(ctx, room.Name)
-		if err != nil {
-			if isNotFoundError(err) {
-				continue
-			}
-			return true, errs.WrapMsg(err, "get participants failed")
+		roomName := room.Name
+		select {
+		case <-scanCtx.Done():
+		case sem <- struct{}{}:
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer func() { <-sem }()
+				if scanCtx.Err() != nil {
+					return
+				}
+				pIDs, pErr := s.rtc.GetParticipantUserIDs(scanCtx, roomName)
+				if pErr != nil {
+					if isNotFoundError(pErr) {
+						return
+					}
+					mu.Lock()
+					if foundUserID == "" && firstErr == nil {
+						firstErr = errs.WrapMsg(pErr, "get participants failed")
+						cancel()
+					}
+					mu.Unlock()
+					return
+				}
+				for _, target := range unknown {
+					if slices.Contains(pIDs, target) {
+						mu.Lock()
+						if foundUserID == "" {
+							foundUserID = target
+							foundRoomID = roomName
+							cancel()
+						}
+						mu.Unlock()
+						return
+					}
+				}
+			}()
 		}
-		if slices.Contains(userIDs, userID) {
-			if s.eventHub != nil {
-				_ = s.eventHub.SetUserInMeeting(ctx, userID, room.Name)
-			}
-			return true, nil
+		mu.Lock()
+		stop := foundUserID != "" || firstErr != nil
+		mu.Unlock()
+		if stop {
+			break
 		}
 	}
-	if s.eventHub != nil {
-		_ = s.eventHub.MarkUserMeetingIdle(ctx, userID)
+	wg.Wait()
+
+	if foundUserID != "" {
+		if s.eventHub != nil {
+			_ = s.eventHub.SetUserInMeeting(ctx, foundUserID, foundRoomID)
+		}
+		return foundUserID, true, nil
 	}
-	return false, nil
+	if firstErr != nil {
+		return "", true, firstErr
+	}
+	if excludeMeetingID == "" && s.eventHub != nil {
+		for _, uid := range unknown {
+			_ = s.eventHub.MarkUserMeetingIdle(ctx, uid)
+		}
+	}
+	return "", false, nil
 }
 
 // StartCall initiates a 1v1 direct call or an in-meeting invitation signaling session.
@@ -612,28 +735,30 @@ func (s *Service) StartCall(ctx context.Context, req *dto.StartCallReq) (*dto.St
 		}
 	}
 
-	calleeBusy, cErr := s.checkUserInMeeting(ctx, calleeID)
-	if cErr != nil {
-		return nil, cErr
-	}
-	if calleeBusy {
-		return nil, errs.ErrCallBusy.WrapMsg("callee is currently in a meeting")
-	}
-
 	meetingID := strings.TrimSpace(req.MeetingID)
 	meetingTitle := ""
 	participantCount := 0
 	e2eeRequired := req.E2EERequired
 
 	if mode == dto.CallModeDirect {
-		callerBusy, cErr := s.checkUserInMeeting(ctx, callerID)
+		busyUserID, busy, cErr := s.checkUsersInMeeting(ctx, []string{calleeID, callerID}, "")
 		if cErr != nil {
 			return nil, cErr
 		}
-		if callerBusy {
-			return nil, errs.ErrCallBusy.WrapMsg("caller is already in a meeting")
+		if busy {
+			if busyUserID == callerID {
+				return nil, errs.ErrCallBusy.WrapMsg("caller is already in a meeting")
+			}
+			return nil, errs.ErrCallBusy.WrapMsg("callee is currently in a meeting")
 		}
 	} else {
+		_, calleeBusy, cErr := s.checkUsersInMeeting(ctx, []string{calleeID}, "")
+		if cErr != nil {
+			return nil, cErr
+		}
+		if calleeBusy {
+			return nil, errs.ErrCallBusy.WrapMsg("callee is currently in a meeting")
+		}
 		if meetingID == "" {
 			return nil, errs.ErrArgs.WrapMsg("meetingID is required for meeting_invite mode")
 		}
@@ -965,125 +1090,165 @@ func (s *Service) AcceptCall(ctx context.Context, req *dto.AcceptCallReq) (*dto.
 		}
 	}
 
-	sess, _, err := s.transitionCallState(ctx, callID, dto.CallStateAccepted)
-	if err != nil {
-		return nil, err
+	lockUserIDs := []string{preview.CalleeUserID}
+	if preview.Mode == dto.CallModeDirect {
+		lockUserIDs = []string{preview.CallerUserID, preview.CalleeUserID}
 	}
 
+	var (
+		sess        *dto.CallSessionDTO
+		calleeCreds dto.LiveKitCredentials
+		callerCreds *dto.LiveKitCredentials
+	)
 	handledSID := sessionIDFromContext(ctx)
-	var calleeCreds dto.LiveKitCredentials
-	var callerCreds *dto.LiveKitCredentials
 
-	if sess.Mode == dto.CallModeDirect {
-		if s.meetingCreator == nil {
-			s.notifyAcceptCallFailure(ctx, sess, "", false)
-			return nil, errs.ErrInternalServer.WrapMsg("call meeting creator unavailable")
+	if err := events.WithUserJoinLocks(ctx, s.rdb, lockUserIDs, func(lockCtx context.Context) error {
+		var tErr error
+		sess, _, tErr = s.transitionCallState(lockCtx, callID, dto.CallStateAccepted)
+		if tErr != nil {
+			return tErr
 		}
-		e2ee := sess.E2EERequired
-		directTitle := buildDirectCallTitle(sess.CallerNickname, sess.CalleeNickname)
-		createReq := &dto.CreateDirectCallMeetingReq{
-			CallID:          sess.CallID,
-			CallerUserID:    sess.CallerUserID,
-			CallerSessionID: sess.CallerSessionID,
-			CalleeUserID:    sess.CalleeUserID,
-			CalleeSessionID: handledSID,
-			Title:           directTitle,
-			ScheduledTime:   time.Now().Unix(),
-			MeetingDuration: 3600,
-			Setting: &dto.MeetingSetting{
-				CanParticipantsEnableCamera:     true,
-				CanParticipantsUnmuteMicrophone: true,
-				CanParticipantsShareScreen:      true,
-				DisableCameraOnJoin:             sess.MediaType == dto.CallMediaAudio,
-				DisableMicrophoneOnJoin:         false,
-			},
-			E2EERequired: &e2ee,
+
+		if sess.Mode == dto.CallModeDirect {
+			busyUserID, busy, bErr := s.checkUsersInMeeting(lockCtx, []string{sess.CallerUserID, sess.CalleeUserID}, "")
+			if bErr != nil {
+				s.notifyAcceptCallFailure(lockCtx, sess, "", false)
+				return bErr
+			}
+			if busy {
+				s.notifyAcceptCallFailure(lockCtx, sess, "", false)
+				if busyUserID == sess.CallerUserID {
+					return errs.ErrCallBusy.WrapMsg("caller is already in a meeting")
+				}
+				return errs.ErrCallBusy.WrapMsg("callee is currently in a meeting")
+			}
+			if s.meetingCreator == nil {
+				s.notifyAcceptCallFailure(lockCtx, sess, "", false)
+				return errs.ErrInternalServer.WrapMsg("call meeting creator unavailable")
+			}
+			e2ee := sess.E2EERequired
+			directTitle := buildDirectCallTitle(sess.CallerNickname, sess.CalleeNickname)
+			createReq := &dto.CreateDirectCallMeetingReq{
+				CallID:          sess.CallID,
+				CallerUserID:    sess.CallerUserID,
+				CallerSessionID: sess.CallerSessionID,
+				CalleeUserID:    sess.CalleeUserID,
+				CalleeSessionID: handledSID,
+				Title:           directTitle,
+				ScheduledTime:   time.Now().Unix(),
+				MeetingDuration: 3600,
+				Setting: &dto.MeetingSetting{
+					CanParticipantsEnableCamera:     true,
+					CanParticipantsUnmuteMicrophone: true,
+					CanParticipantsShareScreen:      true,
+					DisableCameraOnJoin:             sess.MediaType == dto.CallMediaAudio,
+					DisableMicrophoneOnJoin:         false,
+				},
+				E2EERequired: &e2ee,
+			}
+			createResp, cErr := s.meetingCreator.CreateDirectCallMeeting(lockCtx, createReq)
+			if cErr != nil {
+				s.notifyAcceptCallFailure(lockCtx, sess, "", false)
+				return cErr
+			}
+			if createResp == nil || strings.TrimSpace(createResp.MeetingID) == "" ||
+				createResp.CallerLiveKit == nil || createResp.CalleeLiveKit == nil {
+				rollbackMeetingID := ""
+				if createResp != nil {
+					rollbackMeetingID = strings.TrimSpace(createResp.MeetingID)
+				}
+				s.notifyAcceptCallFailure(lockCtx, sess, rollbackMeetingID, rollbackMeetingID != "")
+				return errs.ErrInternalServer.WrapMsg("invalid direct call meeting response")
+			}
+			meetingID := strings.TrimSpace(createResp.MeetingID)
+			sess.MeetingID = meetingID
+			sess.MeetingTitle = directTitle
+			calleeCreds = dto.LiveKitCredentials{
+				URL:       createResp.CalleeLiveKit.URL,
+				Token:     createResp.CalleeLiveKit.Token,
+				MeetingID: meetingID,
+			}
+			callerCreds = &dto.LiveKitCredentials{
+				URL:       createResp.CallerLiveKit.URL,
+				Token:     createResp.CallerLiveKit.Token,
+				MeetingID: meetingID,
+			}
+			return nil
 		}
-		createResp, cErr := s.meetingCreator.CreateDirectCallMeeting(ctx, createReq)
-		if cErr != nil {
-			s.notifyAcceptCallFailure(ctx, sess, "", false)
-			return nil, cErr
-		}
-		if createResp == nil || strings.TrimSpace(createResp.MeetingID) == "" ||
-			createResp.CallerLiveKit == nil || createResp.CalleeLiveKit == nil {
-			s.notifyAcceptCallFailure(ctx, sess, "", false)
-			return nil, errs.ErrInternalServer.WrapMsg("invalid direct call meeting response")
-		}
-		meetingID := strings.TrimSpace(createResp.MeetingID)
-		sess.MeetingID = meetingID
-		sess.MeetingTitle = directTitle
-		calleeCreds = dto.LiveKitCredentials{
-			URL:       createResp.CalleeLiveKit.URL,
-			Token:     createResp.CalleeLiveKit.Token,
-			MeetingID: meetingID,
-		}
-		callerCreds = &dto.LiveKitCredentials{
-			URL:       createResp.CallerLiveKit.URL,
-			Token:     createResp.CallerLiveKit.Token,
-			MeetingID: meetingID,
-		}
-	} else {
+
 		if s.rtc == nil {
-			s.notifyAcceptCallFailure(ctx, sess, "", false)
-			return nil, errs.ErrInternalServer.WrapMsg("rtc client unavailable")
+			s.notifyAcceptCallFailure(lockCtx, sess, "", false)
+			return errs.ErrInternalServer.WrapMsg("rtc client unavailable")
+		}
+		_, busy, bErr := s.checkUsersInMeeting(lockCtx, []string{sess.CalleeUserID}, sess.MeetingID)
+		if bErr != nil {
+			s.notifyAcceptCallFailure(lockCtx, sess, "", false)
+			return bErr
+		}
+		if busy {
+			s.notifyAcceptCallFailure(lockCtx, sess, "", false)
+			return errs.ErrCallBusy.WrapMsg("callee is currently in another meeting")
 		}
 		var meetingInfo *model.MeetingInfo
 		if s.meetings != nil {
-			info, mErr := s.meetings.TakeWithError(ctx, sess.MeetingID)
+			info, mErr := s.meetings.TakeWithError(lockCtx, sess.MeetingID)
 			if mErr != nil || info == nil || info.Status == model.MeetingStatusCompleted {
-				s.notifyAcceptCallFailure(ctx, sess, "", false)
-				return nil, errs.ErrCallNotFound.WrapMsg("target meeting is no longer active")
+				s.notifyAcceptCallFailure(lockCtx, sess, "", false)
+				return errs.ErrCallNotFound.WrapMsg("target meeting is no longer active")
 			}
 			if info.MeetingType == model.MeetingTypeDirectCall {
-				s.notifyAcceptCallFailure(ctx, sess, "", false)
-				return nil, errs.ErrCallPermissionDenied.WrapMsg("cannot accept meeting invite into a direct call")
+				s.notifyAcceptCallFailure(lockCtx, sess, "", false)
+				return errs.ErrCallPermissionDenied.WrapMsg("cannot accept meeting invite into a direct call")
 			}
 			meetingInfo = info
 		}
-		if _, pErr := s.rtc.ListParticipants(ctx, sess.MeetingID); pErr != nil {
-			s.notifyAcceptCallFailure(ctx, sess, "", false)
-			return nil, errs.ErrCallNotFound.WrapMsg("active meeting room not found")
+		if _, pErr := s.rtc.ListParticipants(lockCtx, sess.MeetingID); pErr != nil {
+			s.notifyAcceptCallFailure(lockCtx, sess, "", false)
+			return errs.ErrCallNotFound.WrapMsg("active meeting room not found")
 		}
-		room, _ := s.rtc.GetRoom(ctx, sess.MeetingID)
+		room, _ := s.rtc.GetRoom(lockCtx, sess.MeetingID)
 		mediaGrant := computeInvitedMeetingMediaGrant(room, meetingInfo, sess.CalleeUserID)
-		calleeUser, uErr := s.lookupSingleUser(ctx, sess.CalleeUserID)
+		calleeUser, uErr := s.lookupSingleUser(lockCtx, sess.CalleeUserID)
 		if uErr != nil {
-			s.notifyAcceptCallFailure(ctx, sess, "", false)
-			return nil, errs.WrapMsg(uErr, "get callee user info failed")
+			s.notifyAcceptCallFailure(lockCtx, sess, "", false)
+			return errs.WrapMsg(uErr, "get callee user info failed")
 		}
 		participant := buildParticipantMetaData(calleeUser)
 		if s.eventHub != nil {
-			_ = s.eventHub.ClearUserInMeetingIdle(ctx, sess.CalleeUserID)
+			_ = s.eventHub.ClearUserInMeetingIdle(lockCtx, sess.CalleeUserID)
 		}
 		var calleeToken, liveURL string
-		var tErr error
+		var tokErr error
 		if s.admission != nil {
-			calleeToken, liveURL, tErr = s.admission.GetInvitedJoinTokenWithGrant(ctx, sess.MeetingID, sess.CalleeUserID, participant, sess.AdmissionVersion, mediaGrant)
+			calleeToken, liveURL, tokErr = s.admission.GetInvitedJoinTokenWithGrant(lockCtx, sess.MeetingID, sess.CalleeUserID, participant, sess.AdmissionVersion, mediaGrant)
 		} else {
-			calleeToken, liveURL, tErr = s.rtc.GetJoinTokenWithGrant(ctx, sess.MeetingID, sess.CalleeUserID, participant, mediaGrant)
+			calleeToken, liveURL, tokErr = s.rtc.GetJoinTokenWithGrant(lockCtx, sess.MeetingID, sess.CalleeUserID, participant, mediaGrant)
 		}
-		if tErr != nil {
-			s.notifyAcceptCallFailure(ctx, sess, "", false)
-			return nil, errs.WrapMsg(tErr, "issue invite join token failed")
+		if tokErr != nil {
+			s.notifyAcceptCallFailure(lockCtx, sess, "", false)
+			return errs.WrapMsg(tokErr, "issue invite join token failed")
 		}
-		if bErr := s.recordParticipantSessionRequired(ctx, sess.MeetingID, sess.CalleeUserID, handledSID); bErr != nil {
+		if bindErr := s.recordParticipantSessionRequired(lockCtx, sess.MeetingID, sess.CalleeUserID, handledSID); bindErr != nil {
 			if evictor, ok := s.admission.(interface {
 				EvictParticipantSession(context.Context, string, string) error
 			}); ok {
-				_ = evictor.EvictParticipantSession(context.WithoutCancel(ctx), sess.MeetingID, sess.CalleeUserID)
+				_ = evictor.EvictParticipantSession(context.WithoutCancel(lockCtx), sess.MeetingID, sess.CalleeUserID)
 			}
-			s.notifyAcceptCallFailure(ctx, sess, "", false)
-			return nil, bErr
+			s.notifyAcceptCallFailure(lockCtx, sess, "", false)
+			return bindErr
 		}
-		s.clearKickedParticipant(ctx, sess.MeetingID, sess.CalleeUserID)
+		s.clearKickedParticipant(lockCtx, sess.MeetingID, sess.CalleeUserID)
 		if s.eventHub != nil {
-			_ = s.eventHub.SetUserInMeeting(ctx, sess.CalleeUserID, sess.MeetingID)
+			_ = s.eventHub.SetUserInMeeting(lockCtx, sess.CalleeUserID, sess.MeetingID)
 		}
 		calleeCreds = dto.LiveKitCredentials{
 			URL:       liveURL,
 			Token:     calleeToken,
 			MeetingID: sess.MeetingID,
 		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 
 	publicSess := sess.Public()
@@ -1305,17 +1470,46 @@ func (s *Service) storePendingAcceptedCall(ctx context.Context, userID, sessionI
 	s.memCalls.mu.Unlock()
 }
 
-// ConsumePendingAcceptedCall atomically pops a short-lived accepted call credential payload
+func extractPendingAcceptedFields(raw json.RawMessage) (callID, meetingID string) {
+	var envelope struct {
+		CallID  string `json:"callID"`
+		Session *struct {
+			CallID    string `json:"callID"`
+			MeetingID string `json:"meetingID"`
+		} `json:"session"`
+		LiveKit *struct {
+			MeetingID string `json:"meetingID"`
+		} `json:"liveKit"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return "", ""
+	}
+	callID = strings.TrimSpace(envelope.CallID)
+	if envelope.Session != nil {
+		if sid := strings.TrimSpace(envelope.Session.CallID); sid != "" {
+			callID = sid
+		}
+		meetingID = strings.TrimSpace(envelope.Session.MeetingID)
+	}
+	if meetingID == "" && envelope.LiveKit != nil {
+		meetingID = strings.TrimSpace(envelope.LiveKit.MeetingID)
+	}
+	return callID, meetingID
+}
+
+// PeekPendingAcceptedCall reads (without deleting) a short-lived accepted call credential payload
 // bound strictly to (userID, sessionID) for caller WebSocket flash-disconnect recovery.
-func (s *Service) ConsumePendingAcceptedCall(ctx context.Context, userID, sessionID string) (json.RawMessage, error) {
+// If the referenced meeting is no longer In-Progress, the stale entry is removed via CAS and nil is returned.
+func (s *Service) PeekPendingAcceptedCall(ctx context.Context, userID, sessionID string) (json.RawMessage, error) {
 	userID = strings.TrimSpace(userID)
 	sessionID = strings.TrimSpace(sessionID)
 	if s == nil || userID == "" || sessionID == "" {
 		return nil, nil
 	}
 	keySuffix := userID + ":" + sessionID
+	var payload json.RawMessage
 	if s.rdb != nil {
-		raw, err := s.rdb.GetDel(ctx, s.callRedisKey("accepted_pending", keySuffix)).Result()
+		raw, err := s.rdb.Get(ctx, s.callRedisKey("accepted_pending", keySuffix)).Result()
 		if errors.Is(err, goredis.Nil) {
 			return nil, nil
 		}
@@ -1325,20 +1519,107 @@ func (s *Service) ConsumePendingAcceptedCall(ctx context.Context, userID, sessio
 		if strings.TrimSpace(raw) == "" {
 			return nil, nil
 		}
-		return json.RawMessage(raw), nil
+		payload = json.RawMessage(raw)
+	} else {
+		nowMs := time.Now().UnixMilli()
+		s.memCalls.mu.Lock()
+		entry, ok := s.memCalls.pendingAccepted[keySuffix]
+		if !ok {
+			s.memCalls.mu.Unlock()
+			return nil, nil
+		}
+		if entry.expiresAtMs > 0 && nowMs > entry.expiresAtMs {
+			delete(s.memCalls.pendingAccepted, keySuffix)
+			s.memCalls.mu.Unlock()
+			return nil, nil
+		}
+		payload = append(json.RawMessage(nil), entry.payload...)
+		s.memCalls.mu.Unlock()
+	}
+
+	callID, meetingID := extractPendingAcceptedFields(payload)
+	if meetingID != "" && s.meetings != nil {
+		info, err := s.meetings.TakeWithError(ctx, meetingID)
+		if err != nil {
+			if isNotFoundError(err) {
+				_ = s.AckPendingAcceptedCall(ctx, userID, sessionID, callID)
+				return nil, nil
+			}
+			return nil, err
+		}
+		if info == nil || info.Status != model.MeetingStatusInProgress {
+			_ = s.AckPendingAcceptedCall(ctx, userID, sessionID, callID)
+			return nil, nil
+		}
+	}
+	return payload, nil
+}
+
+// AckPendingAcceptedCall atomically deletes the pending accepted call payload bound to
+// (userID, sessionID) only when its stored callID matches callID.
+func (s *Service) AckPendingAcceptedCall(ctx context.Context, userID, sessionID, callID string) error {
+	userID = strings.TrimSpace(userID)
+	sessionID = strings.TrimSpace(sessionID)
+	callID = strings.TrimSpace(callID)
+	if s == nil || userID == "" || sessionID == "" || callID == "" {
+		return nil
+	}
+	keySuffix := userID + ":" + sessionID
+	if s.rdb != nil {
+		return luaAckPendingAcceptedCall.Run(
+			ctx,
+			s.rdb,
+			[]string{s.callRedisKey("accepted_pending", keySuffix)},
+			callID,
+		).Err()
 	}
 	nowMs := time.Now().UnixMilli()
 	s.memCalls.mu.Lock()
 	defer s.memCalls.mu.Unlock()
 	entry, ok := s.memCalls.pendingAccepted[keySuffix]
 	if !ok {
-		return nil, nil
+		return nil
 	}
-	delete(s.memCalls.pendingAccepted, keySuffix)
 	if entry.expiresAtMs > 0 && nowMs > entry.expiresAtMs {
-		return nil, nil
+		delete(s.memCalls.pendingAccepted, keySuffix)
+		return nil
 	}
-	return entry.payload, nil
+	gotCallID, _ := extractPendingAcceptedFields(entry.payload)
+	if gotCallID != "" && gotCallID == callID {
+		delete(s.memCalls.pendingAccepted, keySuffix)
+	}
+	return nil
+}
+
+// ClearPendingAcceptedCallForMeeting proactively deletes a pending accepted call payload
+// for (userID, sessionID) if it targets meetingID (or unconditionally when meetingID is empty).
+func (s *Service) ClearPendingAcceptedCallForMeeting(ctx context.Context, userID, sessionID, meetingID string) error {
+	userID = strings.TrimSpace(userID)
+	sessionID = strings.TrimSpace(sessionID)
+	meetingID = strings.TrimSpace(meetingID)
+	if s == nil || userID == "" || sessionID == "" {
+		return nil
+	}
+	keySuffix := userID + ":" + sessionID
+	if s.rdb != nil {
+		return luaClearPendingAcceptedCallForMeeting.Run(
+			ctx,
+			s.rdb,
+			[]string{s.callRedisKey("accepted_pending", keySuffix)},
+			meetingID,
+		).Err()
+	}
+	s.memCalls.mu.Lock()
+	defer s.memCalls.mu.Unlock()
+	entry, ok := s.memCalls.pendingAccepted[keySuffix]
+	if !ok {
+		return nil
+	}
+	_, gotMeetingID := extractPendingAcceptedFields(entry.payload)
+	if meetingID == "" || gotMeetingID == meetingID {
+		delete(s.memCalls.pendingAccepted, keySuffix)
+	}
+	return nil
 }
 
 // CancelPendingMeetingInvite cancels any active ringing meeting_invite for userID into meetingID.
@@ -1608,15 +1889,21 @@ func (s *Service) HandleLiveKitWebhookEvent(ctx context.Context, req *dto.LiveKi
 		return &dto.LiveKitWebhookEventResp{Handled: true}, nil
 	case "participant_left":
 		if identity != "" {
-			_ = s.eventHub.ClearUserInMeeting(ctx, identity, roomName)
+			_ = s.eventHub.ClearUserInMeetingAndMarkIdle(ctx, identity, roomName)
 		}
 		return &dto.LiveKitWebhookEventResp{Handled: true}, nil
 	case "room_finished":
 		if roomName != "" && s.meetings != nil {
 			if info, err := s.meetings.TakeCatalog(ctx, roomName); err == nil && info != nil {
-				_ = s.eventHub.ClearUserInMeeting(ctx, info.CreatorUserID, roomName)
+				_ = s.eventHub.ClearUserInMeetingAndMarkIdle(ctx, info.CreatorUserID, roomName)
+				if info.DirectCallerUserID != "" {
+					_ = s.eventHub.ClearUserInMeetingAndMarkIdle(ctx, info.DirectCallerUserID, roomName)
+				}
+				if info.DirectCalleeUserID != "" {
+					_ = s.eventHub.ClearUserInMeetingAndMarkIdle(ctx, info.DirectCalleeUserID, roomName)
+				}
 				for _, uid := range info.InviteeUserIDs {
-					_ = s.eventHub.ClearUserInMeeting(ctx, uid, roomName)
+					_ = s.eventHub.ClearUserInMeetingAndMarkIdle(ctx, uid, roomName)
 				}
 			}
 		}

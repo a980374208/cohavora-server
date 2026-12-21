@@ -1028,12 +1028,139 @@ func (m *memMeetingRedis) EvalSha(_ context.Context, _ string, _ []string, _ ...
 func (m *memMeetingRedis) Eval(_ context.Context, script string, keys []string, args ...any) *goredis.Cmd {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if len(keys) == 3 && len(args) >= 3 && strings.Contains(script, "local sessKey = KEYS[3]") {
+		if _, busy1 := m.kv[keys[0]]; busy1 {
+			return goredis.NewCmdResult(int64(0), nil)
+		}
+		if _, busy2 := m.kv[keys[1]]; busy2 {
+			return goredis.NewCmdResult(int64(0), nil)
+		}
+		ttlSec, _ := strconv.ParseInt(fmt.Sprint(args[2]), 10, 64)
+		m.kv[keys[0]] = fmt.Sprint(args[0])
+		m.kv[keys[1]] = fmt.Sprint(args[0])
+		m.kv[keys[2]] = fmt.Sprint(args[1])
+		if ttlSec > 0 {
+			d := time.Duration(ttlSec) * time.Second
+			m.ttls[keys[0]], m.ttls[keys[1]], m.ttls[keys[2]] = d, d, d
+		}
+		return goredis.NewCmdResult(int64(1), nil)
+	}
+	if len(keys) == 2 && len(args) >= 3 && strings.Contains(script, "local calleeLock = KEYS[1]") {
+		if _, busy := m.kv[keys[0]]; busy {
+			return goredis.NewCmdResult(int64(0), nil)
+		}
+		ttlSec, _ := strconv.ParseInt(fmt.Sprint(args[2]), 10, 64)
+		m.kv[keys[0]] = fmt.Sprint(args[0])
+		m.kv[keys[1]] = fmt.Sprint(args[1])
+		if ttlSec > 0 {
+			d := time.Duration(ttlSec) * time.Second
+			m.ttls[keys[0]], m.ttls[keys[1]] = d, d
+		}
+		return goredis.NewCmdResult(int64(1), nil)
+	}
+	if len(keys) >= 3 && len(args) >= 4 && strings.Contains(script, "sess.acceptedSessionID") {
+		raw, ok := m.kv[keys[0]]
+		if !ok {
+			return goredis.NewCmdResult([]any{int64(0), "not_found"}, nil)
+		}
+		var sess map[string]any
+		if err := json.Unmarshal([]byte(raw), &sess); err != nil {
+			return goredis.NewCmdResult([]any{int64(0), "decode_error"}, nil)
+		}
+		if curState, _ := sess["state"].(string); curState != fmt.Sprint(args[3]) {
+			return goredis.NewCmdResult([]any{int64(0), curState}, nil)
+		}
+		targetState := fmt.Sprint(args[1])
+		sessIDArg := fmt.Sprint(args[2])
+		callID, _ := sess["callID"].(string)
+		sess["state"] = targetState
+		if targetState == "accepted" && sessIDArg != "" {
+			sess["acceptedSessionID"] = sessIDArg
+		}
+		encoded, _ := json.Marshal(sess)
+		m.kv[keys[0]] = string(encoded)
+		m.ttls[keys[0]] = 30 * time.Second
+		if keys[1] != keys[0] && m.kv[keys[1]] == callID {
+			delete(m.kv, keys[1])
+			delete(m.ttls, keys[1])
+		}
+		if m.kv[keys[2]] == callID {
+			delete(m.kv, keys[2])
+			delete(m.ttls, keys[2])
+		}
+		return goredis.NewCmdResult([]any{int64(1), string(encoded)}, nil)
+	}
+	if len(keys) == 2 && len(args) >= 1 && strings.Contains(script, "redis.call(\"SET\", KEYS[2], \"1\"") {
+		cur, ok := m.kv[keys[0]]
+		if !ok {
+			return goredis.NewCmdResult(int64(0), nil)
+		}
+		arg := fmt.Sprint(args[0])
+		if arg != "" && cur != arg {
+			return goredis.NewCmdResult(int64(0), nil)
+		}
+		delete(m.kv, keys[0])
+		delete(m.ttls, keys[0])
+		m.kv[keys[1]] = "1"
+		if len(args) >= 2 {
+			sec, _ := strconv.ParseInt(fmt.Sprint(args[1]), 10, 64)
+			if sec > 0 {
+				m.ttls[keys[1]] = time.Duration(sec) * time.Second
+			}
+		}
+		return goredis.NewCmdResult(int64(1), nil)
+	}
 	if len(keys) == 1 && len(args) >= 1 {
 		cur, ok := m.kv[keys[0]]
 		if !ok {
 			return goredis.NewCmdResult(int64(0), nil)
 		}
 		arg := fmt.Sprint(args[0])
+		if strings.Contains(script, "data.session.callID") {
+			var data map[string]any
+			if err := json.Unmarshal([]byte(cur), &data); err != nil {
+				return goredis.NewCmdResult(int64(0), nil)
+			}
+			got := ""
+			if sess, ok := data["session"].(map[string]any); ok {
+				got, _ = sess["callID"].(string)
+			}
+			if got == "" {
+				got, _ = data["callID"].(string)
+			}
+			if got != "" && got == arg {
+				delete(m.kv, keys[0])
+				delete(m.ttls, keys[0])
+				return goredis.NewCmdResult(int64(1), nil)
+			}
+			return goredis.NewCmdResult(int64(0), nil)
+		}
+		if strings.Contains(script, "data.session.meetingID") {
+			if arg == "" {
+				delete(m.kv, keys[0])
+				delete(m.ttls, keys[0])
+				return goredis.NewCmdResult(int64(1), nil)
+			}
+			var data map[string]any
+			if err := json.Unmarshal([]byte(cur), &data); err != nil {
+				return goredis.NewCmdResult(int64(0), nil)
+			}
+			got := ""
+			if sess, ok := data["session"].(map[string]any); ok {
+				got, _ = sess["meetingID"].(string)
+			}
+			if got == "" {
+				if lk, ok := data["liveKit"].(map[string]any); ok {
+					got, _ = lk["meetingID"].(string)
+				}
+			}
+			if got == arg {
+				delete(m.kv, keys[0])
+				delete(m.ttls, keys[0])
+				return goredis.NewCmdResult(int64(1), nil)
+			}
+			return goredis.NewCmdResult(int64(0), nil)
+		}
 		if arg != "" && cur != arg {
 			return goredis.NewCmdResult(int64(0), nil)
 		}
@@ -2161,6 +2288,7 @@ func TestJoinMeetingAndGetMeetingTokenFlows(t *testing.T) {
 	meta.Detail.Setting.LockMeeting = true
 	meta.Detail.Info.CreatorDefinedMeeting.CoHostUserID = []string{"cohost"}
 	_ = rtc.UpdateMetadata(ctx, meta)
+	_ = meetings.Update(ctx, mEarlyOff, map[string]any{"setting": `{"canParticipantJoinMeetingEarly":false,"lockMeeting":true}`})
 
 	if _, err := svc.JoinMeeting(ctxWithUserAndSession("outsider", "so"), &dto.JoinMeetingReq{
 		MeetingID: mEarlyOff, UserID: "outsider", Password: "p123",
@@ -2217,7 +2345,9 @@ func TestJoinMeetingAndGetMeetingTokenFlows(t *testing.T) {
 	}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
 		t.Fatalf("expected 200003 for unauthorized GetMeetingToken, got %v", err)
 	}
-	// Session binding match vs mismatch vs ctx without session.
+	// Session binding match vs mismatch vs ctx without session (outsider no longer active in mOther).
+	_ = rdb.Del(ctx, "om:presence:meeting:outsider")
+	delete(rtc.rooms[mOther].participants, "outsider")
 	_ = rdb.Set(ctx, rediskeys.MeetingParticipantSessionKey(mEarlyOff, "outsider"), "sess_bound", time.Hour)
 	if _, err := svc.GetMeetingToken(ctxWithUserAndSession("outsider", "sess_wrong"), &dto.GetMeetingTokenReq{
 		MeetingID: mEarlyOff, UserID: "outsider",
@@ -2248,6 +2378,7 @@ func TestJoinMeetingAndGetMeetingTokenFlows(t *testing.T) {
 	}
 	meta.Detail.Setting.LockMeeting = false
 	_ = rtc.UpdateMetadata(ctx, meta)
+	_ = meetings.Update(ctx, mEarlyOff, map[string]any{"setting": `{"canParticipantJoinMeetingEarly":false,"lockMeeting":false}`})
 	if _, err := svc.JoinMeeting(ctxWithUserAndSession("member", "sm"), &dto.JoinMeetingReq{
 		MeetingID: mEarlyOff, UserID: "member", Password: "p123",
 	}); err != nil {
@@ -4186,5 +4317,326 @@ func TestMeetingPasswordPolicyValidation(t *testing.T) {
 		Password:       dto.StringPtr(""),
 	}); err != nil {
 		t.Fatalf("UpdateMeeting clear password failed: %v", err)
+	}
+}
+
+type joinTrackingRTC struct {
+	*fakeMeetingRTC
+}
+
+func (j *joinTrackingRTC) markJoined(roomID, identity string) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if st, ok := j.rooms[roomID]; ok && st != nil {
+		if st.participants == nil {
+			st.participants = make(map[string]*dto.ParticipantMetaData)
+		}
+		st.participants[identity] = &dto.ParticipantMetaData{UserInfo: &dto.UserInfo{UserID: identity}}
+		if st.participantStates == nil {
+			st.participantStates = make(map[string]lklivekit.ParticipantInfo_State)
+		}
+		st.participantStates[identity] = lklivekit.ParticipantInfo_ACTIVE
+	}
+}
+
+func (j *joinTrackingRTC) CreateRoomWithGrant(ctx context.Context, roomID, identity string, roomMeta *dto.MeetingMetadata, participantMeta *dto.ParticipantMetaData, grant livekit.MediaPublishGrant) (string, string, string, error) {
+	sid, tok, url, err := j.fakeMeetingRTC.CreateRoomWithGrant(ctx, roomID, identity, roomMeta, participantMeta, grant)
+	if err == nil {
+		j.markJoined(roomID, identity)
+	}
+	return sid, tok, url, err
+}
+
+func (j *joinTrackingRTC) GetJoinTokenWithGrant(ctx context.Context, roomID, identity string, participantMeta *dto.ParticipantMetaData, grant livekit.MediaPublishGrant) (string, string, error) {
+	tok, url, err := j.fakeMeetingRTC.GetJoinTokenWithGrant(ctx, roomID, identity, participantMeta, grant)
+	if err == nil {
+		j.markJoined(roomID, identity)
+	}
+	return tok, url, err
+}
+
+func TestConcurrentDirectCallAcceptVsJoinOtherRoom(t *testing.T) {
+	ctx := context.Background()
+	meetings := newFakeMeetingStore()
+	users := newFakeUserStore(
+		&model.User{UserID: "alice", Nickname: "Alice", Account: "alice"},
+		&model.User{UserID: "bob", Nickname: "Bob", Account: "bob"},
+		&model.User{UserID: "carol", Nickname: "Carol", Account: "carol"},
+	)
+	baseRTC := newFakeMeetingRTC()
+	rtc := &joinTrackingRTC{fakeMeetingRTC: baseRTC}
+	rdb := newMemMeetingRedis()
+	hub := events.NewHub(rdb)
+
+	meetingSvc := NewService(Options{
+		Meetings: meetings,
+		Users:    users,
+		RTC:      rtc,
+		Redis:    rdb,
+		EventHub: hub,
+	})
+	callSvc := call.NewService(call.Options{
+		Meetings:       meetings,
+		Users:          users,
+		MeetingCreator: meetingSvc,
+		RTC:            rtc,
+		Redis:          rdb,
+		EventHub:       hub,
+	})
+	defer callSvc.Close()
+
+	// Pre-create another active meeting room owned by Carol.
+	const otherMeetingID = "000009100"
+	_ = meetings.Create(ctx, []*model.MeetingInfo{{
+		MeetingID:     otherMeetingID,
+		CreatorUserID: "carol",
+		Status:        model.MeetingStatusInProgress,
+		Setting:       `{"canParticipantJoinMeetingEarly":true}`,
+	}})
+	rtc.seedRoom(otherMeetingID, &dto.MeetingMetadata{
+		Detail: &dto.MeetingInfoSetting{
+			Info: &dto.MeetingInfo{
+				SystemGenerated:       &dto.SystemGeneratedMeetingInfo{MeetingID: otherMeetingID, CreatorUserID: "carol", Status: model.MeetingStatusInProgress},
+				CreatorDefinedMeeting: &dto.CreatorDefinedMeetingInfo{HostUserID: "carol"},
+			},
+			Setting: &dto.MeetingSetting{CanParticipantJoinMeetingEarly: true},
+		},
+	}, "carol")
+
+	aliceCtx := ctxWithUserAndSession("alice", "s_alice")
+	bobCtx := ctxWithUserAndSession("bob", "s_bob")
+	startResp, err := callSvc.StartCall(aliceCtx, &dto.StartCallReq{
+		CallerUserID: "alice",
+		CalleeUserID: "bob",
+		Mode:         dto.CallModeDirect,
+	})
+	if err != nil {
+		t.Fatalf("StartCall failed: %v", err)
+	}
+
+	// Race Bob accepting the direct call vs Bob joining Carol's room.
+	startCh := make(chan struct{})
+	var wg sync.WaitGroup
+	var acceptErr, joinErr error
+	var acceptMeetingID string
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-startCh
+		resp, err := callSvc.AcceptCall(bobCtx, &dto.AcceptCallReq{
+			CallID:       startResp.Session.CallID,
+			CalleeUserID: "bob",
+		})
+		acceptErr = err
+		if err == nil && resp != nil && resp.LiveKit != nil {
+			acceptMeetingID = resp.LiveKit.MeetingID
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		<-startCh
+		_, joinErr = meetingSvc.JoinMeeting(bobCtx, &dto.JoinMeetingReq{
+			MeetingID: otherMeetingID,
+			UserID:    "bob",
+		})
+	}()
+	close(startCh)
+	wg.Wait()
+
+	if (acceptErr == nil) == (joinErr == nil) {
+		t.Fatalf("expected strictly one of AcceptCall/JoinMeeting to win under user_join_lock; acceptErr=%v joinErr=%v", acceptErr, joinErr)
+	}
+	if acceptErr == nil && acceptMeetingID == "" {
+		t.Fatal("expected AcceptCall to return direct meetingID")
+	}
+	if acceptErr != nil && !errs.IsCode(acceptErr, errs.CallBusyError) && !errs.IsCode(acceptErr, errs.MeetingUserLimitError) {
+		t.Fatalf("unexpected AcceptCall loser error: %v", acceptErr)
+	}
+	if joinErr != nil && !errs.IsCode(joinErr, errs.MeetingUserLimitError) {
+		t.Fatalf("unexpected JoinMeeting loser error: %v", joinErr)
+	}
+}
+
+func TestPatrolMetadataAndPermCoupledRecoveryAndHostInfoPermDirtyOnly(t *testing.T) {
+	svc, meetings, _, rtc, rdb, _, _ := newTestMeetingEnv(t)
+	ctx := context.Background()
+	hostCtx := ctxWithUserAndSession("host", "sh")
+
+	// Case 1: UpdateMeeting uncertain metadata write couples BOTH metaDirty and permDirty,
+	// and PatrolOnce clears metaDirty ONLY after permission sync succeeds too.
+	const mID = "000009201"
+	_ = meetings.Create(ctx, []*model.MeetingInfo{{
+		MeetingID:     mID,
+		CreatorUserID: "host",
+		Title:         "old",
+		Status:        model.MeetingStatusInProgress,
+		Setting:       `{"canParticipantsEnableCamera":true,"canParticipantsUnmuteMicrophone":true,"canParticipantsShareScreen":true}`,
+	}})
+	rtc.seedRoom(mID, &dto.MeetingMetadata{
+		Detail: &dto.MeetingInfoSetting{
+			Info: &dto.MeetingInfo{
+				SystemGenerated:       &dto.SystemGeneratedMeetingInfo{MeetingID: mID, CreatorUserID: "host", Status: model.MeetingStatusInProgress},
+				CreatorDefinedMeeting: &dto.CreatorDefinedMeetingInfo{Title: "old", HostUserID: "host"},
+			},
+			Setting: &dto.MeetingSetting{
+				CanParticipantsEnableCamera:     true,
+				CanParticipantsUnmuteMicrophone: true,
+				CanParticipantsShareScreen:      true,
+			},
+		},
+	}, "host", "member")
+
+	rtc.mu.Lock()
+	rtc.updateMetaHook = func(_ *dto.MeetingMetadata) error {
+		rtc.mu.Lock()
+		rtc.getRoomDataErr = context.DeadlineExceeded
+		rtc.mu.Unlock()
+		return context.DeadlineExceeded
+	}
+	rtc.mu.Unlock()
+
+	if _, err := svc.UpdateMeeting(hostCtx, &dto.UpdateMeetingReq{
+		MeetingID:                       mID,
+		UpdatingUserID:                  "host",
+		CanParticipantsUnmuteMicrophone: dto.BoolPtr(false),
+	}); err == nil {
+		t.Fatal("expected uncertain UpdateMeeting error")
+	}
+	if !svc.isMeetingMetaDirty(ctx, mID) || !svc.isMeetingPermDirty(ctx, mID) {
+		t.Fatalf("expected BOTH metaDirty and permDirty set, got meta=%v perm=%v",
+			svc.isMeetingMetaDirty(ctx, mID), svc.isMeetingPermDirty(ctx, mID))
+	}
+
+	// Patrol #1: metadata update succeeds, permission sync fails -> BOTH dirty flags MUST remain set.
+	rtc.mu.Lock()
+	rtc.updateMetaHook = nil
+	rtc.getRoomDataErr = nil
+	rtc.updatePermFails["member"] = 2
+	rtc.mu.Unlock()
+	_ = rdb.Del(ctx, rediskeys.MeetingPatrolLockKey()).Err()
+
+	if err := svc.PatrolOnce(ctx); err != nil {
+		t.Fatalf("PatrolOnce #1 failed: %v", err)
+	}
+	if !svc.isMeetingMetaDirty(ctx, mID) || !svc.isMeetingPermDirty(ctx, mID) {
+		t.Fatalf("expected BOTH dirty flags retained until perm sync confirms, got meta=%v perm=%v",
+			svc.isMeetingMetaDirty(ctx, mID), svc.isMeetingPermDirty(ctx, mID))
+	}
+
+	// Patrol #2: permission sync succeeds -> BOTH dirty flags cleared and member loses mic source.
+	_ = rdb.Del(ctx, rediskeys.MeetingPatrolLockKey()).Err()
+	if err := svc.PatrolOnce(ctx); err != nil {
+		t.Fatalf("PatrolOnce #2 failed: %v", err)
+	}
+	if svc.isMeetingMetaDirty(ctx, mID) || svc.isMeetingPermDirty(ctx, mID) {
+		t.Fatalf("expected BOTH dirty flags cleared after perm recovery, got meta=%v perm=%v",
+			svc.isMeetingMetaDirty(ctx, mID), svc.isMeetingPermDirty(ctx, mID))
+	}
+	if p := rtc.rooms[mID].participantPerms["member"]; p == nil || slices.Contains(p.GetCanPublishSources(), lklivekit.TrackSource_MICROPHONE) {
+		t.Fatalf("expected member mic revoked after patrol recovery, got %+v", p)
+	}
+
+	// Case 2: SetMeetingHostInfo failure marks ONLY permDirty (NEVER metaDirty).
+	const mHostID = "000009202"
+	_ = meetings.Create(ctx, []*model.MeetingInfo{{
+		MeetingID:     mHostID,
+		CreatorUserID: "host",
+		Status:        model.MeetingStatusInProgress,
+		Setting:       `{"canParticipantsEnableCamera":false,"canParticipantsUnmuteMicrophone":false,"canParticipantsShareScreen":false}`,
+	}})
+	rtc.seedRoom(mHostID, &dto.MeetingMetadata{
+		Detail: &dto.MeetingInfoSetting{
+			Info: &dto.MeetingInfo{
+				SystemGenerated:       &dto.SystemGeneratedMeetingInfo{MeetingID: mHostID, CreatorUserID: "host", Status: model.MeetingStatusInProgress},
+				CreatorDefinedMeeting: &dto.CreatorDefinedMeetingInfo{HostUserID: "host"},
+			},
+		},
+	}, "host", "member")
+	rtc.mu.Lock()
+	rtc.updateMetaErr = context.DeadlineExceeded
+	rtc.mu.Unlock()
+
+	if _, err := svc.SetMeetingHostInfo(hostCtx, &dto.SetMeetingHostInfoReq{
+		MeetingID:     mHostID,
+		UserID:        "host",
+		CoHostUserIDs: []string{"member"},
+	}); err == nil {
+		t.Fatal("expected SetMeetingHostInfo error on UpdateMetadata timeout")
+	}
+	if !svc.isMeetingPermDirty(ctx, mHostID) {
+		t.Fatal("expected permDirty set after SetMeetingHostInfo timeout")
+	}
+	if svc.isMeetingMetaDirty(ctx, mHostID) {
+		t.Fatal("SetMeetingHostInfo failure must NOT mark metaDirty")
+	}
+}
+
+func TestAuthoritativeMongoSettingAndConfirmedIdleSkipsCleanScan(t *testing.T) {
+	svc, meetings, users, rtc, rdb, _, _ := newTestMeetingEnv(t)
+	ctx := context.Background()
+	users.users["caller_scan"] = &model.User{UserID: "caller_scan", Nickname: "CallerScan", Account: "caller_scan"}
+	users.users["callee_scan"] = &model.User{UserID: "callee_scan", Nickname: "CalleeScan", Account: "callee_scan"}
+
+	// 1. JoinMeeting honors authoritative MongoDB info.Setting even when LiveKit metadata is stale.
+	const mID = "000009301"
+	_ = meetings.Create(ctx, []*model.MeetingInfo{{
+		MeetingID:     mID,
+		CreatorUserID: "host",
+		Status:        model.MeetingStatusInProgress,
+		Setting:       `{"lockMeeting":true}`,
+	}})
+	rtc.seedRoom(mID, &dto.MeetingMetadata{
+		Detail: &dto.MeetingInfoSetting{
+			Info: &dto.MeetingInfo{
+				SystemGenerated:       &dto.SystemGeneratedMeetingInfo{MeetingID: mID, CreatorUserID: "host", Status: model.MeetingStatusInProgress},
+				CreatorDefinedMeeting: &dto.CreatorDefinedMeetingInfo{HostUserID: "host"},
+			},
+			Setting: &dto.MeetingSetting{LockMeeting: false},
+		},
+	}, "host")
+	if _, err := svc.JoinMeeting(ctxWithUserAndSession("outsider", "s_out"), &dto.JoinMeetingReq{
+		MeetingID: mID, UserID: "outsider",
+	}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+		t.Fatalf("expected authoritative DB lockMeeting=true to reject outsider, got %v", err)
+	}
+
+	// 2. CleanPreviousMeetings skips GetAllRooms when user hits ConfirmedIdle.
+	if err := svc.eventHub.MarkUserMeetingIdle(ctx, "member"); err != nil {
+		t.Fatal(err)
+	}
+	rtc.mu.Lock()
+	before := rtc.getAllRoomsCalls
+	rtc.mu.Unlock()
+	if err := svc.CleanPreviousMeetings(ctx, &dto.CleanPreviousMeetingsReq{UserID: "member"}); err != nil {
+		t.Fatalf("CleanPreviousMeetings failed: %v", err)
+	}
+	rtc.mu.Lock()
+	after := rtc.getAllRoomsCalls
+	rtc.mu.Unlock()
+	if after != before {
+		t.Fatalf("expected CleanPreviousMeetings to skip GetAllRooms on ConfirmedIdle (%d -> %d)", before, after)
+	}
+
+	// 3. CreateDirectCallMeeting merges caller + callee cold-cache scans into a single GetAllRooms call.
+	rtc.mu.Lock()
+	beforeDirect := rtc.getAllRoomsCalls
+	rtc.mu.Unlock()
+	_ = rdb.Del(ctx, "om:presence:meeting:caller_scan", "om:presence:meeting_idle:caller_scan", "om:presence:meeting:callee_scan", "om:presence:meeting_idle:callee_scan").Err()
+	if _, err := svc.CreateDirectCallMeeting(ctx, &dto.CreateDirectCallMeetingReq{
+		CallID:          "call_merged_scan",
+		CallerUserID:    "caller_scan",
+		CallerSessionID: "sh_m",
+		CalleeUserID:    "callee_scan",
+		CalleeSessionID: "sm_m",
+		Title:           "Merged Scan",
+	}); err != nil {
+		t.Fatalf("CreateDirectCallMeeting failed: %v", err)
+	}
+	rtc.mu.Lock()
+	afterDirect := rtc.getAllRoomsCalls
+	rtc.mu.Unlock()
+	if afterDirect-beforeDirect != 1 {
+		t.Fatalf("expected CreateDirectCallMeeting cold-cache scan to call GetAllRooms once, got %d", afterDirect-beforeDirect)
 	}
 }

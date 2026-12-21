@@ -76,23 +76,23 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	cfg, err := config.Load(*configPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			fmt.Fprintf(stderr, "error: config file %q not found: %v\n\n", *configPath, err)
+			fmt.Fprintf(stderr, "error: config file %q not found: %v\n\n", *configPath, logger.RedactText(err.Error()))
 		} else {
-			fmt.Fprintf(stderr, "error: failed to load config %q: %v\n\n", *configPath, err)
+			fmt.Fprintf(stderr, "error: failed to load config %q: %v\n\n", *configPath, logger.RedactText(err.Error()))
 		}
 		fs.Usage()
 		return 1
 	}
 
 	if err := cfg.Validate(mode); err != nil {
-		fmt.Fprintf(stderr, "error: invalid configuration: %v\n\n", err)
+		fmt.Fprintf(stderr, "error: invalid configuration: %v\n\n", logger.RedactText(err.Error()))
 		fs.Usage()
 		return 1
 	}
 
 	log, closeLog, err := logger.NewWithCloser(cfg.Log)
 	if err != nil {
-		fmt.Fprintf(stderr, "error: failed to initialize logger: %v\n", err)
+		fmt.Fprintf(stderr, "error: failed to initialize logger: %v\n", logger.RedactText(err.Error()))
 		return 1
 	}
 	defer func() {
@@ -107,14 +107,14 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	gin.SetMode(gin.ReleaseMode)
 	rt, err := BuildRuntime(ctx, cfg, mode, log, reg)
 	if err != nil {
-		fmt.Fprintf(stderr, "error: failed to build server runtime: %v\n", err)
+		fmt.Fprintf(stderr, "error: failed to build server runtime: %v\n", logger.RedactText(err.Error()))
 		return 1
 	}
 
 	log.Info("starting cohavora-server", zap.String("mode", mode), zap.String("version", Version))
 	if err := rt.Start(ctx); err != nil {
 		log.Error("cohavora-server exited with error", zap.Error(err))
-		fmt.Fprintf(stderr, "error: server exited: %v\n", err)
+		fmt.Fprintf(stderr, "error: server exited: %v\n", logger.RedactText(err.Error()))
 		return 1
 	}
 	log.Info("cohavora-server stopped gracefully")

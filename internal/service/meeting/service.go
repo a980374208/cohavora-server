@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	lklivekit "github.com/livekit/protocol/livekit"
@@ -41,7 +42,17 @@ const (
 	directCallSoloGrace     = 120 * time.Second
 	directCallSoloKeyTTL    = 10 * time.Minute
 	meetingMetaDirtyTTL     = 24 * time.Hour
+	maxRoomScanConcurrency  = 8
+	maxPermSyncConcurrency  = 8
 )
+
+type pendingAcceptedCallClearer interface {
+	ClearPendingAcceptedCallForMeeting(ctx context.Context, userID, sessionID, meetingID string) error
+}
+
+type trackListMuter interface {
+	MuteDisallowedTracks(ctx context.Context, roomID, userID string, tracks []*lklivekit.TrackInfo, allowedSources []lklivekit.TrackSource) error
+}
 
 // InviteCoordinator manages meeting invitations, booked invitees, and push token cleanup.
 type InviteCoordinator interface {
@@ -263,77 +274,183 @@ func cleanInvitees(values []string, creatorUserID string) []string {
 	return out
 }
 
-func (s *Service) checkUserNotInOtherRoom(ctx context.Context, userID, excludeMeetingID string) error {
-	if isAgentIdentity(userID) {
-		return nil
+func (s *Service) withUserJoinLocks(ctx context.Context, userIDs []string, fn func(lockCtx context.Context) error) error {
+	if s == nil {
+		return fn(ctx)
 	}
-	if s.rtc == nil {
+	return events.WithUserJoinLocks(ctx, s.rdb, userIDs, fn)
+}
+
+func (s *Service) clearPendingAcceptedCall(ctx context.Context, userID, sessionID, meetingID string) {
+	if s == nil || s.invites == nil || strings.TrimSpace(userID) == "" || strings.TrimSpace(sessionID) == "" {
+		return
+	}
+	clearer, ok := s.invites.(pendingAcceptedCallClearer)
+	if !ok {
+		return
+	}
+	if err := clearer.ClearPendingAcceptedCallForMeeting(ctx, userID, sessionID, meetingID); err != nil {
+		logger.FromContext(ctx, s.log).Warn("clear pending accepted call failed",
+			zap.Error(err),
+			zap.String("meetingID", meetingID),
+			zap.String("userID", userID),
+		)
+	}
+}
+
+func (s *Service) dirtyContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx != nil && ctx.Err() == nil {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+}
+
+func (s *Service) checkUserNotInOtherRoom(ctx context.Context, userID, excludeMeetingID string) error {
+	return s.checkUsersNotInOtherRoom(ctx, []string{userID}, excludeMeetingID)
+}
+
+// checkUsersNotInOtherRoom verifies none of userIDs is active in a room other than excludeMeetingID.
+// When multiple users have cold presence caches, it merges them into a single GetAllRooms listing
+// and bounded-concurrency participant scan.
+func (s *Service) checkUsersNotInOtherRoom(ctx context.Context, userIDs []string, excludeMeetingID string) error {
+	seen := make(map[string]struct{}, len(userIDs))
+	unknown := make([]string, 0, len(userIDs))
+	for _, raw := range userIDs {
+		userID := strings.TrimSpace(raw)
+		if userID == "" || isAgentIdentity(userID) {
+			continue
+		}
+		if _, dup := seen[userID]; dup {
+			continue
+		}
+		seen[userID] = struct{}{}
+
+		if s.rtc == nil {
+			if s.eventHub != nil {
+				cachedRoomID, err := s.eventHub.GetUserInMeeting(ctx, userID)
+				if err == nil && cachedRoomID != "" && cachedRoomID != excludeMeetingID {
+					return errs.ErrMeetingUserLimit.WrapMsg("user is already active in another meeting")
+				}
+			}
+			continue
+		}
+
 		if s.eventHub != nil {
-			cachedRoomID, err := s.eventHub.GetUserInMeeting(ctx, userID)
-			if err == nil && cachedRoomID != "" && cachedRoomID != excludeMeetingID {
-				return errs.ErrMeetingUserLimit.WrapMsg("user is already active in another meeting")
+			state, cachedRoomID, err := s.eventHub.GetUserMeetingState(ctx, userID)
+			if err != nil {
+				logger.FromContext(ctx, s.log).Warn("get user meeting presence failed; running room scan recovery",
+					zap.Error(err),
+					zap.String("userID", userID),
+				)
+			} else {
+				switch state {
+				case events.MeetingPresenceConfirmedIdle:
+					continue
+				case events.MeetingPresenceInMeeting:
+					if cachedRoomID == excludeMeetingID {
+						continue
+					}
+					pIDs, pErr := s.rtc.GetParticipantUserIDs(ctx, cachedRoomID)
+					if pErr != nil {
+						if !isNotFoundError(pErr) {
+							return errs.WrapMsg(pErr, "verify user meeting presence failed")
+						}
+						_ = s.eventHub.ClearUserInMeeting(ctx, userID, cachedRoomID)
+					} else if slices.Contains(filterNonAgentIdentities(pIDs), userID) {
+						return errs.ErrMeetingUserLimit.WrapMsg("user is already active in another meeting")
+					} else {
+						_ = s.eventHub.ClearUserInMeeting(ctx, userID, cachedRoomID)
+					}
+				case events.MeetingPresenceUnknown:
+					// Proceed to merged authoritative room scan below.
+				}
 			}
 		}
-		return nil
+		unknown = append(unknown, userID)
 	}
 
-	if s.eventHub != nil {
-		state, cachedRoomID, err := s.eventHub.GetUserMeetingState(ctx, userID)
-		if err != nil {
-			logger.FromContext(ctx, s.log).Warn("get user meeting presence failed; running room scan recovery",
-				zap.Error(err),
-				zap.String("userID", userID),
-			)
-		} else {
-			switch state {
-			case events.MeetingPresenceConfirmedIdle:
-				return nil
-			case events.MeetingPresenceInMeeting:
-				if cachedRoomID == excludeMeetingID {
-					return nil
-				}
-				pIDs, pErr := s.rtc.GetParticipantUserIDs(ctx, cachedRoomID)
-				if pErr != nil {
-					if !isNotFoundError(pErr) {
-						return errs.WrapMsg(pErr, "verify user meeting presence failed")
-					}
-					_ = s.eventHub.ClearUserInMeeting(ctx, userID, cachedRoomID)
-				} else if slices.Contains(filterNonAgentIdentities(pIDs), userID) {
-					return errs.ErrMeetingUserLimit.WrapMsg("user is already active in another meeting")
-				} else {
-					_ = s.eventHub.ClearUserInMeeting(ctx, userID, cachedRoomID)
-				}
-			case events.MeetingPresenceUnknown:
-				// Proceed to authoritative room scan below.
-			}
-		}
+	if len(unknown) == 0 || s.rtc == nil {
+		return nil
 	}
 
 	rooms, err := s.rtc.GetAllRooms(ctx)
 	if err != nil {
 		return errs.WrapMsg(err, "list active livekit rooms failed")
 	}
+
+	scanCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	sem := make(chan struct{}, maxRoomScanConcurrency)
+	var (
+		wg          sync.WaitGroup
+		mu          sync.Mutex
+		foundUserID string
+		foundRoomID string
+		firstErr    error
+	)
 	for _, room := range rooms {
+		if scanCtx.Err() != nil {
+			break
+		}
 		if room == nil || room.GetName() == "" || room.GetName() == excludeMeetingID {
 			continue
 		}
+		roomName := room.GetName()
 		// LiveKit ListRooms can report NumParticipants == 0 while a newly joined
 		// participant is already visible via ListParticipants, so recovery scans
 		// verify every returned room authoritatively.
-		pIDs, pErr := s.rtc.GetParticipantUserIDs(ctx, room.GetName())
-		if pErr != nil {
-			if isNotFoundError(pErr) {
-				continue
-			}
-			return errs.WrapMsg(pErr, "list room participants failed")
-		}
-		if slices.Contains(filterNonAgentIdentities(pIDs), userID) {
-			s.setUserInMeeting(ctx, userID, room.GetName())
-			return errs.ErrMeetingUserLimit.WrapMsg("user is already active in another meeting")
+		select {
+		case <-scanCtx.Done():
+		case sem <- struct{}{}:
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer func() { <-sem }()
+				if scanCtx.Err() != nil {
+					return
+				}
+				pIDs, pErr := s.rtc.GetParticipantUserIDs(scanCtx, roomName)
+				if pErr != nil {
+					if isNotFoundError(pErr) {
+						return
+					}
+					mu.Lock()
+					if foundUserID == "" && firstErr == nil {
+						firstErr = errs.WrapMsg(pErr, "list room participants failed")
+						cancel()
+					}
+					mu.Unlock()
+					return
+				}
+				humans := filterNonAgentIdentities(pIDs)
+				for _, target := range unknown {
+					if slices.Contains(humans, target) {
+						mu.Lock()
+						if foundUserID == "" {
+							foundUserID = target
+							foundRoomID = roomName
+							cancel()
+						}
+						mu.Unlock()
+						return
+					}
+				}
+			}()
 		}
 	}
+	wg.Wait()
+
+	if foundUserID != "" {
+		s.setUserInMeeting(ctx, foundUserID, foundRoomID)
+		return errs.ErrMeetingUserLimit.WrapMsg("user is already active in another meeting")
+	}
+	if firstErr != nil {
+		return firstErr
+	}
 	if excludeMeetingID == "" {
-		s.markUserMeetingIdle(ctx, userID)
+		for _, uid := range unknown {
+			s.markUserMeetingIdle(ctx, uid)
+		}
 	}
 	return nil
 }
@@ -703,7 +820,9 @@ func (s *Service) isActiveHumanParticipantInRoom(ctx context.Context, meetingID,
 }
 
 // syncRoomParticipantsMediaPermissions synchronizes SFU publish permissions (and mutes newly disallowed tracks)
-// for connected non-agent participants. When targetUserIDs is empty, all connected non-agent participants are reconciled.
+// for connected non-agent participants using bounded concurrency. Callers MUST invoke this OUTSIDE withRoomLock.
+// Passing nil meta or info refreshes the latest authoritative DB setting and LiveKit role metadata.
+// When targetUserIDs is empty, all connected non-agent participants are reconciled and permDirty is cleared on success.
 func (s *Service) syncRoomParticipantsMediaPermissions(
 	ctx context.Context,
 	meetingID string,
@@ -714,6 +833,49 @@ func (s *Service) syncRoomParticipantsMediaPermissions(
 	if s == nil || s.rtc == nil || meetingID == "" {
 		return true
 	}
+	markDirty := func() {
+		dirtyCtx, cancel := s.dirtyContext(ctx)
+		s.markMeetingPermDirty(dirtyCtx, meetingID)
+		cancel()
+	}
+
+	if info == nil && s.meetings != nil {
+		cur, tErr := s.meetings.TakeWithError(ctx, meetingID)
+		if tErr != nil {
+			if isNotFoundError(tErr) {
+				s.clearMeetingPermDirty(ctx, meetingID)
+				return true
+			}
+			logger.FromContext(ctx, s.log).Warn("read meeting info for SFU permission sync failed; marking dirty",
+				zap.Error(tErr),
+				zap.String("meetingID", meetingID),
+			)
+			markDirty()
+			return false
+		}
+		if cur == nil || cur.Status != model.MeetingStatusInProgress {
+			s.clearMeetingPermDirty(ctx, meetingID)
+			return true
+		}
+		info = cur
+	}
+	if meta == nil {
+		remote, rErr := s.rtc.GetRoomData(ctx, meetingID)
+		if rErr != nil {
+			if isNotFoundError(rErr) {
+				s.clearMeetingPermDirty(ctx, meetingID)
+				return true
+			}
+			logger.FromContext(ctx, s.log).Warn("read room metadata for SFU permission sync failed; marking dirty",
+				zap.Error(rErr),
+				zap.String("meetingID", meetingID),
+			)
+			markDirty()
+			return false
+		}
+		meta = remote
+	}
+
 	participants, err := s.rtc.ListParticipants(ctx, meetingID)
 	if err != nil {
 		if isNotFoundError(err) {
@@ -724,7 +886,7 @@ func (s *Service) syncRoomParticipantsMediaPermissions(
 			zap.Error(err),
 			zap.String("meetingID", meetingID),
 		)
-		s.markMeetingPermDirty(ctx, meetingID)
+		markDirty()
 		return false
 	}
 
@@ -736,7 +898,14 @@ func (s *Service) syncRoomParticipantsMediaPermissions(
 		}
 	}
 
-	allConverged := true
+	muter, hasTrackListMuter := s.rtc.(trackListMuter)
+	var (
+		wg           sync.WaitGroup
+		sem          = make(chan struct{}, maxPermSyncConcurrency)
+		allConverged atomic.Bool
+	)
+	allConverged.Store(true)
+
 	for _, p := range participants {
 		if p == nil {
 			continue
@@ -754,48 +923,64 @@ func (s *Service) syncRoomParticipantsMediaPermissions(
 		grant := buildParticipantMediaGrant(meta, info, id)
 		canPublish, _, allowedSources := livekit.EffectiveMediaGrant(grant)
 		needPermUpdate := p.GetPermission() == nil || !livekit.MediaPublishGrantMatchesPermission(grant, p.GetPermission())
-		if needPermUpdate {
-			var lastErr error
-			for attempt := 0; attempt < 2; attempt++ {
-				lastErr = s.rtc.UpdateParticipantPermission(ctx, meetingID, id, grant)
-				if lastErr == nil || isNotFoundError(lastErr) {
-					lastErr = nil
-					break
+		needMuteCheck := !canPublish || len(allowedSources) < 4
+		if !needPermUpdate && !needMuteCheck {
+			continue
+		}
+		tracks := p.GetTracks()
+		sem <- struct{}{}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if needPermUpdate {
+				var lastErr error
+				for attempt := 0; attempt < 2; attempt++ {
+					lastErr = s.rtc.UpdateParticipantPermission(ctx, meetingID, id, grant)
+					if lastErr == nil || isNotFoundError(lastErr) {
+						lastErr = nil
+						break
+					}
+				}
+				if lastErr != nil {
+					allConverged.Store(false)
+					logger.FromContext(ctx, s.log).Warn("sync participant SFU permission failed; queuing patrol reconciliation",
+						zap.Error(lastErr),
+						zap.String("meetingID", meetingID),
+						zap.String("userID", id),
+					)
+					return
 				}
 			}
-			if lastErr != nil {
-				allConverged = false
-				logger.FromContext(ctx, s.log).Warn("sync participant SFU permission failed; queuing patrol reconciliation",
-					zap.Error(lastErr),
-					zap.String("meetingID", meetingID),
-					zap.String("userID", id),
-				)
-				continue
-			}
-		}
 
-		if !canPublish || len(allowedSources) < 4 {
-			var muteErr error
-			for attempt := 0; attempt < 2; attempt++ {
-				muteErr = s.rtc.MuteDisallowedParticipantTracks(ctx, meetingID, id, allowedSources)
-				if muteErr == nil || isNotFoundError(muteErr) {
-					muteErr = nil
-					break
+			if needMuteCheck {
+				var muteErr error
+				for attempt := 0; attempt < 2; attempt++ {
+					if hasTrackListMuter {
+						muteErr = muter.MuteDisallowedTracks(ctx, meetingID, id, tracks, allowedSources)
+					} else {
+						muteErr = s.rtc.MuteDisallowedParticipantTracks(ctx, meetingID, id, allowedSources)
+					}
+					if muteErr == nil || isNotFoundError(muteErr) {
+						muteErr = nil
+						break
+					}
+				}
+				if muteErr != nil {
+					allConverged.Store(false)
+					logger.FromContext(ctx, s.log).Warn("mute disallowed participant tracks failed; queuing patrol reconciliation",
+						zap.Error(muteErr),
+						zap.String("meetingID", meetingID),
+						zap.String("userID", id),
+					)
 				}
 			}
-			if muteErr != nil {
-				allConverged = false
-				logger.FromContext(ctx, s.log).Warn("mute disallowed participant tracks failed; queuing patrol reconciliation",
-					zap.Error(muteErr),
-					zap.String("meetingID", meetingID),
-					zap.String("userID", id),
-				)
-			}
-		}
+		}()
 	}
+	wg.Wait()
 
-	if !allConverged {
-		s.markMeetingPermDirty(ctx, meetingID)
+	if !allConverged.Load() {
+		markDirty()
 		return false
 	}
 	if len(targetUserIDs) == 0 {
@@ -919,13 +1104,13 @@ func marshalSettingOrDefault(setting *dto.MeetingSetting) (string, error) {
 }
 
 func resolveMeetingSetting(meta *dto.MeetingMetadata, dbInfo *model.MeetingInfo) *dto.MeetingSetting {
-	if meta != nil && meta.Detail != nil && meta.Detail.Setting != nil {
-		return meta.Detail.Setting
-	}
 	if dbInfo != nil {
-		if parsed, err := parseStoredSetting(dbInfo.Setting); err == nil {
+		if parsed, err := parseStoredSetting(dbInfo.Setting); err == nil && parsed != nil {
 			return parsed
 		}
+	}
+	if meta != nil && meta.Detail != nil && meta.Detail.Setting != nil {
+		return meta.Detail.Setting
 	}
 	return nil
 }

@@ -56,6 +56,8 @@ type fakeAgentRTC struct {
 	participants []*lklivekit.ParticipantInfo
 	onlineAgents []OnlineAgentInfo
 	removedIDs   []string
+	kickedIDs    []string
+	kickErr      error
 	lastOpts     *AgentTokenOptions
 	tokenErr     error
 }
@@ -103,6 +105,27 @@ func (f *fakeAgentRTC) RemoveParticipant(_ context.Context, _, userID string) er
 		}
 	}
 	f.onlineAgents = next
+	return nil
+}
+
+func (f *fakeAgentRTC) KickParticipant(_ context.Context, _, identity string) error {
+	if f.kickErr != nil {
+		return f.kickErr
+	}
+	f.kickedIDs = append(f.kickedIDs, identity)
+	found := false
+	next := f.onlineAgents[:0]
+	for _, a := range f.onlineAgents {
+		if a.Identity == identity {
+			found = true
+			continue
+		}
+		next = append(next, a)
+	}
+	f.onlineAgents = next
+	if !found {
+		return errs.ErrRecordNotFound.WrapMsg("participant not in room")
+	}
 	return nil
 }
 
@@ -329,8 +352,8 @@ func TestRequestAgentToken_SuccessConflictTakeoverAndStatus(t *testing.T) {
 	if takeoverResp.Conflict || takeoverResp.ReplacedAgentIdentity != resp.AgentIdentity {
 		t.Fatalf("expected replacement of %s, got %+v", resp.AgentIdentity, takeoverResp)
 	}
-	if len(rtc.removedIDs) != 1 || rtc.removedIDs[0] != resp.AgentIdentity {
-		t.Fatalf("expected RemoveParticipant(%s), got %v", resp.AgentIdentity, rtc.removedIDs)
+	if len(rtc.kickedIDs) != 1 || rtc.kickedIDs[0] != resp.AgentIdentity {
+		t.Fatalf("expected KickParticipant(%s), got %v", resp.AgentIdentity, rtc.kickedIDs)
 	}
 
 	// 5. GetAgentStatus reports online agents for members and rejects outsiders.
@@ -366,16 +389,117 @@ func TestRequestAgentToken_DistributedLockBusyAndFallback(t *testing.T) {
 		t.Fatalf("expected MeetingAgentClaimBusyError (200006), got %v", err)
 	}
 
-	// Redis failure falls back gracefully to local mutex and succeeds.
+	// Redis lock error must fail closed (never proceed unlocked or mint a token).
 	rdbErr := &stubAgentRedis{setNXErr: errors.New("redis down")}
-	svcFallback := NewService(nil, nil, rtc, rdbErr, nil)
-	resp, err := svcFallback.RequestAgentToken(ctx, &dto.RequestAgentTokenReq{
+	rtc.lastOpts = nil
+	svcFailClosed := NewService(nil, nil, rtc, rdbErr, nil)
+	if _, err := svcFailClosed.RequestAgentToken(ctx, &dto.RequestAgentTokenReq{
 		MeetingID: "m_busy",
 		UserID:    "u1",
 		Role:      "transcriber",
+	}); err == nil {
+		t.Fatal("expected RequestAgentToken to fail closed on redis lock error")
+	}
+	if rtc.lastOpts != nil {
+		t.Fatalf("must not call GetAgentJoinToken when distributed lock acquisition fails, got opts=%+v", rtc.lastOpts)
+	}
+}
+
+func TestRequestAgentToken_RevokesPendingOnDoubleClickAndForceTakeover(t *testing.T) {
+	ctx := context.Background()
+	meta := &dto.MeetingMetadata{
+		Detail: &dto.MeetingInfoSetting{
+			Info: &dto.MeetingInfo{
+				SystemGenerated: &dto.SystemGeneratedMeetingInfo{
+					MeetingID:     "m_revoke",
+					CreatorUserID: "host_1",
+				},
+			},
+		},
+	}
+	metaRaw, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meetings := &fakeAgentMeetings{
+		items: map[string]*model.MeetingInfo{
+			"m_revoke": {MeetingID: "m_revoke", CreatorUserID: "host_1", Status: model.MeetingStatusInProgress},
+		},
+	}
+	rtc := &fakeAgentRTC{
+		roomExists: true,
+		room:       &lklivekit.Room{Name: "m_revoke", Sid: "RM_rv", Metadata: string(metaRaw)},
+		participants: []*lklivekit.ParticipantInfo{
+			{Identity: "host_1", State: lklivekit.ParticipantInfo_ACTIVE},
+			{Identity: "guest_1", State: lklivekit.ParticipantInfo_ACTIVE},
+		},
+	}
+	rdb := &stubAgentRedis{kv: make(map[string]string)}
+	svc := NewService(meetings, &fakeAgentUsers{}, rtc, rdb, nil)
+
+	// 1. First claim creates pending agent_1 (not yet joined in LiveKit).
+	first, err := svc.RequestAgentToken(ctx, &dto.RequestAgentTokenReq{
+		MeetingID: "m_revoke",
+		UserID:    "guest_1",
+		Role:      "translator",
 	})
-	if err != nil || resp.LiveKit == nil || resp.LiveKit.Token == "" {
-		t.Fatalf("expected redis fallback success, got resp=%+v err=%v", resp, err)
+	if err != nil {
+		t.Fatalf("first claim failed: %v", err)
+	}
+
+	// 2. Same-userID double-click within 6s revokes pending agent_1 (tolerating ErrRecordNotFound) and issues agent_2.
+	second, err := svc.RequestAgentToken(ctx, &dto.RequestAgentTokenReq{
+		MeetingID: "m_revoke",
+		UserID:    "guest_1",
+		Role:      "translator",
+	})
+	if err != nil {
+		t.Fatalf("same-user double-click failed: %v", err)
+	}
+	if second.ReplacedAgentIdentity != first.AgentIdentity {
+		t.Fatalf("ReplacedAgentIdentity = %q, want %q", second.ReplacedAgentIdentity, first.AgentIdentity)
+	}
+	if len(rtc.kickedIDs) != 1 || rtc.kickedIDs[0] != first.AgentIdentity {
+		t.Fatalf("expected double-click to kick pending %s, got %v", first.AgentIdentity, rtc.kickedIDs)
+	}
+
+	// 3. Host ForceTakeover when BOTH an online agent AND a different pending claim exist revokes BOTH.
+	rtc.kickedIDs = nil
+	rtc.onlineAgents = []OnlineAgentInfo{
+		{Identity: "lk-agent-online-old", OwnerUserID: "guest_1", Role: "translator", State: "listening"},
+	}
+	takeover, err := svc.RequestAgentToken(ctx, &dto.RequestAgentTokenReq{
+		MeetingID:     "m_revoke",
+		UserID:        "host_1",
+		Role:          "transcriber",
+		ForceTakeover: true,
+	})
+	if err != nil {
+		t.Fatalf("host ForceTakeover failed: %v", err)
+	}
+	if takeover.ReplacedAgentIdentity != "lk-agent-online-old" {
+		t.Fatalf("ReplacedAgentIdentity = %q, want lk-agent-online-old", takeover.ReplacedAgentIdentity)
+	}
+	if len(rtc.kickedIDs) != 2 || rtc.kickedIDs[0] != "lk-agent-online-old" || rtc.kickedIDs[1] != second.AgentIdentity {
+		t.Fatalf("expected ForceTakeover to kick both online and pending identities, got %v", rtc.kickedIDs)
+	}
+
+	// 4. Kick failure fails closed without clearing pending claim or minting a replacement token.
+	rtc.kickErr = errors.New("redis admission down")
+	rtc.lastOpts = nil
+	if _, err := svc.RequestAgentToken(ctx, &dto.RequestAgentTokenReq{
+		MeetingID:     "m_revoke",
+		UserID:        "host_1",
+		Role:          "transcriber",
+		ForceTakeover: true,
+	}); err == nil {
+		t.Fatal("expected ForceTakeover to fail closed when KickParticipant fails")
+	}
+	if rtc.lastOpts != nil {
+		t.Fatalf("must not issue replacement token when KickParticipant fails, got opts=%+v", rtc.lastOpts)
+	}
+	if p := svc.getPendingAgentClaim(ctx, "m_revoke"); p == nil || p.Info.Identity != takeover.AgentIdentity {
+		t.Fatalf("expected pending claim preserved on kick failure, got %+v", p)
 	}
 }
 

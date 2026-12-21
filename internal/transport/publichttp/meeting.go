@@ -45,10 +45,11 @@ type AgentService interface {
 
 // MeetingHandler exposes HTTP handlers for all 17 /meeting/* endpoints.
 type MeetingHandler struct {
-	meeting      MeetingService
-	agent        AgentService
-	joinLimiter  *mw.DualBucketLimiter
-	tokenLimiter *mw.DualBucketLimiter
+	meeting       MeetingService
+	agent         AgentService
+	joinLimiter   *mw.DualBucketLimiter
+	tokenLimiter  *mw.DualBucketLimiter
+	createLimiter *mw.DualBucketLimiter
 }
 
 // NewMeetingHandler constructs a MeetingHandler delegating to meeting and agent services.
@@ -66,6 +67,15 @@ func (h *MeetingHandler) WithRateLimiters(joinLimiter, tokenLimiter *mw.DualBuck
 	}
 	h.joinLimiter = joinLimiter
 	h.tokenLimiter = tokenLimiter
+	return h
+}
+
+// WithCreateRateLimiter attaches an optional per-user/per-IP limiter for POST /meeting/create_immediate_meeting.
+func (h *MeetingHandler) WithCreateRateLimiter(limiter *mw.DualBucketLimiter) *MeetingHandler {
+	if h == nil {
+		return nil
+	}
+	h.createLimiter = limiter
 	return h
 }
 
@@ -141,6 +151,15 @@ func (h *MeetingHandler) BookMeeting(c *gin.Context) {
 
 // CreateImmediateMeeting handles POST /meeting/create_immediate_meeting, enforcing X-Meeting-E2EE-Required on creation.
 func (h *MeetingHandler) CreateImmediateMeeting(c *gin.Context) {
+	if h != nil && h.createLimiter != nil {
+		if !h.createLimiter.Allow(RequestContext(c), strings.TrimSpace(OpUserID(c)), c.ClientIP()) {
+			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
+				"errCode": http.StatusTooManyRequests,
+				"errMsg":  "too many create meeting requests, please try again later",
+			})
+			return
+		}
+	}
 	if h == nil || h.meeting == nil {
 		apiresp.GinError(c, errs.ErrInternalServer.WrapMsg("meeting service unavailable"))
 		return

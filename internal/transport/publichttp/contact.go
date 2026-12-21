@@ -5,12 +5,15 @@ package publichttp
 
 import (
 	"context"
+	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 
 	"github.com/a980374208/cohavora-server/internal/dto"
 	"github.com/a980374208/cohavora-server/internal/pkg/apiresp"
 	"github.com/a980374208/cohavora-server/internal/pkg/errs"
+	"github.com/a980374208/cohavora-server/internal/transport/mw"
 )
 
 // ContactService defines the directory, profile, and contact operations consumed by ContactHandler.
@@ -31,12 +34,24 @@ type ContactService interface {
 
 // ContactHandler exposes HTTP handlers for /user/*_profile, /directory/*, and /contact/* routes.
 type ContactHandler struct {
-	svc ContactService
+	svc            ContactService
+	searchLimiter  *mw.DualBucketLimiter
+	requestLimiter *mw.DualBucketLimiter
 }
 
 // NewContactHandler constructs a ContactHandler delegating to svc.
 func NewContactHandler(svc ContactService) *ContactHandler {
 	return &ContactHandler{svc: svc}
+}
+
+// WithRateLimiters attaches optional per-user/per-IP limiters for directory search and contact requests.
+func (h *ContactHandler) WithRateLimiters(searchLimiter, requestLimiter *mw.DualBucketLimiter) *ContactHandler {
+	if h == nil {
+		return nil
+	}
+	h.searchLimiter = searchLimiter
+	h.requestLimiter = requestLimiter
+	return h
 }
 
 // GetUserProfile handles POST /user/get_profile.
@@ -81,6 +96,15 @@ func (h *ContactHandler) UpdateUserProfile(c *gin.Context) {
 
 // SearchDirectory handles POST /directory/search.
 func (h *ContactHandler) SearchDirectory(c *gin.Context) {
+	if h != nil && h.searchLimiter != nil {
+		if !h.searchLimiter.Allow(RequestContext(c), strings.TrimSpace(OpUserID(c)), c.ClientIP()) {
+			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
+				"errCode": http.StatusTooManyRequests,
+				"errMsg":  "too many directory search requests, please try again later",
+			})
+			return
+		}
+	}
 	if h == nil || h.svc == nil {
 		apiresp.GinError(c, errs.ErrInternalServer.WrapMsg("contact service unavailable"))
 		return
@@ -221,6 +245,15 @@ func (h *ContactHandler) ManageContactGroup(c *gin.Context) {
 
 // SendContactRequest handles POST /contact/send_request.
 func (h *ContactHandler) SendContactRequest(c *gin.Context) {
+	if h != nil && h.requestLimiter != nil {
+		if !h.requestLimiter.Allow(RequestContext(c), strings.TrimSpace(OpUserID(c)), c.ClientIP()) {
+			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
+				"errCode": http.StatusTooManyRequests,
+				"errMsg":  "too many contact requests, please try again later",
+			})
+			return
+		}
+	}
 	if h == nil || h.svc == nil {
 		apiresp.GinError(c, errs.ErrInternalServer.WrapMsg("contact service unavailable"))
 		return

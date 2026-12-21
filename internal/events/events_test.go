@@ -59,6 +59,12 @@ func (s *stubEventsRedis) EvalSha(_ context.Context, _ string, keys []string, ar
 		return goredis.NewCmdResult(nil, s.evalErr)
 	}
 	if s.evalReturn != nil {
+		if len(keys) == 2 {
+			if n, ok := s.evalReturn.(int64); ok && n == 1 && s.getData != nil {
+				delete(s.getData, keys[0])
+				s.getData[keys[1]] = "1"
+			}
+		}
 		return goredis.NewCmdResult(s.evalReturn, nil)
 	}
 	return goredis.NewCmdResult(int64(7), nil)

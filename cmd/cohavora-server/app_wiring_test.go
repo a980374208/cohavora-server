@@ -1133,6 +1133,9 @@ func (c *memContactDB) EnsurePersonalContact(context.Context, string, string) (*
 func (c *memContactDB) UpsertRelation(context.Context, *model.ContactRelation) error { return nil }
 func (c *memContactDB) RemoveRelation(context.Context, string, string) error         { return nil }
 func (c *memContactDB) IsBlocked(context.Context, string, string) (bool, error)      { return false, nil }
+func (c *memContactDB) FindUsersBlockingViewer(context.Context, []string, string) (map[string]bool, error) {
+	return map[string]bool{}, nil
+}
 func (c *memContactDB) ListGroups(context.Context, string) ([]*model.ContactGroup, error) {
 	return nil, nil
 }

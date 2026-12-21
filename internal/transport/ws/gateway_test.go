@@ -408,20 +408,20 @@ func TestMultiPlatformCoexistenceAndSameGroupMutualExclusion(t *testing.T) {
 	gw := NewGateway(Options{})
 	win := &clientConn{id: "c_win", userID: "u1", sessionID: "sess_win", platform: "windows", platformGroup: "desktop", token: "t_win", sendCh: make(chan []byte, 4), closeCh: make(chan struct{})}
 	ohos := &clientConn{id: "c_ohos", userID: "u1", sessionID: "sess_ohos", platform: "harmonyos", platformGroup: "mobile", token: "t_ohos", sendCh: make(chan []byte, 4), closeCh: make(chan struct{})}
-	if stale, _ := gw.registerConn(win); len(stale) != 0 {
-		t.Fatalf("unexpected stale: %+v", stale)
+	if stale, _, ok := gw.registerConn(win); !ok || len(stale) != 0 {
+		t.Fatalf("unexpected stale/ok: ok=%v stale=%+v", ok, stale)
 	}
-	if stale, _ := gw.registerConn(ohos); len(stale) != 0 {
-		t.Fatalf("desktop and mobile must coexist: %+v", stale)
+	if stale, _, ok := gw.registerConn(ohos); !ok || len(stale) != 0 {
+		t.Fatalf("desktop and mobile must coexist: ok=%v stale=%+v", ok, stale)
 	}
 	mac := &clientConn{id: "c_mac", userID: "u1", sessionID: "sess_mac", platform: "macos", platformGroup: "desktop", token: "t_mac", sendCh: make(chan []byte, 4), closeCh: make(chan struct{})}
-	if stale, _ := gw.registerConn(mac); len(stale) != 1 || stale[0].id != "c_win" {
-		t.Fatalf("expected macos login to supersede windows conn, got %+v", stale)
+	if stale, _, ok := gw.registerConn(mac); !ok || len(stale) != 1 || stale[0].id != "c_win" {
+		t.Fatalf("expected macos login to supersede windows conn, got ok=%v stale=%+v", ok, stale)
 	}
 	gw.unregisterConn(win)
 	android := &clientConn{id: "c_and", userID: "u1", sessionID: "sess_and", platform: "android", platformGroup: "mobile", token: "t_and", sendCh: make(chan []byte, 4), closeCh: make(chan struct{})}
-	if stale, _ := gw.registerConn(android); len(stale) != 1 || stale[0].id != "c_ohos" {
-		t.Fatalf("expected android login to supersede harmonyos conn, got %+v", stale)
+	if stale, _, ok := gw.registerConn(android); !ok || len(stale) != 1 || stale[0].id != "c_ohos" {
+		t.Fatalf("expected android login to supersede harmonyos conn, got ok=%v stale=%+v", ok, stale)
 	}
 }
 
@@ -554,24 +554,43 @@ func (f *fakePresenceAuthorizer) FilterWatchablePresenceTargets(_ context.Contex
 }
 
 type fakeRecoverableCallFinder struct {
-	mu      sync.Mutex
-	pending map[string]json.RawMessage
+	mu       sync.Mutex
+	pending  map[string]json.RawMessage
+	ackCalls []string
 }
 
 func (f *fakeRecoverableCallFinder) GetActiveIncomingCall(_ context.Context, _ *dto.GetActiveIncomingCallReq) (*dto.GetActiveIncomingCallResp, error) {
 	return &dto.GetActiveIncomingCallResp{}, nil
 }
 
-func (f *fakeRecoverableCallFinder) ConsumePendingAcceptedCall(_ context.Context, userID, sessionID string) (json.RawMessage, error) {
+func (f *fakeRecoverableCallFinder) PeekPendingAcceptedCall(_ context.Context, userID, sessionID string) (json.RawMessage, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	key := userID + ":" + sessionID
-	raw, ok := f.pending[key]
+	raw, ok := f.pending[userID+":"+sessionID]
 	if !ok {
 		return nil, nil
 	}
-	delete(f.pending, key)
 	return raw, nil
+}
+
+func (f *fakeRecoverableCallFinder) AckPendingAcceptedCall(_ context.Context, userID, sessionID, callID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := userID + ":" + sessionID
+	f.ackCalls = append(f.ackCalls, key+":"+callID)
+	raw, ok := f.pending[key]
+	if !ok {
+		return nil
+	}
+	var payload struct {
+		Session struct {
+			CallID string `json:"callID"`
+		} `json:"session"`
+	}
+	if json.Unmarshal(raw, &payload) == nil && payload.Session.CallID == callID {
+		delete(f.pending, key)
+	}
+	return nil
 }
 
 func TestGatewayTargetedRoutingPendingCallRecoveryAndPresenceVisibility(t *testing.T) {
@@ -722,23 +741,196 @@ func TestGatewayTargetedRoutingPendingCallRecoveryAndPresenceVisibility(t *testi
 		t.Fatalf("wrong session must not receive recovered call.accepted, got %s", msg)
 	}
 
-	// Matching caller session reconnects: receives hello_ok then recovered call.accepted.
-	wsMatch, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"/ws/events?sid=sess_caller_1", nil)
-	if err != nil {
-		t.Fatalf("dial matching session failed: %v", err)
+	// Matching caller session reconnects twice before ACK: both receive hello_ok then recovered call.accepted.
+	for attempt := 1; attempt <= 2; attempt++ {
+		wsMatch, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"/ws/events?sid=sess_caller_1", nil)
+		if err != nil {
+			t.Fatalf("attempt %d dial matching session failed: %v", attempt, err)
+		}
+		_, _, err = wsMatch.ReadMessage() // hello_ok
+		if err != nil {
+			wsMatch.Close()
+			t.Fatalf("attempt %d read hello_ok match failed: %v", attempt, err)
+		}
+		_ = wsMatch.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, recRaw, err := wsMatch.ReadMessage()
+		if err != nil {
+			wsMatch.Close()
+			t.Fatalf("attempt %d expected recovered call.accepted frame, got err=%v", attempt, err)
+		}
+		var recEnv events.Envelope
+		if err := json.Unmarshal(recRaw, &recEnv); err != nil || recEnv.Type != events.TypeCallAccepted || !strings.Contains(string(recEnv.Payload), "tok_recovered") {
+			wsMatch.Close()
+			t.Fatalf("attempt %d unexpected recovered frame: err=%v raw=%s", attempt, err, recRaw)
+		}
+		if attempt == 2 {
+			// Empty, whitespace-only, and overlong callIDs must be ignored cleanly without invoking ACK.
+			invalidFrames := []string{
+				`{"type":"call.accepted.ack","callID":""}`,
+				`{"type":"call.accepted.ack","callID":"   "}`,
+				fmt.Sprintf(`{"type":"call.accepted.ack","callID":"%s"}`, strings.Repeat("x", maxAckCallIDLen+1)),
+			}
+			for _, f := range invalidFrames {
+				if err := wsMatch.WriteMessage(websocket.TextMessage, []byte(f)); err != nil {
+					wsMatch.Close()
+					t.Fatalf("write invalid ack frame failed: %v", err)
+				}
+			}
+			// Wrong callID must not delete pending record.
+			if err := wsMatch.WriteMessage(websocket.TextMessage, []byte(`{"type":"call.accepted.ack","callID":"c_wrong"}`)); err != nil {
+				wsMatch.Close()
+				t.Fatalf("write wrong ack frame failed: %v", err)
+			}
+			// Send valid ping/pong as barrier to guarantee server processed preceding frames.
+			if err := wsMatch.WriteMessage(websocket.TextMessage, []byte(`{"type":"ping"}`)); err != nil {
+				wsMatch.Close()
+				t.Fatalf("write barrier ping failed: %v", err)
+			}
+			if _, _, err := wsMatch.ReadMessage(); err != nil {
+				wsMatch.Close()
+				t.Fatalf("read barrier pong failed: %v", err)
+			}
+			finder.mu.Lock()
+			if len(finder.ackCalls) != 1 || finder.ackCalls[0] != "u_alice:sess_caller_1:c_wrong" {
+				finder.mu.Unlock()
+				wsMatch.Close()
+				t.Fatalf("unexpected ackCalls before valid ACK: %+v", finder.ackCalls)
+			}
+			finder.mu.Unlock()
+
+			// Matching ACK stops subsequent redelivery.
+			if err := wsMatch.WriteMessage(websocket.TextMessage, []byte(`{"type":"call.accepted.ack","callID":"c_rec_1"}`)); err != nil {
+				wsMatch.Close()
+				t.Fatalf("write valid ack frame failed: %v", err)
+			}
+			if err := wsMatch.WriteMessage(websocket.TextMessage, []byte(`{"type":"ping"}`)); err != nil {
+				wsMatch.Close()
+				t.Fatalf("write valid ack barrier ping failed: %v", err)
+			}
+			if _, _, err := wsMatch.ReadMessage(); err != nil {
+				wsMatch.Close()
+				t.Fatalf("read valid ack barrier pong failed: %v", err)
+			}
+		}
+		wsMatch.Close()
 	}
-	defer wsMatch.Close()
-	_, _, err = wsMatch.ReadMessage() // hello_ok
+
+	// Reconnect after valid ACK must receive hello_ok only.
+	wsAfterAck, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"/ws/events?sid=sess_caller_1", nil)
 	if err != nil {
-		t.Fatalf("read hello_ok match failed: %v", err)
+		t.Fatalf("dial after ack failed: %v", err)
 	}
-	_ = wsMatch.SetReadDeadline(time.Now().Add(2 * time.Second))
-	_, recRaw, err := wsMatch.ReadMessage()
-	if err != nil {
-		t.Fatalf("expected recovered call.accepted frame, got err=%v", err)
+	defer wsAfterAck.Close()
+	if _, _, err := wsAfterAck.ReadMessage(); err != nil {
+		t.Fatalf("read hello_ok after ack failed: %v", err)
 	}
-	var recEnv events.Envelope
-	if err := json.Unmarshal(recRaw, &recEnv); err != nil || recEnv.Type != events.TypeCallAccepted || !strings.Contains(string(recEnv.Payload), "tok_recovered") {
-		t.Fatalf("unexpected recovered frame: err=%v raw=%s", err, recRaw)
+	_ = wsAfterAck.SetReadDeadline(time.Now().Add(120 * time.Millisecond))
+	if _, msg, rErr := wsAfterAck.ReadMessage(); rErr == nil {
+		t.Fatalf("expected no redelivery after ACK, got %s", msg)
+	}
+}
+
+func TestGatewayHeartbeatEpochCacheMissFallsBackToSessionLiveness(t *testing.T) {
+	lv := &fakeWSLivenessValidator{
+		livenessErr: errs.ErrPasswordChanged.WrapMsg("epoch mismatch"),
+	}
+	gw := &Gateway{
+		rdb: &stubWSRedis{mgetVals: []any{
+			`{"uid":"u1","did":"dev1","plat":"windows","pg":"desktop","status":"active","ep":1,"expMs":4102444800000}`,
+			nil,
+		}},
+		sessions: lv,
+	}
+	conn := &clientConn{id: "c_epoch_miss", userID: "u1", sessionID: "s1", token: "tok1"}
+	if got := gw.checkHeartbeatSession(context.Background(), conn); got != model.RevokeReasonPasswordChanged {
+		t.Fatalf("expected epoch cache miss fallback kick reason password_changed, got %q", got)
+	}
+	if lv.livenessCalls != 1 {
+		t.Fatalf("expected ValidateSessionLiveness called once on epoch miss, got %d", lv.livenessCalls)
+	}
+
+	lv.livenessErr = nil
+	if got := gw.checkHeartbeatSession(context.Background(), conn); got != "" {
+		t.Fatalf("expected valid session self-heal to keep conn alive, got %q", got)
+	}
+}
+
+func TestGatewayEventDrivenWatchPruningAndClosedShutdownGate(t *testing.T) {
+	// 1. Contact relation and org tree events trigger watch pruning.
+	authz := &fakePresenceAuthorizer{allowed: map[string]bool{"u_friend": true, "u_colleague": true}}
+	gw := NewGateway(Options{PresenceAuthorizer: authz})
+	defer gw.Close()
+	cWatch := &clientConn{id: "c_evt", userID: "u_me", sessionID: "s_me", sendCh: make(chan []byte, 8), closeCh: make(chan struct{})}
+	if _, _, ok := gw.registerConn(cWatch); !ok {
+		t.Fatal("registerConn failed")
+	}
+	gw.handlePresenceWatch(cWatch, clientFrame{
+		Type:         "presence.watch",
+		FixedUserIDs: []string{"u_friend", "u_colleague"},
+	})
+	if !cWatch.isWatching("u_friend") || !cWatch.isWatching("u_colleague") {
+		t.Fatal("expected initial watches active")
+	}
+
+	authz.mu.Lock()
+	authz.allowed["u_friend"] = false
+	authz.mu.Unlock()
+	contactRaw, _ := json.Marshal(events.Envelope{Type: events.TypeContactRelationUpdated})
+	gw.deliverToUser("u_me", contactRaw)
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && cWatch.isWatching("u_friend") {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if cWatch.isWatching("u_friend") {
+		t.Fatal("expected contact.relation_updated to prune u_friend")
+	}
+
+	authz.mu.Lock()
+	authz.allowed["u_colleague"] = false
+	authz.mu.Unlock()
+	orgRaw, _ := json.Marshal(events.Envelope{Type: events.TypeOrgTreeUpdated})
+	gw.broadcastRaw(orgRaw)
+
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) && cWatch.isWatching("u_colleague") {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if cWatch.isWatching("u_colleague") {
+		t.Fatal("expected org.tree_updated to prune u_colleague")
+	}
+
+	// 2. Shutdown gate rejects new registrations, HTTP upgrade requests, and outbound writes.
+	gw.Close()
+	gw.Close() // idempotent
+	postCloseConn := &clientConn{id: "c_post", userID: "u_me", sessionID: "s_post", sendCh: make(chan []byte, 4), closeCh: make(chan struct{})}
+	if _, _, ok := gw.registerConn(postCloseConn); ok {
+		t.Fatal("expected registerConn rejected after Close()")
+	}
+	beforeSendLen := len(cWatch.sendCh)
+	gw.broadcastRaw([]byte(`{"type":"org.tree_updated"}`))
+	gw.deliverToUser("u_me", []byte(`{"type":"contact.relation_updated"}`))
+	gw.fanoutPresence(events.PresenceRecord{UserID: "u_me", Status: events.PresenceOnline})
+	if len(cWatch.sendCh) != beforeSendLen {
+		t.Fatalf("unexpected writes delivered after Close(), before=%d after=%d", beforeSendLen, len(cWatch.sendCh))
+	}
+	if len(cWatch.drainPresence()) != 0 {
+		t.Fatal("unexpected presence queued after Close()")
+	}
+
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.GET("/ws/events", func(c *gin.Context) {
+		ctx := reqctx.WithContext(c.Request.Context(), reqctx.RequestContext{
+			UserID: "u_me", SessionID: "s_new",
+		})
+		c.Request = c.Request.WithContext(ctx)
+		gw.HandleEvents(c)
+	})
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/ws/events", nil)
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("HandleEvents after Close() status=%d, want 503", rec.Code)
 	}
 }

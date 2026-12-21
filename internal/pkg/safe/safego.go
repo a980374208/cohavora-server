@@ -9,6 +9,7 @@ import (
 
 	"go.uber.org/zap"
 
+	"github.com/a980374208/cohavora-server/internal/pkg/logger"
 	"github.com/a980374208/cohavora-server/internal/pkg/reqctx"
 )
 
@@ -27,8 +28,8 @@ func Go(ctx context.Context, log *zap.Logger, name string, onPanic func(string),
 					rc := reqctx.FromContext(ctx)
 					fields := []zap.Field{
 						zap.String("goroutine", name),
-						zap.String("panic", fmt.Sprintf("%v", r)),
-						zap.String("stack", string(debug.Stack())),
+						zap.String("panic", logger.RedactText(fmt.Sprintf("%v", r))),
+						zap.String("stack", logger.RedactText(string(debug.Stack()))),
 					}
 					if rc.OperationID != "" {
 						fields = append(fields, zap.String("operationID", rc.OperationID))

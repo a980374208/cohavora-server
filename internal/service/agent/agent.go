@@ -82,6 +82,7 @@ type AgentRTC interface {
 	ListOnlineAgents(ctx context.Context, roomID string) ([]OnlineAgentInfo, error)
 	GetAgentJoinToken(ctx context.Context, opts AgentTokenOptions) (token string, liveURL string, expiresAt int64, err error)
 	RemoveParticipant(ctx context.Context, roomID, userID string) error
+	KickParticipant(ctx context.Context, roomID, identity string) error
 }
 
 type pendingAgentClaim struct {
@@ -170,11 +171,11 @@ func (s *Service) acquireDistributedAgentLock(ctx context.Context, meetingID str
 	token := randomHex(8)
 	ok, err := s.rdb.SetNX(ctx, key, token, agentClaimLockTTL).Result()
 	if err != nil {
-		logger.FromContext(ctx, s.log).Warn("redis agent lock failed; falling back to local lock",
+		logger.FromContext(ctx, s.log).Warn("redis agent lock failed; failing closed",
 			zap.Error(err),
 			zap.String("meetingID", meetingID),
 		)
-		return func() {}, nil
+		return nil, errs.WrapMsg(err, "acquire distributed agent lock failed")
 	}
 	if !ok {
 		return nil, errs.ErrMeetingAgentClaimBusy.WrapMsg("another participant is currently claiming the room agent slot")
@@ -409,6 +410,7 @@ func (s *Service) RequestAgentToken(ctx context.Context, req *dto.RequestAgentTo
 		return resp, errs.WrapMsg(err, "list online agents failed")
 	}
 
+	pending := s.getPendingAgentClaim(ctx, meetingID)
 	var existing *dto.ExistingAgentInfo
 	if len(onlineAgents) > 0 {
 		first := onlineAgents[0]
@@ -420,29 +422,46 @@ func (s *Service) RequestAgentToken(ctx context.Context, req *dto.RequestAgentTo
 			State:          first.State,
 			TargetLanguage: first.TargetLanguage,
 		}
-	} else if pending := s.getPendingAgentClaim(ctx, meetingID); pending != nil && pending.Info.OwnerUserID != userID {
+	} else if pending != nil && pending.Info.OwnerUserID != userID {
 		infoCopy := pending.Info
 		existing = &infoCopy
 	}
 
 	var replacedIdentity string
-	if existing != nil {
-		if !req.ForceTakeover {
-			resp.MeetingID = meetingID
-			resp.Conflict = true
-			resp.ExistingAgent = existing
-			return resp, nil
+	if existing != nil && !req.ForceTakeover {
+		resp.MeetingID = meetingID
+		resp.Conflict = true
+		resp.ExistingAgent = existing
+		return resp, nil
+	}
+
+	if existing != nil || pending != nil {
+		staleIDs := make([]string, 0, len(onlineAgents)+1)
+		seenIDs := make(map[string]struct{}, len(onlineAgents)+1)
+		addStale := func(id string) {
+			id = strings.TrimSpace(id)
+			if id == "" {
+				return
+			}
+			if _, ok := seenIDs[id]; ok {
+				return
+			}
+			seenIDs[id] = struct{}{}
+			staleIDs = append(staleIDs, id)
 		}
 		for _, a := range onlineAgents {
-			if rmErr := s.rtc.RemoveParticipant(ctx, meetingID, a.Identity); rmErr != nil {
-				return resp, errs.WrapMsg(rmErr, "failed to remove existing room agent during takeover")
+			addStale(a.Identity)
+		}
+		if pending != nil {
+			addStale(pending.Info.Identity)
+		}
+		for _, staleID := range staleIDs {
+			if kickErr := s.rtc.KickParticipant(ctx, meetingID, staleID); kickErr != nil && !isNotFoundError(kickErr) {
+				return resp, errs.WrapMsg(kickErr, "failed to revoke existing room agent during takeover")
 			}
 			if replacedIdentity == "" {
-				replacedIdentity = a.Identity
+				replacedIdentity = staleID
 			}
-		}
-		if replacedIdentity == "" {
-			replacedIdentity = existing.Identity
 		}
 		s.clearPendingAgentClaim(ctx, meetingID)
 	}

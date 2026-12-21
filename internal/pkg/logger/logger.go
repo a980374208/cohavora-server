@@ -78,7 +78,7 @@ func NewWithCloser(cfg config.LogConfig) (*zap.Logger, func() error, error) {
 		sinks = append(sinks, zapcore.AddSync(io.Discard))
 	}
 
-	core := zapcore.NewCore(enc, zapcore.NewMultiWriteSyncer(sinks...), level)
+	core := wrapRedactingCore(zapcore.NewCore(enc, zapcore.NewMultiWriteSyncer(sinks...), level))
 	opts := []zap.Option{zap.AddCaller()}
 	if cfg.WithStack {
 		opts = append(opts, zap.AddStacktrace(zapcore.ErrorLevel))

@@ -570,6 +570,7 @@ func (c *Config) Validate(mode string) error {
 		needLiveKit = true
 	case "public", "api":
 		needPublic = true
+		needSignal = true
 		needMongo = true
 		needRedis = true
 		needLiveKit = true

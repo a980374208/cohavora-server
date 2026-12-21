@@ -22,26 +22,30 @@ type WSGatewayHandler interface {
 
 // RouterDeps provides handlers, services, and middleware dependencies for RegisterRoutes.
 type RouterDeps struct {
-	Auth             *mw.AuthMiddleware
-	AuthService      AuthService
-	UserService      UserAccountService
-	ContactService   ContactService
-	CallService      CallService
-	MeetingService   MeetingService
-	AgentService     AgentService
-	WebhookService   WebhookService
-	WSGateway        WSGatewayHandler
-	Redis               goredis.UniversalClient
-	LoginLimiter        *mw.IPRateLimiter
-	LoginAccountLimiter *mw.DualBucketLimiter
-	RefreshLimiter      *mw.DualBucketLimiter
-	PasswordLimiter     *mw.DualBucketLimiter
-	MeetingJoinLimiter  *mw.DualBucketLimiter
-	MeetingTokenLimiter *mw.DualBucketLimiter
-	LiveKitAPIKey       string
-	LiveKitAPISecret string
-	Logger           *zap.Logger
-	ExtraMiddleware  []gin.HandlerFunc
+	Auth                   *mw.AuthMiddleware
+	AuthService            AuthService
+	UserService            UserAccountService
+	ContactService         ContactService
+	CallService            CallService
+	MeetingService         MeetingService
+	AgentService           AgentService
+	WebhookService         WebhookService
+	WSGateway              WSGatewayHandler
+	Redis                  goredis.UniversalClient
+	LoginLimiter           *mw.IPRateLimiter
+	LoginAccountLimiter    *mw.DualBucketLimiter
+	RefreshLimiter         *mw.DualBucketLimiter
+	PasswordLimiter        *mw.DualBucketLimiter
+	CallStartLimiter       *mw.DualBucketLimiter
+	DirectorySearchLimiter *mw.DualBucketLimiter
+	ContactRequestLimiter  *mw.DualBucketLimiter
+	MeetingCreateLimiter   *mw.DualBucketLimiter
+	MeetingJoinLimiter     *mw.DualBucketLimiter
+	MeetingTokenLimiter    *mw.DualBucketLimiter
+	LiveKitAPIKey          string
+	LiveKitAPISecret       string
+	Logger                 *zap.Logger
+	ExtraMiddleware        []gin.HandlerFunc
 }
 
 func unavailableHTTPAuth() gin.HandlerFunc {
@@ -103,7 +107,8 @@ func RegisterRoutes(engine *gin.Engine, deps RouterDeps) {
 	}
 	loginAccountLimiter := deps.LoginAccountLimiter
 	if loginAccountLimiter == nil {
-		loginAccountLimiter = mw.NewDualBucketLimiter(deps.Redis, "login_account", 20, 120, time.Minute)
+		// IP rate limiting is enforced by loginLimiter on /user/login; keep only the per-account bucket here.
+		loginAccountLimiter = mw.NewDualBucketLimiter(deps.Redis, "login_account", 20, 0, time.Minute)
 	}
 	refreshLimiter := deps.RefreshLimiter
 	if refreshLimiter == nil {
@@ -112,6 +117,22 @@ func RegisterRoutes(engine *gin.Engine, deps RouterDeps) {
 	passwordLimiter := deps.PasswordLimiter
 	if passwordLimiter == nil {
 		passwordLimiter = mw.NewDualBucketLimiter(deps.Redis, "password_update", 10, 60, time.Minute)
+	}
+	callStartLimiter := deps.CallStartLimiter
+	if callStartLimiter == nil {
+		callStartLimiter = mw.NewDualBucketLimiter(deps.Redis, "call_start", 20, 120, time.Minute)
+	}
+	directorySearchLimiter := deps.DirectorySearchLimiter
+	if directorySearchLimiter == nil {
+		directorySearchLimiter = mw.NewDualBucketLimiter(deps.Redis, "directory_search", 60, 600, time.Minute)
+	}
+	contactRequestLimiter := deps.ContactRequestLimiter
+	if contactRequestLimiter == nil {
+		contactRequestLimiter = mw.NewDualBucketLimiter(deps.Redis, "contact_send_request", 20, 120, time.Minute)
+	}
+	meetingCreateLimiter := deps.MeetingCreateLimiter
+	if meetingCreateLimiter == nil {
+		meetingCreateLimiter = mw.NewDualBucketLimiter(deps.Redis, "meeting_create", 20, 120, time.Minute)
 	}
 	meetingJoinLimiter := deps.MeetingJoinLimiter
 	if meetingJoinLimiter == nil {
@@ -131,10 +152,13 @@ func RegisterRoutes(engine *gin.Engine, deps RouterDeps) {
 
 	userHandler := NewUserHandler(deps.AuthService, deps.UserService, refreshLimiter).
 		WithRateLimiters(loginAccountLimiter, passwordLimiter)
-	contactHandler := NewContactHandler(deps.ContactService)
-	callHandler := NewCallHandler(deps.CallService)
+	contactHandler := NewContactHandler(deps.ContactService).
+		WithRateLimiters(directorySearchLimiter, contactRequestLimiter)
+	callHandler := NewCallHandler(deps.CallService).
+		WithStartRateLimiter(callStartLimiter)
 	meetingHandler := NewMeetingHandler(deps.MeetingService, deps.AgentService).
-		WithRateLimiters(meetingJoinLimiter, meetingTokenLimiter)
+		WithRateLimiters(meetingJoinLimiter, meetingTokenLimiter).
+		WithCreateRateLimiter(meetingCreateLimiter)
 	webhookHandler := NewLiveKitWebhookHandler(deps.LiveKitAPIKey, deps.LiveKitAPISecret, webhookSvc, deps.Logger)
 
 	// /user group (11 routes)

@@ -52,7 +52,11 @@ services:
     command:
       - sh
       - -c
-      - 'exec redis-server --appendonly yes --requirepass "$$REDIS_PASSWORD"'
+      - |
+        umask 077
+        escaped=$(printf '%s' "$$REDIS_PASSWORD" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
+        printf 'appendonly yes\nrequirepass "%s"\n' "$$escaped" > /tmp/redis.conf
+        exec redis-server /tmp/redis.conf
     environment:
       REDIS_PASSWORD: "${COHAVORA_REDIS_PASSWORD:?COHAVORA_REDIS_PASSWORD is required}"
       TZ: UTC
@@ -85,10 +89,9 @@ services:
       - "0.0.0.0"
       - --redis-host
       - redis:6379
-      - --redis-password
-      - "${COHAVORA_REDIS_PASSWORD:?COHAVORA_REDIS_PASSWORD is required}"
     environment:
       TZ: UTC
+      REDIS_PASSWORD: "${COHAVORA_REDIS_PASSWORD:?COHAVORA_REDIS_PASSWORD is required}"
       LIVEKIT_KEYS: "${COHAVORA_LIVEKIT_API_KEY:?COHAVORA_LIVEKIT_API_KEY is required}: ${COHAVORA_LIVEKIT_API_SECRET:?COHAVORA_LIVEKIT_API_SECRET is required}"
     volumes:
       - ./livekit.prod.yaml:/etc/livekit.yaml:ro

@@ -563,20 +563,24 @@ func TestPublicRouter_Stage2RateLimiting(t *testing.T) {
 
 	engine := gin.New()
 	RegisterRoutes(engine, RouterDeps{
-		Auth:                authMW,
-		AuthService:         authSvc,
-		UserService:         &fakeUserAccountService{},
-		ContactService:      &fakeContactService{},
-		CallService:         &fakeCallService{},
-		MeetingService:      meetingSvc,
-		AgentService:        meetingSvc,
-		WSGateway:           &fakeWSGateway{},
-		LoginLimiter:        mw.NewIPRateLimiter(120, time.Minute),
-		LoginAccountLimiter: mw.NewDualBucketLimiter(nil, "login_account", 2, 10, time.Minute),
-		RefreshLimiter:      mw.NewDualBucketLimiter(nil, "refresh", 10, 60, time.Minute),
-		PasswordLimiter:     mw.NewDualBucketLimiter(nil, "password_update", 2, 10, time.Minute),
-		MeetingJoinLimiter:  mw.NewDualBucketLimiter(nil, "meeting_join", 2, 10, time.Minute),
-		MeetingTokenLimiter: mw.NewDualBucketLimiter(nil, "meeting_token", 2, 10, time.Minute),
+		Auth:                   authMW,
+		AuthService:            authSvc,
+		UserService:            &fakeUserAccountService{},
+		ContactService:         &fakeContactService{},
+		CallService:            &fakeCallService{},
+		MeetingService:         meetingSvc,
+		AgentService:           meetingSvc,
+		WSGateway:              &fakeWSGateway{},
+		LoginLimiter:           mw.NewIPRateLimiter(120, time.Minute),
+		LoginAccountLimiter:    mw.NewDualBucketLimiter(nil, "login_account", 2, 0, time.Minute),
+		RefreshLimiter:         mw.NewDualBucketLimiter(nil, "refresh", 10, 60, time.Minute),
+		PasswordLimiter:        mw.NewDualBucketLimiter(nil, "password_update", 2, 10, time.Minute),
+		CallStartLimiter:       mw.NewDualBucketLimiter(nil, "call_start", 2, 10, time.Minute),
+		DirectorySearchLimiter: mw.NewDualBucketLimiter(nil, "directory_search", 2, 10, time.Minute),
+		ContactRequestLimiter:  mw.NewDualBucketLimiter(nil, "contact_send_request", 2, 10, time.Minute),
+		MeetingCreateLimiter:   mw.NewDualBucketLimiter(nil, "meeting_create", 2, 10, time.Minute),
+		MeetingJoinLimiter:     mw.NewDualBucketLimiter(nil, "meeting_join", 2, 10, time.Minute),
+		MeetingTokenLimiter:    mw.NewDualBucketLimiter(nil, "meeting_token", 2, 10, time.Minute),
 	})
 
 	doPost := func(path, body, tokenHeader, remoteAddr string) *httptest.ResponseRecorder {
@@ -605,12 +609,16 @@ func TestPublicRouter_Stage2RateLimiting(t *testing.T) {
 		t.Fatalf("bob login on same IP must not be blocked by alice account bucket, status = %d", w.Code)
 	}
 
-	// 2. Password update, meeting join, and meeting token endpoints enforce 429 after 2 requests per user.
+	// 2. Password update, call start, directory search, contact request, meeting create/join/token enforce 429 after 2 requests per user.
 	for _, tc := range []struct {
 		path string
 		body string
 	}{
 		{"/user/update_user_password", `{"currentPassword":"old","newPassword":"new"}`},
+		{"/call/start", `{"calleeUserID":"10002","callType":"audio"}`},
+		{"/directory/search", `{"keyword":"alice"}`},
+		{"/contact/send_request", `{"toUserID":"10002","greeting":"hi"}`},
+		{"/meeting/create_immediate_meeting", `{"meetingInfo":{"meetingName":"rl-test"}}`},
 		{"/meeting/join_meeting", `{"meetingID":"123456789"}`},
 		{"/meeting/get_meeting_token", `{"meetingID":"123456789"}`},
 	} {

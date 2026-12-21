@@ -160,10 +160,6 @@ func (s *Service) CreateImmediateMeeting(ctx context.Context, req *dto.CreateImm
 		return nil, errs.ErrArgs.WrapMsg("creatorUserID is required")
 	}
 
-	if err := s.checkUserNotInOtherRoom(ctx, creatorUserID, ""); err != nil {
-		return nil, err
-	}
-
 	var creatorUser *model.User
 	var userMap map[string]*model.User
 	if s.users != nil {
@@ -224,36 +220,45 @@ func (s *Service) CreateImmediateMeeting(ctx context.Context, req *dto.CreateImm
 	}
 
 	var token, liveURL string
-	if err := s.withRoomLock(ctx, meetingID, func() error {
-		if cErr := s.meetings.Create(ctx, []*model.MeetingInfo{info}); cErr != nil {
-			return cErr
+	if err := s.withUserJoinLocks(ctx, []string{creatorUserID}, func(lockCtx context.Context) error {
+		if err := s.checkUserNotInOtherRoom(lockCtx, creatorUserID, ""); err != nil {
+			return err
 		}
-		var rErr error
-		s.clearUserInMeetingIdle(ctx, creatorUserID)
-		_, token, liveURL, rErr = s.rtc.CreateRoomWithGrant(
-			ctx,
-			meetingID,
-			creatorUserID,
-			roomMeta,
-			buildParticipantMetaData(creatorUser),
-			livekit.FullMediaPublishGrant(),
-		)
-		if rErr != nil {
-			_ = s.meetings.Delete(context.WithoutCancel(ctx), meetingID)
-			return rErr
+		if err := s.withRoomLock(lockCtx, meetingID, func() error {
+			if cErr := s.meetings.Create(lockCtx, []*model.MeetingInfo{info}); cErr != nil {
+				return cErr
+			}
+			var rErr error
+			s.clearUserInMeetingIdle(lockCtx, creatorUserID)
+			_, token, liveURL, rErr = s.rtc.CreateRoomWithGrant(
+				lockCtx,
+				meetingID,
+				creatorUserID,
+				roomMeta,
+				buildParticipantMetaData(creatorUser),
+				livekit.FullMediaPublishGrant(),
+			)
+			if rErr != nil {
+				_ = s.meetings.Delete(context.WithoutCancel(lockCtx), meetingID)
+				return rErr
+			}
+			if bErr := s.bindParticipantSessionRequired(lockCtx, meetingID, creatorUserID, reqctx.FromContext(lockCtx).SessionID); bErr != nil {
+				compCtx := context.WithoutCancel(lockCtx)
+				s.clearParticipantSession(compCtx, meetingID, creatorUserID)
+				_ = s.rtc.CloseRoom(compCtx, meetingID)
+				_ = s.meetings.Delete(compCtx, meetingID)
+				return bErr
+			}
+			return nil
+		}); err != nil {
+			return err
 		}
-		if bErr := s.bindParticipantSessionRequired(ctx, meetingID, creatorUserID, reqctx.FromContext(ctx).SessionID); bErr != nil {
-			compCtx := context.WithoutCancel(ctx)
-			_ = s.rtc.CloseRoom(compCtx, meetingID)
-			_ = s.meetings.Delete(compCtx, meetingID)
-			return bErr
-		}
+		s.setUserInMeeting(lockCtx, creatorUserID, meetingID)
 		return nil
 	}); err != nil {
 		return nil, err
 	}
 
-	s.setUserInMeeting(ctx, creatorUserID, meetingID)
 	s.metrics.IncMeetingCreated()
 
 	return &dto.CreateImmediateMeetingResp{
@@ -377,56 +382,64 @@ func (s *Service) CreateDirectCallMeeting(ctx context.Context, req *dto.CreateDi
 		_ = s.meetings.Delete(compCtx, meetingID)
 	}
 
-	if err := s.withRoomLock(ctx, meetingID, func() error {
-		if cErr := s.meetings.Create(ctx, []*model.MeetingInfo{info}); cErr != nil {
-			return cErr
+	if err := s.withUserJoinLocks(ctx, []string{callerID, calleeID}, func(lockCtx context.Context) error {
+		if err := s.checkUsersNotInOtherRoom(lockCtx, []string{callerID, calleeID}, ""); err != nil {
+			return err
 		}
-		var rErr error
-		_, callerToken, callerURL, rErr = s.rtc.CreateRoomWithGrant(
-			ctx,
-			meetingID,
-			callerID,
-			roomMeta,
-			buildParticipantMetaData(callerUser),
-			livekit.FullMediaPublishGrant(),
-		)
-		if rErr != nil {
-			compensate(false)
-			return rErr
-		}
-		var tErr error
-		calleeToken, calleeURL, tErr = s.rtc.GetJoinTokenWithGrant(
-			ctx,
-			meetingID,
-			calleeID,
-			buildParticipantMetaData(calleeUser),
-			livekit.FullMediaPublishGrant(),
-		)
-		if tErr != nil {
-			compensate(true)
-			return tErr
-		}
-		if callerSID != "" {
-			if bErr := s.bindParticipantSessionRequired(ctx, meetingID, callerID, callerSID); bErr != nil {
-				compensate(true)
-				return bErr
+		if err := s.withRoomLock(lockCtx, meetingID, func() error {
+			if cErr := s.meetings.Create(lockCtx, []*model.MeetingInfo{info}); cErr != nil {
+				return cErr
 			}
-		}
-		if calleeSID != "" {
-			if bErr := s.bindParticipantSessionRequired(ctx, meetingID, calleeID, calleeSID); bErr != nil {
-				compensate(true)
-				return bErr
+			var rErr error
+			_, callerToken, callerURL, rErr = s.rtc.CreateRoomWithGrant(
+				lockCtx,
+				meetingID,
+				callerID,
+				roomMeta,
+				buildParticipantMetaData(callerUser),
+				livekit.FullMediaPublishGrant(),
+			)
+			if rErr != nil {
+				compensate(false)
+				return rErr
 			}
+			var tErr error
+			calleeToken, calleeURL, tErr = s.rtc.GetJoinTokenWithGrant(
+				lockCtx,
+				meetingID,
+				calleeID,
+				buildParticipantMetaData(calleeUser),
+				livekit.FullMediaPublishGrant(),
+			)
+			if tErr != nil {
+				compensate(true)
+				return tErr
+			}
+			if callerSID != "" {
+				if bErr := s.bindParticipantSessionRequired(lockCtx, meetingID, callerID, callerSID); bErr != nil {
+					compensate(true)
+					return bErr
+				}
+			}
+			if calleeSID != "" {
+				if bErr := s.bindParticipantSessionRequired(lockCtx, meetingID, calleeID, calleeSID); bErr != nil {
+					compensate(true)
+					return bErr
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
 		}
+		s.clearUserInMeetingIdle(lockCtx, callerID)
+		s.clearUserInMeetingIdle(lockCtx, calleeID)
+		s.setUserInMeeting(lockCtx, callerID, meetingID)
+		s.setUserInMeeting(lockCtx, calleeID, meetingID)
 		return nil
 	}); err != nil {
 		return nil, err
 	}
 
-	s.clearUserInMeetingIdle(ctx, callerID)
-	s.clearUserInMeetingIdle(ctx, calleeID)
-	s.setUserInMeeting(ctx, callerID, meetingID)
-	s.setUserInMeeting(ctx, calleeID, meetingID)
 	s.metrics.IncMeetingCreated()
 
 	return &dto.CreateDirectCallMeetingResp{
@@ -481,10 +494,6 @@ func (s *Service) JoinMeeting(ctx context.Context, req *dto.JoinMeetingReq) (*dt
 		return nil, errs.ErrMeetingPasswordNotMatch.WrapMsg("incorrect meeting password")
 	}
 
-	if err := s.checkUserNotInOtherRoom(ctx, userID, meetingID); err != nil {
-		return nil, err
-	}
-
 	var joinUser *model.User
 	if s.users != nil {
 		joinUser, err = s.lookupSingleUser(ctx, userID)
@@ -495,36 +504,106 @@ func (s *Service) JoinMeeting(ctx context.Context, req *dto.JoinMeetingReq) (*dt
 	participantMeta := buildParticipantMetaData(joinUser)
 
 	var token, liveURL string
-	if err := s.withRoomLock(ctx, meetingID, func() error {
-		curInfo, tErr := s.meetings.TakeWithError(ctx, meetingID)
-		if tErr != nil {
-			return tErr
+	if err := s.withUserJoinLocks(ctx, []string{userID}, func(lockCtx context.Context) error {
+		if err := s.checkUserNotInOtherRoom(lockCtx, userID, meetingID); err != nil {
+			return err
 		}
-		info = curInfo
-		if info.Status == model.MeetingStatusCompleted {
-			return errs.ErrMeetingAlreadyCompleted.WrapMsg("meeting has already completed")
-		}
-		if isDirectCallMeeting(info) && !isDirectCallParticipant(info, userID) {
-			return errs.ErrMeetingAuthCheck.WrapMsg("not authorized to join direct call")
-		}
-		if isRecurringMeeting(info) && (info.ScheduledTime != initialScheduledTime ||
-			info.RepeatTimes != initialRepeatTimes ||
-			(initialStatus == model.MeetingStatusInProgress && info.Status == model.MeetingStatusScheduled)) {
-			return errs.ErrMeetingAlreadyCompleted.WrapMsg("meeting occurrence has already ended")
-		}
-		if info.Password != "" && req.Password != info.Password {
-			return errs.ErrMeetingPasswordNotMatch.WrapMsg("incorrect meeting password")
-		}
-
-		_, roomErr := s.rtc.RoomExists(ctx, meetingID)
-		if roomErr == nil {
-			metaData, err := s.rtc.GetRoomData(ctx, meetingID)
-			if err != nil {
-				return err
+		return s.withRoomLock(lockCtx, meetingID, func() error {
+			curInfo, tErr := s.meetings.TakeWithError(lockCtx, meetingID)
+			if tErr != nil {
+				return tErr
 			}
-			privileged := isCreatorHostOrCoHost(metaData, info, userID)
-			if !isDirectCallMeeting(info) && !privileged {
-				kicked, kErr := s.isParticipantKicked(ctx, meetingID, userID)
+			info = curInfo
+			if info.Status == model.MeetingStatusCompleted {
+				return errs.ErrMeetingAlreadyCompleted.WrapMsg("meeting has already completed")
+			}
+			if isDirectCallMeeting(info) && !isDirectCallParticipant(info, userID) {
+				return errs.ErrMeetingAuthCheck.WrapMsg("not authorized to join direct call")
+			}
+			if isRecurringMeeting(info) && (info.ScheduledTime != initialScheduledTime ||
+				info.RepeatTimes != initialRepeatTimes ||
+				(initialStatus == model.MeetingStatusInProgress && info.Status == model.MeetingStatusScheduled)) {
+				return errs.ErrMeetingAlreadyCompleted.WrapMsg("meeting occurrence has already ended")
+			}
+			if info.Password != "" && req.Password != info.Password {
+				return errs.ErrMeetingPasswordNotMatch.WrapMsg("incorrect meeting password")
+			}
+
+			_, roomErr := s.rtc.RoomExists(lockCtx, meetingID)
+			if roomErr == nil {
+				metaData, err := s.rtc.GetRoomData(lockCtx, meetingID)
+				if err != nil {
+					return err
+				}
+				privileged := isCreatorHostOrCoHost(metaData, info, userID)
+				if !isDirectCallMeeting(info) && !privileged {
+					kicked, kErr := s.isParticipantKicked(lockCtx, meetingID, userID)
+					if kErr != nil {
+						return kErr
+					}
+					if kicked {
+						return errs.ErrMeetingAuthCheck.WrapMsg("participant requires a new invitation")
+					}
+				}
+				boundSID, bReadErr := s.getParticipantSession(lockCtx, meetingID, userID)
+				if bReadErr != nil {
+					return errs.WrapMsg(bReadErr, "verify meeting session binding failed")
+				}
+				ctxSID := strings.TrimSpace(reqctx.FromContext(lockCtx).SessionID)
+				setting := resolveMeetingSetting(metaData, info)
+				if setting != nil && setting.LockMeeting {
+					allowed := privileged
+					if !allowed && boundSID != "" && (ctxSID == "" || ctxSID == boundSID) {
+						allowed = true
+					}
+					if !allowed && (boundSID == "" || ctxSID == "" || ctxSID == boundSID) {
+						inRoom, pErr := isParticipantInRoom(lockCtx, s.rtc, meetingID, userID)
+						if pErr != nil {
+							return pErr
+						}
+						allowed = inRoom
+					}
+					if !allowed {
+						return errs.ErrMeetingAuthCheck.WrapMsg("meeting is locked")
+					}
+				}
+
+				if metaData != nil && findPersonalData(metaData, userID) == nil {
+					camEntry, micEntry := roomEntryDefaults(metaData, info)
+					if upsertPersonalSetting(metaData, userID, nil, nil, camEntry, micEntry) && metaData.Detail != nil {
+						metaData.Detail = sanitizeDetailForRoomMetadata(metaData.Detail)
+						if uErr := s.updateRoomMetadataWithRetry(lockCtx, metaData); uErr != nil && !isNotFoundError(uErr) {
+							return errs.WrapMsg(uErr, "sync participant room metadata failed")
+						}
+					}
+				}
+
+				if isDirectCallMeeting(info) {
+					if err := s.authorizeDirectCallSession(lockCtx, meetingID, userID, true); err != nil {
+						return err
+					}
+				}
+
+				s.clearUserInMeetingIdle(lockCtx, userID)
+				grant := buildParticipantMediaGrant(metaData, info, userID)
+				token, liveURL, err = s.rtc.GetJoinTokenWithGrant(lockCtx, meetingID, userID, participantMeta, grant)
+				if err != nil {
+					return err
+				}
+				if bErr := s.bindParticipantSessionRequired(lockCtx, meetingID, userID, ctxSID); bErr != nil {
+					return bErr
+				}
+				s.setUserInMeeting(lockCtx, userID, meetingID)
+				return nil
+			}
+			if !isNotFoundError(roomErr) {
+				return roomErr
+			}
+			if isDirectCallMeeting(info) {
+				return errs.ErrMeetingAlreadyCompleted.WrapMsg("direct call has already ended")
+			}
+			if !isCreatorHostOrCoHost(nil, info, userID) {
+				kicked, kErr := s.isParticipantKicked(lockCtx, meetingID, userID)
 				if kErr != nil {
 					return kErr
 				}
@@ -532,148 +611,80 @@ func (s *Service) JoinMeeting(ctx context.Context, req *dto.JoinMeetingReq) (*dt
 					return errs.ErrMeetingAuthCheck.WrapMsg("participant requires a new invitation")
 				}
 			}
-			boundSID, bReadErr := s.getParticipantSession(ctx, meetingID, userID)
-			if bReadErr != nil {
-				return errs.WrapMsg(bReadErr, "verify meeting session binding failed")
-			}
-			ctxSID := strings.TrimSpace(reqctx.FromContext(ctx).SessionID)
-			var setting *dto.MeetingSetting
-			if metaData != nil && metaData.Detail != nil && metaData.Detail.Setting != nil {
-				setting = metaData.Detail.Setting
-			} else {
-				setting, _ = parseStoredSetting(info.Setting)
-			}
-			if setting != nil && setting.LockMeeting {
-				allowed := privileged
-				if !allowed && boundSID != "" && (ctxSID == "" || ctxSID == boundSID) {
-					allowed = true
-				}
-				if !allowed && (boundSID == "" || ctxSID == "" || ctxSID == boundSID) {
-					inRoom, pErr := isParticipantInRoom(ctx, s.rtc, meetingID, userID)
-					if pErr != nil {
-						return pErr
-					}
-					allowed = inRoom
-				}
-				if !allowed {
-					return errs.ErrMeetingAuthCheck.WrapMsg("meeting is locked")
-				}
+
+			expectedStatus := info.Status
+			if expectedStatus != model.MeetingStatusScheduled && expectedStatus != model.MeetingStatusInProgress {
+				return errs.ErrMeetingAlreadyCompleted.WrapMsg("meeting is not joinable")
 			}
 
-			if metaData != nil && findPersonalData(metaData, userID) == nil {
-				camEntry, micEntry := roomEntryDefaults(metaData, info)
-				if upsertPersonalSetting(metaData, userID, nil, nil, camEntry, micEntry) && metaData.Detail != nil {
-					metaData.Detail = sanitizeDetailForRoomMetadata(metaData.Detail)
-					if uErr := s.updateRoomMetadataWithRetry(ctx, metaData); uErr != nil && !isNotFoundError(uErr) {
-						return errs.WrapMsg(uErr, "sync participant room metadata failed")
-					}
-				}
-			}
-
-			if isDirectCallMeeting(info) {
-				if err := s.authorizeDirectCallSession(ctx, meetingID, userID, true); err != nil {
-					return err
-				}
-			}
-
-			s.clearUserInMeetingIdle(ctx, userID)
-			grant := buildParticipantMediaGrant(metaData, info, userID)
-			token, liveURL, err = s.rtc.GetJoinTokenWithGrant(ctx, meetingID, userID, participantMeta, grant)
+			setting, err := parseStoredSetting(info.Setting)
 			if err != nil {
 				return err
 			}
-			if bErr := s.bindParticipantSessionRequired(ctx, meetingID, userID, ctxSID); bErr != nil {
-				return bErr
+			earlyAllowed := setting != nil && setting.CanParticipantJoinMeetingEarly
+			if userID != info.CreatorUserID && !earlyAllowed {
+				return errs.ErrMeetingAuthCheck.WrapMsg("meeting has not started yet")
 			}
-			s.setUserInMeeting(ctx, userID, meetingID)
-			return nil
-		}
-		if !isNotFoundError(roomErr) {
-			return roomErr
-		}
-		if isDirectCallMeeting(info) {
-			return errs.ErrMeetingAlreadyCompleted.WrapMsg("direct call has already ended")
-		}
-		if !isCreatorHostOrCoHost(nil, info, userID) {
-			kicked, kErr := s.isParticipantKicked(ctx, meetingID, userID)
-			if kErr != nil {
-				return kErr
+
+			nowSec := time.Now().Unix()
+			startTime := info.StartTime
+			if startTime <= 0 {
+				startTime = nowSec
 			}
-			if kicked {
-				return errs.ErrMeetingAuthCheck.WrapMsg("participant requires a new invitation")
+			infoCopy := *info
+			infoCopy.Status = model.MeetingStatusInProgress
+			infoCopy.StartTime = startTime
+
+			detail, err := s.catalog.BuildMeetingDetailWithMetadata(lockCtx, &infoCopy, nil, nil)
+			if err != nil {
+				return err
 			}
-		}
-
-		expectedStatus := info.Status
-		if expectedStatus != model.MeetingStatusScheduled && expectedStatus != model.MeetingStatusInProgress {
-			return errs.ErrMeetingAlreadyCompleted.WrapMsg("meeting is not joinable")
-		}
-
-		setting, err := parseStoredSetting(info.Setting)
-		if err != nil {
-			return err
-		}
-		earlyAllowed := setting != nil && setting.CanParticipantJoinMeetingEarly
-		if userID != info.CreatorUserID && !earlyAllowed {
-			return errs.ErrMeetingAuthCheck.WrapMsg("meeting has not started yet")
-		}
-
-		nowSec := time.Now().Unix()
-		startTime := info.StartTime
-		if startTime <= 0 {
-			startTime = nowSec
-		}
-		infoCopy := *info
-		infoCopy.Status = model.MeetingStatusInProgress
-		infoCopy.StartTime = startTime
-
-		detail, err := s.catalog.BuildMeetingDetailWithMetadata(ctx, &infoCopy, nil, nil)
-		if err != nil {
-			return err
-		}
-		camEntry, micEntry := roomEntryDefaults(nil, &infoCopy)
-		roomMeta := &dto.MeetingMetadata{
-			Detail: sanitizeDetailForRoomMetadata(detail),
-			PersonalData: []*dto.PersonalData{
-				{
-					UserID: userID,
-					PersonalSetting: &dto.PersonalMeetingSetting{
-						CameraOnEntry:     camEntry,
-						MicrophoneOnEntry: micEntry,
+			camEntry, micEntry := roomEntryDefaults(nil, &infoCopy)
+			roomMeta := &dto.MeetingMetadata{
+				Detail: sanitizeDetailForRoomMetadata(detail),
+				PersonalData: []*dto.PersonalData{
+					{
+						UserID: userID,
+						PersonalSetting: &dto.PersonalMeetingSetting{
+							CameraOnEntry:     camEntry,
+							MicrophoneOnEntry: micEntry,
+						},
 					},
 				},
-			},
-		}
+			}
 
-		s.clearUserInMeetingIdle(ctx, userID)
-		grant := buildParticipantMediaGrant(roomMeta, &infoCopy, userID)
-		_, token, liveURL, err = s.rtc.CreateRoomWithGrant(ctx, meetingID, userID, roomMeta, participantMeta, grant)
-		if err != nil {
-			return err
-		}
-		if bErr := s.bindParticipantSessionRequired(ctx, meetingID, userID, reqctx.FromContext(ctx).SessionID); bErr != nil {
-			_ = s.rtc.CloseRoom(context.WithoutCancel(ctx), meetingID)
-			return bErr
-		}
+			s.clearUserInMeetingIdle(lockCtx, userID)
+			grant := buildParticipantMediaGrant(roomMeta, &infoCopy, userID)
+			_, token, liveURL, err = s.rtc.CreateRoomWithGrant(lockCtx, meetingID, userID, roomMeta, participantMeta, grant)
+			if err != nil {
+				return err
+			}
+			if bErr := s.bindParticipantSessionRequired(lockCtx, meetingID, userID, reqctx.FromContext(lockCtx).SessionID); bErr != nil {
+				compCtx := context.WithoutCancel(lockCtx)
+				s.clearParticipantSession(compCtx, meetingID, userID)
+				_ = s.rtc.CloseRoom(compCtx, meetingID)
+				return bErr
+			}
 
-		updated, err := s.updateMeetingIfStatus(ctx, meetingID, expectedStatus, map[string]any{
-			"status":     model.MeetingStatusInProgress,
-			"start_time": startTime,
+			updated, err := s.updateMeetingIfStatus(lockCtx, meetingID, expectedStatus, map[string]any{
+				"status":     model.MeetingStatusInProgress,
+				"start_time": startTime,
+			})
+			if err != nil {
+				compCtx := context.WithoutCancel(lockCtx)
+				s.clearParticipantSession(compCtx, meetingID, userID)
+				_ = s.rtc.CloseRoom(compCtx, meetingID)
+				return err
+			}
+			if !updated {
+				compCtx := context.WithoutCancel(lockCtx)
+				s.clearParticipantSession(compCtx, meetingID, userID)
+				_ = s.rtc.CloseRoom(compCtx, meetingID)
+				return errs.ErrMeetingAlreadyCompleted.WrapMsg("meeting has already completed")
+			}
+			s.setUserInMeeting(lockCtx, userID, meetingID)
+			return nil
 		})
-		if err != nil {
-			compCtx := context.WithoutCancel(ctx)
-			s.clearParticipantSession(compCtx, meetingID, userID)
-			_ = s.rtc.CloseRoom(compCtx, meetingID)
-			return err
-		}
-		if !updated {
-			compCtx := context.WithoutCancel(ctx)
-			s.clearParticipantSession(compCtx, meetingID, userID)
-			_ = s.rtc.CloseRoom(compCtx, meetingID)
-			return errs.ErrMeetingAlreadyCompleted.WrapMsg("meeting has already completed")
-		}
-		s.setUserInMeeting(ctx, userID, meetingID)
-		return nil
 	}); err != nil {
 		return nil, err
 	}
@@ -721,62 +732,6 @@ func (s *Service) GetMeetingToken(ctx context.Context, req *dto.GetMeetingTokenR
 		return nil, err
 	}
 
-	var metaData *dto.MeetingMetadata
-	if isDirectCallMeeting(info) {
-		if !isDirectCallParticipant(info, userID) {
-			return nil, errs.ErrMeetingAuthCheck.WrapMsg("not authorized to obtain direct call token")
-		}
-		if err := s.authorizeDirectCallSession(ctx, meetingID, userID, true); err != nil {
-			return nil, err
-		}
-	} else {
-		kicked, kErr := s.isParticipantKicked(ctx, meetingID, userID)
-		if kErr != nil {
-			return nil, kErr
-		}
-		if kicked {
-			return nil, errs.ErrMeetingAuthCheck.WrapMsg("participant requires a new invitation")
-		}
-		var metaErr error
-		metaData, _, metaErr = s.loadRoomMetadataIfExists(ctx, meetingID)
-		if metaErr != nil {
-			return nil, metaErr
-		}
-		boundSID, sErr := s.getParticipantSession(ctx, meetingID, userID)
-		if sErr != nil {
-			return nil, errs.WrapMsg(sErr, "verify meeting session binding failed")
-		}
-		ctxSID := strings.TrimSpace(reqctx.FromContext(ctx).SessionID)
-		privileged := isCreatorHostOrCoHost(metaData, info, userID)
-		inRoom, pErr := isParticipantInRoom(ctx, s.rtc, meetingID, userID)
-		if pErr != nil {
-			return nil, pErr
-		}
-
-		if boundSID != "" && ctxSID != "" && ctxSID != boundSID {
-			if !privileged || inRoom {
-				return nil, errs.ErrMeetingAuthCheck.WrapMsg("meeting participant is bound to another session")
-			}
-		}
-
-		authorized := false
-		if boundSID != "" && (ctxSID == "" || ctxSID == boundSID) {
-			authorized = true
-		} else if boundSID == "" && inRoom {
-			authorized = true
-		} else if privileged && !inRoom {
-			authorized = true
-		}
-		if !authorized {
-			return nil, errs.ErrMeetingAuthCheck.WrapMsg("not authorized to obtain meeting token")
-		}
-		if ctxSID != "" && boundSID != ctxSID {
-			if bErr := s.bindParticipantSessionRequired(ctx, meetingID, userID, ctxSID); bErr != nil {
-				return nil, bErr
-			}
-		}
-	}
-
 	var user *model.User
 	if s.users != nil {
 		user, err = s.lookupSingleUser(ctx, userID)
@@ -784,10 +739,121 @@ func (s *Service) GetMeetingToken(ctx context.Context, req *dto.GetMeetingTokenR
 			return nil, err
 		}
 	}
-	grant := buildParticipantMediaGrant(metaData, info, userID)
-	token, liveURL, err := s.rtc.GetJoinTokenWithGrant(ctx, meetingID, userID, buildParticipantMetaData(user), grant)
-	if err != nil {
-		return nil, err
+	inRoom, pErr := isParticipantInRoom(ctx, s.rtc, meetingID, userID)
+	if pErr != nil {
+		return nil, pErr
+	}
+
+	var (
+		metaData *dto.MeetingMetadata
+		token    string
+		liveURL  string
+	)
+	issueToken := func(runCtx context.Context) error {
+		var prevBoundSID string
+		boundChanged := false
+		if isDirectCallMeeting(info) {
+			if !isDirectCallParticipant(info, userID) {
+				return errs.ErrMeetingAuthCheck.WrapMsg("not authorized to obtain direct call token")
+			}
+			prevBoundSID, _ = s.getParticipantSession(runCtx, meetingID, userID)
+			ctxSID := strings.TrimSpace(reqctx.FromContext(runCtx).SessionID)
+			if err := s.authorizeDirectCallSession(runCtx, meetingID, userID, true); err != nil {
+				return err
+			}
+			if ctxSID != "" && prevBoundSID != ctxSID {
+				boundChanged = true
+			}
+		} else {
+			kicked, kErr := s.isParticipantKicked(runCtx, meetingID, userID)
+			if kErr != nil {
+				return kErr
+			}
+			if kicked {
+				return errs.ErrMeetingAuthCheck.WrapMsg("participant requires a new invitation")
+			}
+			var metaErr error
+			metaData, _, metaErr = s.loadRoomMetadataIfExists(runCtx, meetingID)
+			if metaErr != nil {
+				return metaErr
+			}
+			boundSID, sErr := s.getParticipantSession(runCtx, meetingID, userID)
+			if sErr != nil {
+				return errs.WrapMsg(sErr, "verify meeting session binding failed")
+			}
+			prevBoundSID = boundSID
+			ctxSID := strings.TrimSpace(reqctx.FromContext(runCtx).SessionID)
+			privileged := isCreatorHostOrCoHost(metaData, info, userID)
+			curInRoom := inRoom
+			if !curInRoom {
+				var rErr error
+				curInRoom, rErr = isParticipantInRoom(runCtx, s.rtc, meetingID, userID)
+				if rErr != nil {
+					return rErr
+				}
+			}
+
+			if boundSID != "" && ctxSID != "" && ctxSID != boundSID {
+				if !privileged || curInRoom {
+					return errs.ErrMeetingAuthCheck.WrapMsg("meeting participant is bound to another session")
+				}
+			}
+
+			authorized := false
+			if boundSID != "" && (ctxSID == "" || ctxSID == boundSID) {
+				authorized = true
+			} else if boundSID == "" && curInRoom {
+				authorized = true
+			} else if privileged && !curInRoom {
+				authorized = true
+			}
+			if !authorized {
+				return errs.ErrMeetingAuthCheck.WrapMsg("not authorized to obtain meeting token")
+			}
+			if ctxSID != "" && boundSID != ctxSID {
+				if bErr := s.bindParticipantSessionRequired(runCtx, meetingID, userID, ctxSID); bErr != nil {
+					return bErr
+				}
+				boundChanged = true
+			}
+		}
+
+		if !inRoom {
+			if err := s.checkUserNotInOtherRoom(runCtx, userID, meetingID); err != nil {
+				return err
+			}
+			s.clearUserInMeetingIdle(runCtx, userID)
+		}
+		grant := buildParticipantMediaGrant(metaData, info, userID)
+		var tErr error
+		token, liveURL, tErr = s.rtc.GetJoinTokenWithGrant(runCtx, meetingID, userID, buildParticipantMetaData(user), grant)
+		if tErr != nil {
+			if boundChanged {
+				compCtx := context.WithoutCancel(runCtx)
+				if prevBoundSID == "" {
+					s.clearParticipantSession(compCtx, meetingID, userID)
+				} else {
+					s.bindParticipantSession(compCtx, meetingID, userID, prevBoundSID)
+				}
+			}
+			return tErr
+		}
+		if !inRoom {
+			s.setUserInMeeting(runCtx, userID, meetingID)
+		}
+		return nil
+	}
+
+	if inRoom {
+		if err := issueToken(ctx); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := s.withUserJoinLocks(ctx, []string{userID}, func(lockCtx context.Context) error {
+			return issueToken(lockCtx)
+		}); err != nil {
+			return nil, err
+		}
 	}
 
 	return &dto.GetMeetingTokenResp{
@@ -910,6 +976,7 @@ func (s *Service) UpdateMeeting(ctx context.Context, req *dto.UpdateMeetingReq) 
 		notifyTitle     string
 		notifySched     int64
 		notifyOwner     string
+		needPermSync    bool
 	)
 	if err := s.withRoomLock(ctx, meetingID, func() error {
 		info, err := s.meetings.TakeWithError(ctx, meetingID)
@@ -1088,7 +1155,10 @@ func (s *Service) UpdateMeeting(ctx context.Context, req *dto.UpdateMeetingReq) 
 		if updatedMeta != nil {
 			if uncertain, uErr := s.syncUpdatedRoomMetadata(ctx, meetingID, updatedMeta); uErr != nil {
 				if uncertain {
-					s.markMeetingMetaDirty(ctx, meetingID)
+					dirtyCtx, cancel := s.dirtyContext(ctx)
+					s.markMeetingMetaDirty(dirtyCtx, meetingID)
+					s.markMeetingPermDirty(dirtyCtx, meetingID)
+					cancel()
 					logger.FromContext(ctx, s.log).Warn("meeting metadata sync uncertain; keeping DB update and queuing patrol reconciliation",
 						zap.Error(uErr),
 						zap.String("meetingID", meetingID),
@@ -1096,21 +1166,29 @@ func (s *Service) UpdateMeeting(ctx context.Context, req *dto.UpdateMeetingReq) 
 					return errs.WrapMsg(uErr, "sync meeting room metadata uncertain")
 				}
 				if len(rollbackFields) > 0 {
-					if rbErr := s.meetings.Update(context.WithoutCancel(ctx), meetingID, rollbackFields); rbErr != nil {
+					compCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+					if rbErr := s.meetings.Update(compCtx, meetingID, rollbackFields); rbErr != nil {
+						s.markMeetingMetaDirty(compCtx, meetingID)
+						s.markMeetingPermDirty(compCtx, meetingID)
 						logger.FromContext(ctx, s.log).Error("rollback meeting DB fields after metadata sync failure failed",
 							zap.Error(rbErr),
 							zap.String("meetingID", meetingID),
 						)
 					}
+					cancel()
 				}
 				return errs.WrapMsg(uErr, "sync meeting room metadata failed")
 			}
 			s.clearMeetingMetaDirty(ctx, meetingID)
-			s.syncRoomParticipantsMediaPermissions(ctx, meetingID, updatedMeta, &infoCopy, nil)
+			needPermSync = true
 		}
 		return nil
 	}); err != nil {
 		return nil, err
+	}
+
+	if needPermSync {
+		s.syncRoomParticipantsMediaPermissions(ctx, meetingID, nil, nil, nil)
 	}
 
 	for _, uid := range reinvitedKicked {
@@ -1340,11 +1418,17 @@ func (s *Service) LeaveMeeting(ctx context.Context, req *dto.LeaveMeetingReq) (*
 		}
 	}
 
+	boundSID, _ := s.getParticipantSession(ctx, meetingID, userID)
+	ctxSID := strings.TrimSpace(reqctx.FromContext(ctx).SessionID)
+	s.clearPendingAcceptedCall(ctx, userID, ctxSID, meetingID)
+	if boundSID != "" && boundSID != ctxSID {
+		s.clearPendingAcceptedCall(ctx, userID, boundSID, meetingID)
+	}
 	s.clearParticipantSession(ctx, meetingID, userID)
 	if s.invites != nil {
 		_ = s.invites.CancelPendingMeetingInvite(ctx, meetingID, userID)
 	}
-	s.clearUserInMeeting(ctx, userID, meetingID)
+	s.clearUserInMeetingAndMarkIdle(ctx, userID, meetingID)
 
 	if s.admission != nil {
 		if err := s.admission.EvictParticipantSession(ctx, meetingID, userID); err != nil && !isNotFoundError(err) {
@@ -1459,7 +1543,15 @@ func (s *Service) EndMeeting(ctx context.Context, req *dto.EndMeetingReq) (*dto.
 				return err
 			}
 		}
+		ctxSID := strings.TrimSpace(reqctx.FromContext(ctx).SessionID)
 		for uid := range usersToClear {
+			boundSID, _ := s.getParticipantSession(ctx, meetingID, uid)
+			if boundSID != "" {
+				s.clearPendingAcceptedCall(ctx, uid, boundSID, meetingID)
+			}
+			if uid == userID && ctxSID != "" && ctxSID != boundSID {
+				s.clearPendingAcceptedCall(ctx, uid, ctxSID, meetingID)
+			}
 			s.clearUserInMeetingAndMarkIdle(ctx, uid, meetingID)
 			s.clearParticipantSession(ctx, meetingID, uid)
 		}
@@ -1882,7 +1974,7 @@ func (s *Service) RemoveMeetingParticipants(ctx context.Context, req *dto.Remove
 			if s.invites != nil {
 				_ = s.invites.CancelPendingMeetingInvite(ctx, meetingID, uid)
 			}
-			s.clearUserInMeeting(ctx, uid, meetingID)
+			s.clearUserInMeetingAndMarkIdle(ctx, uid, meetingID)
 		}
 
 		if len(removedSet) > 0 && metaData != nil {
@@ -1962,6 +2054,7 @@ func (s *Service) SetMeetingHostInfo(ctx context.Context, req *dto.SetMeetingHos
 		prevCoHosts      []string
 		newCoHosts       []string
 		coHostsUpdated   bool
+		affectedPerms    []string
 	)
 	if err := s.withRoomLock(ctx, meetingID, func() error {
 		info, err := s.meetings.TakeWithError(ctx, meetingID)
@@ -2108,22 +2201,29 @@ func (s *Service) SetMeetingHostInfo(ctx context.Context, req *dto.SetMeetingHos
 
 		metaData.Detail = sanitizeDetailForRoomMetadata(metaData.Detail)
 		if uErr := s.rtc.UpdateMetadata(ctx, metaData); uErr != nil {
+			// SetMeetingHostInfo does not persist host/co-host roles to MongoDB; mark only permDirty (never metaDirty).
+			dirtyCtx, cancel := s.dirtyContext(ctx)
+			s.markMeetingPermDirty(dirtyCtx, meetingID)
+			cancel()
 			return uErr
 		}
 
-		affected := make([]string, 0, 2+len(prevCoHosts)+len(newCoHosts))
+		affectedPerms = make([]string, 0, 2+len(prevCoHosts)+len(newCoHosts))
 		if prevHost != "" {
-			affected = append(affected, prevHost)
+			affectedPerms = append(affectedPerms, prevHost)
 		}
 		if effectiveHost != "" {
-			affected = append(affected, effectiveHost)
+			affectedPerms = append(affectedPerms, effectiveHost)
 		}
-		affected = append(affected, prevCoHosts...)
-		affected = append(affected, newCoHosts...)
-		s.syncRoomParticipantsMediaPermissions(ctx, meetingID, metaData, info, affected)
+		affectedPerms = append(affectedPerms, prevCoHosts...)
+		affectedPerms = append(affectedPerms, newCoHosts...)
 		return nil
 	}); err != nil {
 		return nil, err
+	}
+
+	if len(affectedPerms) > 0 {
+		s.syncRoomParticipantsMediaPermissions(ctx, meetingID, nil, nil, affectedPerms)
 	}
 
 	if transferredHost != "" {
@@ -2192,6 +2292,15 @@ func (s *Service) CleanPreviousMeetings(ctx context.Context, req *dto.CleanPrevi
 		}
 	}
 
+	if s.eventHub != nil {
+		if state, _, stateErr := s.eventHub.GetUserMeetingState(ctx, userID); stateErr == nil && state == events.MeetingPresenceConfirmedIdle {
+			if unbounded {
+				s.clearUserInMeeting(ctx, userID, "")
+			}
+			return nil
+		}
+	}
+
 	if s.rtc != nil {
 		rooms, err := s.rtc.GetAllRooms(ctx)
 		if err != nil {
@@ -2238,7 +2347,7 @@ func (s *Service) CleanPreviousMeetings(ctx context.Context, req *dto.CleanPrevi
 			}
 
 			s.clearParticipantSession(ctx, meetingID, userID)
-			s.clearUserInMeeting(ctx, userID, meetingID)
+			s.clearUserInMeetingAndMarkIdle(ctx, userID, meetingID)
 			if s.invites != nil {
 				_ = s.invites.CancelPendingMeetingInvite(ctx, meetingID, userID)
 			}

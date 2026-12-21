@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -367,6 +368,75 @@ func (m *miniRedis) evalScriptLocked(script string, rest []string) string {
 		}
 		m.setLocked(keys[0], fmt.Sprintf("%d:%s", ts, ev))
 		return ":1\r\n"
+	case strings.Contains(script, "data.session.callID"):
+		raw, ok := m.kv[keys[0]]
+		if !ok {
+			return ":0\r\n"
+		}
+		var data map[string]any
+		if err := json.Unmarshal([]byte(raw), &data); err != nil {
+			return ":0\r\n"
+		}
+		got := ""
+		if sess, ok := data["session"].(map[string]any); ok {
+			got, _ = sess["callID"].(string)
+		}
+		if got == "" {
+			got, _ = data["callID"].(string)
+		}
+		if got != "" && got == argv[0] {
+			m.delLocked(keys[0])
+			return ":1\r\n"
+		}
+		return ":0\r\n"
+	case strings.Contains(script, "data.session.meetingID"):
+		if _, ok := m.kv[keys[0]]; !ok {
+			return ":0\r\n"
+		}
+		if argv[0] == "" {
+			m.delLocked(keys[0])
+			return ":1\r\n"
+		}
+		var data map[string]any
+		if err := json.Unmarshal([]byte(m.kv[keys[0]]), &data); err != nil {
+			return ":0\r\n"
+		}
+		got := ""
+		if sess, ok := data["session"].(map[string]any); ok {
+			got, _ = sess["meetingID"].(string)
+		}
+		if got == "" {
+			if lk, ok := data["liveKit"].(map[string]any); ok {
+				got, _ = lk["meetingID"].(string)
+			}
+		}
+		if got == argv[0] {
+			m.delLocked(keys[0])
+			return ":1\r\n"
+		}
+		return ":0\r\n"
+	case len(keys) == 2 && strings.Contains(script, "redis.call(\"SET\", KEYS[2], \"1\""):
+		cur, ok := m.kv[keys[0]]
+		if !ok {
+			return ":0\r\n"
+		}
+		if argv[0] == "" || cur == argv[0] {
+			m.delLocked(keys[0])
+			m.setLocked(keys[1], "1")
+			return ":1\r\n"
+		}
+		return ":0\r\n"
+	case strings.Contains(script, "PEXPIRE") && len(keys) == 1 && len(argv) >= 2:
+		if cur, ok := m.kv[keys[0]]; ok && cur == argv[0] {
+			return ":1\r\n"
+		}
+		return ":0\r\n"
+	case strings.Contains(script, "redis.call(\"GET\", KEYS[1]) == ARGV[1]") && len(keys) == 1 && len(argv) >= 1:
+		if cur, ok := m.kv[keys[0]]; ok && cur == argv[0] {
+			m.delLocked(keys[0])
+			return ":1\r\n"
+		}
+		return ":0\r\n"
 	case strings.Contains(script, "cur = redis.call(\"GET\", KEYS[1])"):
 		cur, ok := m.kv[keys[0]]
 		if !ok {
@@ -602,9 +672,13 @@ func (f *fakeCallMeetingCreator) CreateDirectCallMeeting(_ context.Context, req 
 }
 
 type fakeCallRTC struct {
+	mu                       sync.Mutex
 	rooms                    []*lklivekit.Room
 	room                     *lklivekit.Room
 	participants             []*lklivekit.ParticipantInfo
+	participantsByRoom       map[string][]*lklivekit.ParticipantInfo
+	getAllRoomsCalls         atomic.Int64
+	getParticipantCalls      atomic.Int64
 	closedRooms              []string
 	joinTokenErr             error
 	getParticipantsErr       error
@@ -614,26 +688,49 @@ type fakeCallRTC struct {
 }
 
 func (f *fakeCallRTC) GetAllRooms(_ context.Context) ([]*lklivekit.Room, error) {
+	f.getAllRoomsCalls.Add(1)
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return f.rooms, nil
 }
 
 func (f *fakeCallRTC) GetRoom(_ context.Context, roomID string) (*lklivekit.Room, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.room != nil && (f.room.Name == "" || f.room.Name == roomID) {
 		return f.room, nil
 	}
 	return nil, errs.ErrRecordNotFound.WrapMsg("room not found")
 }
 
-func (f *fakeCallRTC) ListParticipants(_ context.Context, _ string) ([]*lklivekit.ParticipantInfo, error) {
+func (f *fakeCallRTC) ListParticipants(_ context.Context, roomID string) ([]*lklivekit.ParticipantInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.participantsByRoom != nil {
+		if ps, ok := f.participantsByRoom[roomID]; ok {
+			return ps, nil
+		}
+	}
 	return f.participants, nil
 }
 
-func (f *fakeCallRTC) GetParticipantUserIDs(_ context.Context, _ string) ([]string, error) {
+func (f *fakeCallRTC) GetParticipantUserIDs(_ context.Context, roomID string) ([]string, error) {
+	f.getParticipantCalls.Add(1)
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.getParticipantsErr != nil {
 		return nil, f.getParticipantsErr
 	}
+	list := f.participants
+	if f.participantsByRoom != nil {
+		if ps, ok := f.participantsByRoom[roomID]; ok {
+			list = ps
+		} else {
+			list = nil
+		}
+	}
 	var out []string
-	for _, p := range f.participants {
+	for _, p := range list {
 		out = append(out, p.Identity)
 	}
 	return out, nil
@@ -1427,16 +1524,29 @@ func TestDirectCallTargetedDeliveryPendingRecoveryAndIsolation(t *testing.T) {
 		t.Fatalf("missing expected routed events: aliceAccepted=%v aliceHandled=%v bobHandled=%v", sawAliceAccepted, sawAliceHandled, sawBobHandled)
 	}
 
-	// 3. Pending accepted call recovery: wrong session gets nil; matching session gets payload once.
-	if rawOther, err := svc.ConsumePendingAcceptedCall(context.Background(), "u_alice", "sess_alice_other"); err != nil || len(rawOther) != 0 {
-		t.Fatalf("wrong session must not consume pending call.accepted, got raw=%s err=%v", string(rawOther), err)
+	// 3. Pending accepted call recovery: wrong session gets nil; Peek does not delete;
+	// Ack CAS mismatch preserves entry; Ack CAS match deletes entry.
+	if rawOther, err := svc.PeekPendingAcceptedCall(context.Background(), "u_alice", "sess_alice_other"); err != nil || len(rawOther) != 0 {
+		t.Fatalf("wrong session must not peek pending call.accepted, got raw=%s err=%v", string(rawOther), err)
 	}
-	rawFirst, err := svc.ConsumePendingAcceptedCall(context.Background(), "u_alice", "sess_alice_1")
+	rawFirst, err := svc.PeekPendingAcceptedCall(context.Background(), "u_alice", "sess_alice_1")
 	if err != nil || len(rawFirst) == 0 || !strings.Contains(string(rawFirst), "tok_caller_u_alice") {
-		t.Fatalf("matching caller session failed to recover pending call.accepted: raw=%s err=%v", string(rawFirst), err)
+		t.Fatalf("matching caller session failed to peek pending call.accepted: raw=%s err=%v", string(rawFirst), err)
 	}
-	if rawSecond, err := svc.ConsumePendingAcceptedCall(context.Background(), "u_alice", "sess_alice_1"); err != nil || len(rawSecond) != 0 {
-		t.Fatalf("pending call.accepted must be one-shot, got second=%s err=%v", string(rawSecond), err)
+	// Mismatched callID Ack must preserve the pending entry.
+	if err := svc.AckPendingAcceptedCall(context.Background(), "u_alice", "sess_alice_1", "call_wrong"); err != nil {
+		t.Fatalf("mismatched AckPendingAcceptedCall returned error: %v", err)
+	}
+	rawStill, err := svc.PeekPendingAcceptedCall(context.Background(), "u_alice", "sess_alice_1")
+	if err != nil || len(rawStill) == 0 {
+		t.Fatalf("mismatched Ack must not delete pending call.accepted, got raw=%s err=%v", string(rawStill), err)
+	}
+	// Matching callID Ack removes the pending entry atomically.
+	if err := svc.AckPendingAcceptedCall(context.Background(), "u_alice", "sess_alice_1", startResp.Session.CallID); err != nil {
+		t.Fatalf("matching AckPendingAcceptedCall failed: %v", err)
+	}
+	if rawSecond, err := svc.PeekPendingAcceptedCall(context.Background(), "u_alice", "sess_alice_1"); err != nil || len(rawSecond) != 0 {
+		t.Fatalf("pending call.accepted must be cleared after matching Ack, got second=%s err=%v", string(rawSecond), err)
 	}
 
 	// 4. Direct call meeting cannot be invited into via StartCall(meeting_invite) or SetMeetingInvitees, and is hidden from GetMeetingInviteesBatch.
@@ -1622,4 +1732,159 @@ func TestStage4AcceptCallMeetingInviteEnforcesRoomMediaPublishGrant(t *testing.T
 		t.Fatalf("invited attendee grant = (pub=%v, data=%v, srcs=%v), want (true, true, [MICROPHONE])", canPub, canData, srcs)
 	}
 	_ = mr
+}
+
+func TestColdCacheMergedRoomScanAndIdleCaching(t *testing.T) {
+	_, rdb := startMiniRedis(t)
+	hub := events.NewHub(rdb)
+	rtc := &fakeCallRTC{
+		rooms: []*lklivekit.Room{
+			{Name: "r_1"},
+			{Name: "r_2"},
+			{Name: "r_3"},
+			{Name: "r_4"},
+		},
+		participantsByRoom: map[string][]*lklivekit.ParticipantInfo{
+			"r_1": {{Identity: "u_other_1"}},
+			"r_2": {{Identity: "u_other_2"}},
+			"r_3": {{Identity: "u_other_3"}},
+			"r_4": {{Identity: "u_other_4"}},
+		},
+	}
+	svc := NewService(Options{
+		Redis:    rdb,
+		EventHub: hub,
+		RTC:      rtc,
+		Users: &fakeCallUsers{users: map[string]*model.User{
+			"u_alice": {UserID: "u_alice", Nickname: "Alice"},
+			"u_bob":   {UserID: "u_bob", Nickname: "Bob"},
+		}},
+	})
+	defer svc.Close()
+
+	ctx := reqctx.WithContext(context.Background(), reqctx.RequestContext{UserID: "u_alice"})
+	resp, err := svc.StartCall(ctx, &dto.StartCallReq{
+		CallerUserID: "u_alice",
+		CalleeUserID: "u_bob",
+		Mode:         dto.CallModeDirect,
+	})
+	if err != nil {
+		t.Fatalf("StartCall failed: %v", err)
+	}
+	if got := rtc.getAllRoomsCalls.Load(); got != 1 {
+		t.Fatalf("cold-cache direct StartCall GetAllRooms calls = %d, want 1", got)
+	}
+	if _, err := svc.CancelCall(ctx, &dto.CancelCallReq{CallID: resp.Session.CallID, CallerUserID: "u_alice"}); err != nil {
+		t.Fatalf("CancelCall failed: %v", err)
+	}
+	// Both users should now be ConfirmedIdle -> second StartCall performs 0 GetAllRooms calls.
+	if _, err := svc.StartCall(ctx, &dto.StartCallReq{
+		CallerUserID: "u_alice",
+		CalleeUserID: "u_bob",
+		Mode:         dto.CallModeDirect,
+	}); err != nil {
+		t.Fatalf("second StartCall failed: %v", err)
+	}
+	if got := rtc.getAllRoomsCalls.Load(); got != 1 {
+		t.Fatalf("warm idle StartCall triggered extra GetAllRooms: got %d, want 1", got)
+	}
+}
+
+func TestPendingAcceptedCallPeekAckCASAndStaleCleanup(t *testing.T) {
+	ctx := context.Background()
+
+	runCase := func(t *testing.T, withRedis bool) {
+		t.Helper()
+		var rdb goredis.UniversalClient
+		if withRedis {
+			_, rdb = startMiniRedis(t)
+		}
+		meetings := &fakeCallMeetings{meetings: map[string]*model.MeetingInfo{
+			"m_live": {MeetingID: "m_live", Status: model.MeetingStatusInProgress},
+			"m_done": {MeetingID: "m_done", Status: model.MeetingStatusCompleted},
+		}}
+		svc := NewService(Options{Redis: rdb, Meetings: meetings})
+		defer svc.Close()
+
+		payload := map[string]any{
+			"session": map[string]any{"callID": "call_123", "meetingID": "m_live"},
+			"liveKit": map[string]any{"meetingID": "m_live", "token": "tok_1"},
+		}
+		svc.storePendingAcceptedCall(ctx, "u_a", "sess_1", payload)
+
+		// Peek twice leaves key intact.
+		if raw, err := svc.PeekPendingAcceptedCall(ctx, "u_a", "sess_1"); err != nil || len(raw) == 0 {
+			t.Fatalf("Peek #1 failed: raw=%s err=%v", string(raw), err)
+		}
+		if raw, err := svc.PeekPendingAcceptedCall(ctx, "u_a", "sess_1"); err != nil || len(raw) == 0 {
+			t.Fatalf("Peek #2 must still return entry: raw=%s err=%v", string(raw), err)
+		}
+		// Mismatched Ack preserves entry.
+		if err := svc.AckPendingAcceptedCall(ctx, "u_a", "sess_1", "call_other"); err != nil {
+			t.Fatalf("Ack mismatch err: %v", err)
+		}
+		if raw, err := svc.PeekPendingAcceptedCall(ctx, "u_a", "sess_1"); err != nil || len(raw) == 0 {
+			t.Fatalf("mismatched Ack deleted entry: raw=%s err=%v", string(raw), err)
+		}
+		// Clear for another meeting preserves entry.
+		if err := svc.ClearPendingAcceptedCallForMeeting(ctx, "u_a", "sess_1", "m_other"); err != nil {
+			t.Fatalf("Clear wrong meeting err: %v", err)
+		}
+		if raw, err := svc.PeekPendingAcceptedCall(ctx, "u_a", "sess_1"); err != nil || len(raw) == 0 {
+			t.Fatalf("Clear wrong meeting deleted entry: raw=%s err=%v", string(raw), err)
+		}
+		// Matching Ack deletes entry.
+		if err := svc.AckPendingAcceptedCall(ctx, "u_a", "sess_1", "call_123"); err != nil {
+			t.Fatalf("Ack match err: %v", err)
+		}
+		if raw, err := svc.PeekPendingAcceptedCall(ctx, "u_a", "sess_1"); err != nil || len(raw) != 0 {
+			t.Fatalf("expected entry deleted after matching Ack, got raw=%s err=%v", string(raw), err)
+		}
+
+		// Completed meeting entry is auto-deleted by Peek and returns nil.
+		svc.storePendingAcceptedCall(ctx, "u_a", "sess_2", map[string]any{
+			"session": map[string]any{"callID": "call_old", "meetingID": "m_done"},
+		})
+		if raw, err := svc.PeekPendingAcceptedCall(ctx, "u_a", "sess_2"); err != nil || len(raw) != 0 {
+			t.Fatalf("expected completed meeting pending entry cleaned, got raw=%s err=%v", string(raw), err)
+		}
+		meetings.meetings["m_done"].Status = model.MeetingStatusInProgress
+		if raw, err := svc.PeekPendingAcceptedCall(ctx, "u_a", "sess_2"); err != nil || len(raw) != 0 {
+			t.Fatalf("expected stale entry deleted from store, got raw=%s err=%v", string(raw), err)
+		}
+		// ClearPendingAcceptedCallForMeeting removes matching meeting entry.
+		svc.storePendingAcceptedCall(ctx, "u_a", "sess_3", map[string]any{
+			"session": map[string]any{"callID": "call_live", "meetingID": "m_live"},
+		})
+		if err := svc.ClearPendingAcceptedCallForMeeting(ctx, "u_a", "sess_3", "m_live"); err != nil {
+			t.Fatalf("Clear matching meeting err: %v", err)
+		}
+		if raw, err := svc.PeekPendingAcceptedCall(ctx, "u_a", "sess_3"); err != nil || len(raw) != 0 {
+			t.Fatalf("expected matching meeting pending entry cleared, got raw=%s err=%v", string(raw), err)
+		}
+	}
+
+	t.Run("Redis", func(t *testing.T) { runCase(t, true) })
+	t.Run("InMemory", func(t *testing.T) { runCase(t, false) })
+}
+
+func TestWebhookParticipantLeftUsesAtomicIdleMarker(t *testing.T) {
+	_, rdb := startMiniRedis(t)
+	ctx := context.Background()
+	hub := events.NewHub(rdb)
+	svc := NewService(Options{Redis: rdb, EventHub: hub})
+	defer svc.Close()
+
+	if err := hub.SetUserInMeeting(ctx, "u_1", "r_atomic"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.HandleLiveKitWebhookEvent(ctx, &dto.LiveKitWebhookEventReq{
+		EventID: "evt_left_1", CreatedAt: 200, Event: "participant_left", RoomName: "r_atomic", ParticipantIdentity: "u_1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	state, roomID, err := hub.GetUserMeetingState(ctx, "u_1")
+	if err != nil || state != events.MeetingPresenceConfirmedIdle || roomID != "" {
+		t.Fatalf("after participant_left state = (%v, %q, %v), want ConfirmedIdle", state, roomID, err)
+	}
 }

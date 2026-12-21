@@ -119,6 +119,13 @@ func (a *agentRTCAdapter) RemoveParticipant(ctx context.Context, roomID, userID 
 	return a.rtc.RemoveParticipant(ctx, roomID, userID)
 }
 
+func (a *agentRTCAdapter) KickParticipant(ctx context.Context, roomID, identity string) error {
+	if revocable, ok := a.rtc.(livekit.RevocableAdmission); ok {
+		return revocable.KickParticipant(ctx, roomID, identity)
+	}
+	return a.rtc.RemoveParticipant(ctx, roomID, identity)
+}
+
 type pushTokenStoreAdapter struct {
 	db repo.PushTokenDB
 }

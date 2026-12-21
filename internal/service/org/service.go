@@ -49,6 +49,7 @@ type OrgJournalStore interface {
 // Service defines the organization management service API.
 type Service interface {
 	ResumeOrgWrite(ctx context.Context) (applied bool, treeVersion int64, err error)
+	WithOrgWriteLockAndResume(ctx context.Context, fn func(context.Context) error) error
 	GetOrgSnapshot(ctx context.Context) (*OrgSnapshotResp, error)
 	ApplyOrgSnapshot(ctx context.Context, operatorUserID, operatorAccount string, req *ApplyOrgSnapshotReq) (*ApplyOrgSnapshotResp, error)
 	CommitOrgChanges(ctx context.Context, operatorUserID, operatorAccount string, req *CommitOrgChangesReq) (*CommitOrgChangesResp, error)
@@ -134,6 +135,21 @@ func (s *service) withOrgWriteLock(ctx context.Context, fn func() error) error {
 		defer release()
 	}
 	return fn()
+}
+
+func (s *service) WithOrgWriteLockAndResume(ctx context.Context, fn func(context.Context) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return s.withOrgWriteLock(ctx, func() error {
+		if err := s.finishPendingOrgWrite(ctx); err != nil {
+			return err
+		}
+		if fn == nil {
+			return nil
+		}
+		return fn(ctx)
+	})
 }
 
 func (s *service) ResumeOrgWrite(ctx context.Context) (bool, int64, error) {

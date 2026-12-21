@@ -579,6 +579,9 @@ func (s *stubContactDB) EnsurePersonalContact(_ context.Context, _, _ string) (*
 }
 func (s *stubContactDB) RemoveRelation(_ context.Context, _, _ string) error    { return nil }
 func (s *stubContactDB) IsBlocked(_ context.Context, _, _ string) (bool, error) { return false, nil }
+func (s *stubContactDB) FindUsersBlockingViewer(_ context.Context, _ []string, _ string) (map[string]bool, error) {
+	return map[string]bool{}, nil
+}
 func (s *stubContactDB) ListGroups(_ context.Context, _ string) ([]*model.ContactGroup, error) {
 	return nil, nil
 }

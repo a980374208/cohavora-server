@@ -4,9 +4,11 @@
 package logger
 
 import (
+	"fmt"
 	"regexp"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 )
 
 var (
@@ -42,4 +44,108 @@ func SafeError(err error) zap.Field {
 		return zap.Skip()
 	}
 	return zap.String("error", RedactText(err.Error()))
+}
+
+func isDiagnosticFieldKey(key string) bool {
+	switch key {
+	case "error", "err", "panic", "stack", "stacktrace":
+		return true
+	default:
+		return false
+	}
+}
+
+func redactField(f zapcore.Field) (zapcore.Field, bool) {
+	switch f.Type {
+	case zapcore.ErrorType:
+		err, ok := f.Interface.(error)
+		if !ok || err == nil {
+			return f, false
+		}
+		// Convert to StringType so zapcore does not also emit an unredacted errorVerbose field.
+		return zapcore.Field{
+			Key:    f.Key,
+			Type:   zapcore.StringType,
+			String: RedactText(err.Error()),
+		}, true
+	case zapcore.StringType:
+		if !isDiagnosticFieldKey(f.Key) || f.String == "" {
+			return f, false
+		}
+		redacted := RedactText(f.String)
+		if redacted == f.String {
+			return f, false
+		}
+		f.String = redacted
+		return f, true
+	case zapcore.StringerType:
+		if !isDiagnosticFieldKey(f.Key) {
+			return f, false
+		}
+		s, ok := f.Interface.(fmt.Stringer)
+		if !ok || s == nil {
+			return f, false
+		}
+		raw := s.String()
+		redacted := RedactText(raw)
+		if redacted == raw {
+			return f, false
+		}
+		return zapcore.Field{
+			Key:    f.Key,
+			Type:   zapcore.StringType,
+			String: redacted,
+		}, true
+	default:
+		return f, false
+	}
+}
+
+func redactFields(fields []zapcore.Field) []zapcore.Field {
+	if len(fields) == 0 {
+		return fields
+	}
+	var copied []zapcore.Field
+	for i, f := range fields {
+		if rf, changed := redactField(f); changed {
+			if copied == nil {
+				copied = make([]zapcore.Field, len(fields))
+				copy(copied, fields)
+			}
+			copied[i] = rf
+		}
+	}
+	if copied != nil {
+		return copied
+	}
+	return fields
+}
+
+type redactingCore struct {
+	zapcore.Core
+}
+
+func wrapRedactingCore(base zapcore.Core) zapcore.Core {
+	if base == nil {
+		return nil
+	}
+	return &redactingCore{Core: base}
+}
+
+func (c *redactingCore) With(fields []zapcore.Field) zapcore.Core {
+	return &redactingCore{Core: c.Core.With(redactFields(fields))}
+}
+
+func (c *redactingCore) Check(ent zapcore.Entry, ce *zapcore.CheckedEntry) *zapcore.CheckedEntry {
+	if c.Enabled(ent.Level) {
+		return ce.AddCore(ent, c)
+	}
+	return ce
+}
+
+func (c *redactingCore) Write(ent zapcore.Entry, fields []zapcore.Field) error {
+	if ent.Stack != "" {
+		ent.Stack = RedactText(ent.Stack)
+	}
+	return c.Core.Write(ent, redactFields(fields))
 }

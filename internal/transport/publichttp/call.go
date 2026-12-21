@@ -5,12 +5,15 @@ package publichttp
 
 import (
 	"context"
+	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 
 	"github.com/a980374208/cohavora-server/internal/dto"
 	"github.com/a980374208/cohavora-server/internal/pkg/apiresp"
 	"github.com/a980374208/cohavora-server/internal/pkg/errs"
+	"github.com/a980374208/cohavora-server/internal/transport/mw"
 )
 
 // CallService defines the call signaling and push registration operations consumed by CallHandler.
@@ -26,7 +29,8 @@ type CallService interface {
 
 // CallHandler exposes HTTP handlers for /call/* and push token registration routes.
 type CallHandler struct {
-	svc CallService
+	svc          CallService
+	startLimiter *mw.DualBucketLimiter
 }
 
 // NewCallHandler constructs a CallHandler delegating to svc.
@@ -34,8 +38,26 @@ func NewCallHandler(svc CallService) *CallHandler {
 	return &CallHandler{svc: svc}
 }
 
+// WithStartRateLimiter attaches an optional per-user/per-IP limiter for POST /call/start.
+func (h *CallHandler) WithStartRateLimiter(limiter *mw.DualBucketLimiter) *CallHandler {
+	if h == nil {
+		return nil
+	}
+	h.startLimiter = limiter
+	return h
+}
+
 // StartCall handles POST /call/start.
 func (h *CallHandler) StartCall(c *gin.Context) {
+	if h != nil && h.startLimiter != nil {
+		if !h.startLimiter.Allow(RequestContext(c), strings.TrimSpace(OpUserID(c)), c.ClientIP()) {
+			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
+				"errCode": http.StatusTooManyRequests,
+				"errMsg":  "too many call start requests, please try again later",
+			})
+			return
+		}
+	}
 	if h == nil || h.svc == nil {
 		apiresp.GinError(c, errs.ErrInternalServer.WrapMsg("call service unavailable"))
 		return

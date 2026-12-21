@@ -308,8 +308,7 @@ func (s *Service) reconcileInProgressMeetings(ctx context.Context, now time.Time
 		}
 		if s.isMeetingMetaDirty(ctx, meetingID) {
 			s.reconcileDirtyRoomMetadata(ctx, meetingID)
-		}
-		if s.isMeetingPermDirty(ctx, meetingID) {
+		} else if s.isMeetingPermDirty(ctx, meetingID) {
 			s.reconcileDirtyRoomPermissions(ctx, meetingID)
 		}
 		if m.MeetingType == model.MeetingTypeDirectCall {
@@ -323,6 +322,7 @@ func (s *Service) reconcileDirtyRoomMetadata(ctx context.Context, meetingID stri
 	if s == nil || s.rtc == nil || meetingID == "" {
 		return
 	}
+	needPermSync := false
 	if lErr := s.withRoomLock(ctx, meetingID, func() error {
 		if !s.isMeetingMetaDirty(ctx, meetingID) {
 			return nil
@@ -331,12 +331,14 @@ func (s *Service) reconcileDirtyRoomMetadata(ctx context.Context, meetingID stri
 		if tErr != nil {
 			if isNotFoundError(tErr) {
 				s.clearMeetingMetaDirty(ctx, meetingID)
+				s.clearMeetingPermDirty(ctx, meetingID)
 				return nil
 			}
 			return tErr
 		}
 		if cur == nil || cur.Status != model.MeetingStatusInProgress {
 			s.clearMeetingMetaDirty(ctx, meetingID)
+			s.clearMeetingPermDirty(ctx, meetingID)
 			return nil
 		}
 		readCtx, readCancel := context.WithTimeout(ctx, patrolRoomRPCTimeout)
@@ -345,6 +347,7 @@ func (s *Service) reconcileDirtyRoomMetadata(ctx context.Context, meetingID stri
 		if rErr != nil {
 			if isNotFoundError(rErr) {
 				s.clearMeetingMetaDirty(ctx, meetingID)
+				s.clearMeetingPermDirty(ctx, meetingID)
 				return nil
 			}
 			logger.FromContext(ctx, s.log).Warn("patrol metadata reconcile read failed; retaining dirty marker",
@@ -369,27 +372,41 @@ func (s *Service) reconcileDirtyRoomMetadata(ctx context.Context, meetingID stri
 			Detail:       sanitizeDetailForRoomMetadata(detail),
 			PersonalData: personal,
 		}
-		if remote != nil && meetingDetailsEqual(remote.Detail, targetMeta.Detail) {
-			s.clearMeetingMetaDirty(ctx, meetingID)
-			return nil
+		if remote == nil || !meetingDetailsEqual(remote.Detail, targetMeta.Detail) {
+			updCtx, updCancel := context.WithTimeout(ctx, patrolRoomRPCTimeout)
+			uErr := s.rtc.UpdateMetadata(updCtx, targetMeta)
+			updCancel()
+			if uErr != nil {
+				if isNotFoundError(uErr) {
+					s.clearMeetingMetaDirty(ctx, meetingID)
+					s.clearMeetingPermDirty(ctx, meetingID)
+					return nil
+				}
+				logger.FromContext(ctx, s.log).Warn("patrol metadata reconcile update failed; retaining dirty marker",
+					zap.Error(uErr),
+					zap.String("meetingID", meetingID),
+				)
+				return nil
+			}
 		}
-		updCtx, updCancel := context.WithTimeout(ctx, patrolRoomRPCTimeout)
-		uErr := s.rtc.UpdateMetadata(updCtx, targetMeta)
-		updCancel()
-		if uErr == nil || isNotFoundError(uErr) {
-			s.clearMeetingMetaDirty(ctx, meetingID)
-			return nil
-		}
-		logger.FromContext(ctx, s.log).Warn("patrol metadata reconcile update failed; retaining dirty marker",
-			zap.Error(uErr),
-			zap.String("meetingID", meetingID),
-		)
+		needPermSync = true
 		return nil
 	}); lErr != nil {
 		logger.FromContext(ctx, s.log).Warn("patrol metadata reconcile lock or DB read failed",
 			zap.Error(lErr),
 			zap.String("meetingID", meetingID),
 		)
+		return
+	}
+
+	if !needPermSync {
+		return
+	}
+	syncCtx, syncCancel := context.WithTimeout(ctx, patrolRoomRPCTimeout)
+	permsOK := s.syncRoomParticipantsMediaPermissions(syncCtx, meetingID, nil, nil, nil)
+	syncCancel()
+	if permsOK {
+		s.clearMeetingMetaDirty(ctx, meetingID)
 	}
 }
 
@@ -397,46 +414,12 @@ func (s *Service) reconcileDirtyRoomPermissions(ctx context.Context, meetingID s
 	if s == nil || s.rtc == nil || meetingID == "" {
 		return
 	}
-	if lErr := s.withRoomLock(ctx, meetingID, func() error {
-		if !s.isMeetingPermDirty(ctx, meetingID) {
-			return nil
-		}
-		cur, tErr := s.meetings.TakeWithError(ctx, meetingID)
-		if tErr != nil {
-			if isNotFoundError(tErr) {
-				s.clearMeetingPermDirty(ctx, meetingID)
-				return nil
-			}
-			return tErr
-		}
-		if cur == nil || cur.Status != model.MeetingStatusInProgress {
-			s.clearMeetingPermDirty(ctx, meetingID)
-			return nil
-		}
-		readCtx, readCancel := context.WithTimeout(ctx, patrolRoomRPCTimeout)
-		remote, rErr := s.rtc.GetRoomData(readCtx, meetingID)
-		readCancel()
-		if rErr != nil {
-			if isNotFoundError(rErr) {
-				s.clearMeetingPermDirty(ctx, meetingID)
-				return nil
-			}
-			logger.FromContext(ctx, s.log).Warn("patrol permission reconcile read failed; retaining dirty marker",
-				zap.Error(rErr),
-				zap.String("meetingID", meetingID),
-			)
-			return nil
-		}
-		syncCtx, syncCancel := context.WithTimeout(ctx, patrolRoomRPCTimeout)
-		s.syncRoomParticipantsMediaPermissions(syncCtx, meetingID, remote, cur, nil)
-		syncCancel()
-		return nil
-	}); lErr != nil {
-		logger.FromContext(ctx, s.log).Warn("patrol permission reconcile lock or DB read failed",
-			zap.Error(lErr),
-			zap.String("meetingID", meetingID),
-		)
+	if !s.isMeetingPermDirty(ctx, meetingID) {
+		return
 	}
+	syncCtx, syncCancel := context.WithTimeout(ctx, patrolRoomRPCTimeout)
+	s.syncRoomParticipantsMediaPermissions(syncCtx, meetingID, nil, nil, nil)
+	syncCancel()
 }
 
 func (s *Service) enforceDirectCallSoloGrace(ctx context.Context, m *model.MeetingInfo, now time.Time) {
