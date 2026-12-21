@@ -508,6 +508,10 @@ func TestOrgTreeVisibilityAndDescendantMemberCounts(t *testing.T) {
 func TestOrgHistoryPrivacyAndSearchTokensUpdate(t *testing.T) {
 	db := &stubContactDB{
 		depts: []*model.OrgDepartment{{DeptID: "dept_rd", Name: "研发部"}},
+		members: []*model.UserDepartmentMember{
+			{DeptID: "dept_rd", UserID: "u-a"},
+			{DeptID: "dept_rd", UserID: "u-b"},
+		},
 		empRecords: []*model.OrgEmployeeRecord{
 			{
 				RecordID:      "rec_1",
@@ -755,5 +759,233 @@ func TestRestrictedSearchAndBlockOnlyGuardsAndBatchRequests(t *testing.T) {
 	})
 	if err != nil || len(deleted.Groups) != 0 {
 		t.Fatalf("delete group failed: %+v err=%v", deleted, err)
+	}
+}
+
+func TestFilterWatchablePresenceTargets(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. With org tree & own_dept visibility: allows self, non-blocked personal_add, same-dept colleague;
+	// denies blocked personal_add, cross-dept stranger, and external (non-org) stranger.
+	db := &stubContactDB{
+		memberVisibility: model.OrgMemberVisibilityOwnDept,
+		depts: []*model.OrgDepartment{
+			{DeptID: "dept_a", Name: "Dept A"},
+			{DeptID: "dept_b", Name: "Dept B"},
+		},
+		members: []*model.UserDepartmentMember{
+			{UserID: "me", DeptID: "dept_a"},
+			{UserID: "same_dept", DeptID: "dept_a"},
+			{UserID: "other_dept", DeptID: "dept_b"},
+			{UserID: "blocked_colleague", DeptID: "dept_a"},
+		},
+		rels: map[[2]string]*model.ContactRelation{
+			{"me", "friend"}:            {OwnerUserID: "me", TargetUserID: "friend", SourceType: model.ContactSourcePersonalAdd},
+			{"me", "blocked_friend"}:    {OwnerUserID: "me", TargetUserID: "blocked_friend", SourceType: model.ContactSourcePersonalAdd, IsBlocked: true},
+			{"me", "blocked_colleague"}: {OwnerUserID: "me", TargetUserID: "blocked_colleague", SourceType: model.ContactSourceBlockOnly, IsBlocked: true},
+		},
+	}
+	svc := newTestContactService(t, db, &stubUserStore{})
+	targets := []string{"me", "friend", "blocked_friend", "same_dept", "other_dept", "blocked_colleague", "external"}
+	allowed, err := svc.FilterWatchablePresenceTargets(ctx, "me", targets)
+	if err != nil {
+		t.Fatalf("FilterWatchablePresenceTargets own_dept failed: %v", err)
+	}
+	for _, want := range []string{"me", "friend", "same_dept"} {
+		if _, ok := allowed[want]; !ok {
+			t.Fatalf("expected %q allowed in own_dept mode, got %+v", want, allowed)
+		}
+	}
+	for _, deny := range []string{"blocked_friend", "other_dept", "blocked_colleague", "external"} {
+		if _, ok := allowed[deny]; ok {
+			t.Fatalf("expected %q denied in own_dept mode, got %+v", deny, allowed)
+		}
+	}
+
+	// 2. Switching org visibility to all permits other_dept org colleague while still denying blocked & external.
+	db.memberVisibility = model.OrgMemberVisibilityAll
+	allowedAll, err := svc.FilterWatchablePresenceTargets(ctx, "me", targets)
+	if err != nil {
+		t.Fatalf("FilterWatchablePresenceTargets all failed: %v", err)
+	}
+	if _, ok := allowedAll["other_dept"]; !ok {
+		t.Fatalf("expected other_dept allowed in all-org mode, got %+v", allowedAll)
+	}
+	if _, ok := allowedAll["external"]; ok {
+		t.Fatalf("expected external user still denied in all-org mode, got %+v", allowedAll)
+	}
+	if _, ok := allowedAll["blocked_colleague"]; ok {
+		t.Fatalf("expected blocked_colleague denied in all-org mode, got %+v", allowedAll)
+	}
+
+	// 3. External viewer (!hasOrg) cannot watch org members even in all-org visibility mode.
+	extAllowed, err := svc.FilterWatchablePresenceTargets(ctx, "external", []string{"external", "me", "same_dept"})
+	if err != nil {
+		t.Fatalf("FilterWatchablePresenceTargets external viewer failed: %v", err)
+	}
+	if len(extAllowed) != 1 {
+		t.Fatalf("expected external viewer to watch only self, got %+v", extAllowed)
+	}
+
+	// 4. Empty org tree (len(depts) == 0) denies strangers even when visibility == all.
+	dbEmpty := &stubContactDB{
+		memberVisibility: model.OrgMemberVisibilityAll,
+		depts:            nil,
+		rels: map[[2]string]*model.ContactRelation{
+			{"me", "friend"}: {OwnerUserID: "me", TargetUserID: "friend", SourceType: model.ContactSourcePersonalAdd},
+		},
+	}
+	svcEmpty := newTestContactService(t, dbEmpty, &stubUserStore{})
+	emptyAllowed, err := svcEmpty.FilterWatchablePresenceTargets(ctx, "me", []string{"me", "friend", "stranger"})
+	if err != nil {
+		t.Fatalf("FilterWatchablePresenceTargets empty org failed: %v", err)
+	}
+	if _, ok := emptyAllowed["stranger"]; ok {
+		t.Fatalf("expected stranger denied when org tree empty, got %+v", emptyAllowed)
+	}
+	if _, ok := emptyAllowed["friend"]; !ok {
+		t.Fatalf("expected personal_add friend allowed when org tree empty, got %+v", emptyAllowed)
+	}
+}
+
+func TestExternalUserDirectoryIsolationAndBatchPublicInfoMinimization(t *testing.T) {
+	showWork := true
+	db := &stubContactDB{
+		crossDepartmentProfileDetails: &showWork,
+		memberVisibility:              model.OrgMemberVisibilityAll,
+		depts: []*model.OrgDepartment{
+			{DeptID: "dept_a", Name: "Dept A"},
+			{DeptID: "dept_b", Name: "Dept B"},
+		},
+		members: []*model.UserDepartmentMember{
+			{DeptID: "dept_a", UserID: "org_a"},
+			{DeptID: "dept_b", UserID: "org_b"},
+		},
+		rels: map[[2]string]*model.ContactRelation{
+			{"org_a", "blocked_friend"}: {OwnerUserID: "org_a", TargetUserID: "blocked_friend", SourceType: model.ContactSourcePersonalAdd},
+			{"blocked_friend", "org_a"}: {OwnerUserID: "blocked_friend", TargetUserID: "org_a", SourceType: model.ContactSourcePersonalAdd, IsBlocked: true},
+		},
+	}
+	users := &stubUserStore{
+		users: map[string]*model.User{
+			"org_a":          {UserID: "org_a", Account: "org_a_acc", Nickname: "Org Alpha", EmployeeNo: "E100", JobTitle: "Eng", Email: "orga@example.invalid", Phone: "13800001000", Signature: "OrgA", AvatarURL: "https://cdn.example/a.png", PrimaryDeptIDs: []string{"dept_a"}, Status: model.UserStatusActive},
+			"org_b":          {UserID: "org_b", Account: "org_b_acc", Nickname: "Org Beta", EmployeeNo: "E200", JobTitle: "PM", Email: "orgb@example.invalid", Phone: "13800002000", Signature: "OrgB", AvatarURL: "https://cdn.example/b.png", PrimaryDeptIDs: []string{"dept_b"}, Status: model.UserStatusActive},
+			"ext_stranger":   {UserID: "ext_stranger", Account: "ext_acc", Nickname: "Ext User", Email: "ext@example.invalid", Phone: "13900009999", Signature: "PrivateSig", AvatarURL: "https://cdn.example/ext.png", Status: model.UserStatusActive},
+			"blocked_friend": {UserID: "blocked_friend", Account: "blk_acc", Nickname: "Blocked Friend", Email: "blk@example.invalid", Phone: "13900008888", Signature: "BlkSig", Status: model.UserStatusActive},
+			"disabled_user":  {UserID: "disabled_user", Account: "dis_acc", Nickname: "Disabled", Email: "dis@example.invalid", Status: model.UserStatusDisabled},
+		},
+	}
+	svc := newTestContactService(t, db, users)
+	ctx := context.Background()
+
+	// 1. External non-org user cannot enumerate org directory via scope=org, deptID, or scope=all prefix search.
+	orgSearch, err := svc.SearchDirectory(ctx, &dto.SearchDirectoryReq{OperatorUserID: "ext_stranger", Scope: "org", Keyword: "org"})
+	if err != nil || len(orgSearch.Users) != 0 {
+		t.Fatalf("external user leaked org directory on scope=org: %+v err=%v", orgSearch, err)
+	}
+	deptSearch, err := svc.SearchDirectory(ctx, &dto.SearchDirectoryReq{OperatorUserID: "ext_stranger", Scope: "all", DeptID: "dept_a", Keyword: "org"})
+	if err != nil || len(deptSearch.Users) != 0 {
+		t.Fatalf("external user leaked org directory with deptID filter: %+v err=%v", deptSearch, err)
+	}
+	allSearch, err := svc.SearchDirectory(ctx, &dto.SearchDirectoryReq{OperatorUserID: "ext_stranger", Scope: "all", Keyword: "org"})
+	if err != nil || len(allSearch.Users) != 0 {
+		t.Fatalf("external user prefix-enumerated org users on scope=all: %+v err=%v", allSearch, err)
+	}
+
+	// 2. External user inspecting org user via GetUserProfile or exact search gets directoryIdentity only (no Email/Phone/EmployeeNo/Depts).
+	extViewOrg, err := svc.GetUserProfile(ctx, &dto.GetUserProfileReq{OperatorUserID: "ext_stranger", TargetUserID: "org_a"})
+	if err != nil {
+		t.Fatalf("GetUserProfile ext->org failed: %v", err)
+	}
+	if extViewOrg.Profile.Email != "" || extViewOrg.Profile.Phone != "" || extViewOrg.Profile.EmployeeNo != "" ||
+		extViewOrg.Profile.JobTitle != "" || extViewOrg.Profile.Signature != "" || len(extViewOrg.Profile.PrimaryDeptIDs) != 0 {
+		t.Fatalf("external viewer leaked internal employee PII/org info: %+v", extViewOrg.Profile)
+	}
+
+	// 3. Unrestricted org member cannot prefix-enumerate unaccepted external users and cannot read their Email/Phone.
+	orgScopeSearch, err := svc.SearchDirectory(ctx, &dto.SearchDirectoryReq{OperatorUserID: "org_a", Scope: "org", Keyword: "ext"})
+	if err != nil || len(orgScopeSearch.Users) != 0 {
+		t.Fatalf("org scope search leaked external user: %+v err=%v", orgScopeSearch, err)
+	}
+	orgAllSearch, err := svc.SearchDirectory(ctx, &dto.SearchDirectoryReq{OperatorUserID: "org_a", Scope: "all", Keyword: "ext"})
+	if err != nil || len(orgAllSearch.Users) != 0 {
+		t.Fatalf("org all prefix search leaked unaccepted external user: %+v err=%v", orgAllSearch, err)
+	}
+	orgViewExt, err := svc.GetUserProfile(ctx, &dto.GetUserProfileReq{OperatorUserID: "org_a", TargetUserID: "ext_stranger"})
+	if err != nil {
+		t.Fatalf("GetUserProfile org->ext failed: %v", err)
+	}
+	if orgViewExt.Profile.Email != "" || orgViewExt.Profile.Phone != "" || orgViewExt.Profile.Signature != "" {
+		t.Fatalf("org member leaked unaccepted external user's private PII: %+v", orgViewExt.Profile)
+	}
+
+	// 4. Blocked by target prevents GetUserProfile, SearchDirectory, and SyncContactSnapshot from revealing personal Email/Phone/Signature.
+	blkProf, err := svc.GetUserProfile(ctx, &dto.GetUserProfileReq{OperatorUserID: "org_a", TargetUserID: "blocked_friend"})
+	if err != nil {
+		t.Fatalf("GetUserProfile blocked failed: %v", err)
+	}
+	if blkProf.Profile.Email != "" || blkProf.Profile.Phone != "" || blkProf.Profile.Signature != "" {
+		t.Fatalf("blocked user leaked Email/Phone/Signature: %+v", blkProf.Profile)
+	}
+	blkContactsSearch, err := svc.SearchDirectory(ctx, &dto.SearchDirectoryReq{OperatorUserID: "org_a", Scope: "contacts", Keyword: "Blocked"})
+	if err != nil {
+		t.Fatalf("SearchDirectory contacts blocked failed: %v", err)
+	}
+	for _, u := range blkContactsSearch.Users {
+		if u.UserID == "blocked_friend" && (u.Email != "" || u.Phone != "" || u.Signature != "") {
+			t.Fatalf("SearchDirectory(contacts) leaked blocked friend PII: %+v", u)
+		}
+	}
+	blkAllSearch, err := svc.SearchDirectory(ctx, &dto.SearchDirectoryReq{OperatorUserID: "org_a", Scope: "all", Keyword: "Blocked"})
+	if err != nil {
+		t.Fatalf("SearchDirectory all blocked failed: %v", err)
+	}
+	for _, u := range blkAllSearch.Users {
+		if u.UserID == "blocked_friend" && (u.Email != "" || u.Phone != "" || u.Signature != "") {
+			t.Fatalf("SearchDirectory(all) leaked blocked friend PII: %+v", u)
+		}
+	}
+	blkSnap, err := svc.SyncContactSnapshot(ctx, &dto.SyncContactSnapshotReq{UserID: "org_a"})
+	if err != nil {
+		t.Fatalf("SyncContactSnapshot blocked failed: %v", err)
+	}
+	for _, rel := range blkSnap.Contacts {
+		if rel.TargetUserID == "blocked_friend" && rel.Profile != nil && (rel.Profile.Email != "" || rel.Profile.Phone != "" || rel.Profile.Signature != "") {
+			t.Fatalf("SyncContactSnapshot leaked blocked friend PII: %+v", rel.Profile)
+		}
+	}
+
+	// 5. Batch ProjectPublicUsersInfo minimizes strangers, omits Email/Phone/Status for peers, omits disabled users, and scopes cross-dept under own_dept.
+	allUsers := []*model.User{
+		users.users["org_a"],
+		users.users["org_b"],
+		users.users["ext_stranger"],
+		users.users["disabled_user"],
+	}
+	projected, err := svc.ProjectPublicUsersInfo(ctx, "org_a", allUsers)
+	if err != nil {
+		t.Fatalf("ProjectPublicUsersInfo failed: %v", err)
+	}
+	if _, exists := projected["disabled_user"]; exists {
+		t.Fatal("disabled non-self user must be omitted from batch public info")
+	}
+	if selfInfo := projected["org_a"]; selfInfo == nil || selfInfo.Account != "org_a_acc" || selfInfo.EmployeeNo != "E100" || selfInfo.Email != "" || selfInfo.Phone != "" {
+		t.Fatalf("unexpected self batch projection: %+v", selfInfo)
+	}
+	if colInfo := projected["org_b"]; colInfo == nil || colInfo.Account != "org_b_acc" || colInfo.EmployeeNo != "E200" || colInfo.Email != "" || colInfo.Phone != "" || colInfo.Status != 0 {
+		t.Fatalf("unexpected colleague batch projection: %+v", colInfo)
+	}
+	if extInfo := projected["ext_stranger"]; extInfo == nil || extInfo.Nickname != "Ext User" || extInfo.Account != "" || extInfo.Email != "" || extInfo.Phone != "" || extInfo.Signature != "" || extInfo.Status != 0 {
+		t.Fatalf("stranger batch projection over-exposed fields: %+v", extInfo)
+	}
+
+	// Under own_dept restriction, cross-dept colleague is minimized to display identity only.
+	db.memberVisibility = model.OrgMemberVisibilityOwnDept
+	restrictedProj, err := svc.ProjectPublicUsersInfo(ctx, "org_a", []*model.User{users.users["org_b"]})
+	if err != nil {
+		t.Fatalf("ProjectPublicUsersInfo restricted failed: %v", err)
+	}
+	if colInfo := restrictedProj["org_b"]; colInfo == nil || colInfo.Nickname != "Org Beta" || colInfo.Account != "" || colInfo.EmployeeNo != "" || colInfo.Email != "" || colInfo.Signature != "" {
+		t.Fatalf("restricted cross-dept batch projection leaked fields: %+v", colInfo)
 	}
 }

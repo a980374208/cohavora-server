@@ -58,6 +58,9 @@ func TestMeetingWireQuirksCoHostAndUintType(t *testing.T) {
 	if strings.Contains(jsonText, `"e2eeRequired"`) {
 		t.Fatalf("expected nil e2eeRequired to be omitted, got: %s", jsonText)
 	}
+	if strings.Contains(jsonText, `"hasPassword"`) {
+		t.Fatalf("expected false hasPassword to be omitted, got: %s", jsonText)
+	}
 	if !strings.Contains(jsonText, `"canParticipantsEnableCamera":false`) {
 		t.Fatalf("expected explicit false for MeetingSetting bools, got: %s", jsonText)
 	}
@@ -72,8 +75,28 @@ func TestMeetingWireQuirksCoHostAndUintType(t *testing.T) {
 	if decoded.Info == nil || decoded.Info.CreatorDefinedMeeting == nil || len(decoded.Info.CreatorDefinedMeeting.CoHostUserID) != 2 {
 		t.Fatalf("unexpected CoHostUserID decode: %+v", decoded.Info)
 	}
+	if decoded.Info.CreatorDefinedMeeting.HasPassword {
+		t.Fatalf("expected HasPassword=false, got true")
+	}
 	if decoded.RepeatInfo == nil || decoded.RepeatInfo.UintType != "Week" {
 		t.Fatalf("unexpected UintType decode: %+v", decoded.RepeatInfo)
+	}
+
+	// Explicit HasPassword=true must serialize on creatorDefinedMeeting even when Password is redacted.
+	detail.Info.CreatorDefinedMeeting.HasPassword = true
+	rawWithPwdFlag, err := json.Marshal(detail)
+	if err != nil {
+		t.Fatalf("marshal MeetingInfoSetting with HasPassword: %v", err)
+	}
+	if !strings.Contains(string(rawWithPwdFlag), `"hasPassword":true`) {
+		t.Fatalf("expected hasPassword:true in JSON, got: %s", rawWithPwdFlag)
+	}
+	var decodedWithPwdFlag MeetingInfoSetting
+	if err := json.Unmarshal(rawWithPwdFlag, &decodedWithPwdFlag); err != nil {
+		t.Fatalf("unmarshal MeetingInfoSetting with HasPassword: %v", err)
+	}
+	if !decodedWithPwdFlag.Info.CreatorDefinedMeeting.HasPassword {
+		t.Fatalf("expected decoded HasPassword=true")
 	}
 }
 

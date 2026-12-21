@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -191,10 +192,19 @@ func (h *OrgHandler) applyOrgChanges(c *gin.Context, compact bool) {
 		apiresp.GinError(c, errs.ErrInternalServer.WrapMsg("organization service unavailable"))
 		return
 	}
+	respCtrl := http.NewResponseController(c.Writer)
+	deadline := time.Now().Add(adminBulkImportTimeout)
+	_ = respCtrl.SetReadDeadline(deadline)
+	_ = respCtrl.SetWriteDeadline(deadline)
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxOrgWriteBodyBytes)
 	var req ApplyOrgSnapshotReq
 	if err := c.ShouldBindJSON(&req); err != nil {
-		apiresp.GinError(c, errs.ErrArgs.WrapMsg("invalid org snapshot payload: "+err.Error()))
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			apiresp.GinError(c, errs.ErrArgs.WrapMsg("org snapshot payload exceeds size limit"))
+		} else {
+			apiresp.GinError(c, errs.ErrArgs.WrapMsg("invalid org snapshot payload"))
+		}
 		return
 	}
 	if compact && req.ExpectedVersion == nil {

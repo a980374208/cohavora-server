@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -65,15 +66,25 @@ type ActiveCallFinder interface {
 	GetActiveIncomingCall(ctx context.Context, req *dto.GetActiveIncomingCallReq) (*dto.GetActiveIncomingCallResp, error)
 }
 
+// PresenceAuthorizer filters presence.watch targets to contacts and org-visible colleagues.
+type PresenceAuthorizer interface {
+	FilterWatchablePresenceTargets(ctx context.Context, viewerUserID string, targetUserIDs []string) (map[string]struct{}, error)
+}
+
+type pendingAcceptedCallRecoverer interface {
+	ConsumePendingAcceptedCall(ctx context.Context, userID, sessionID string) (json.RawMessage, error)
+}
+
 // Options configures a WebSocket Gateway instance.
 type Options struct {
-	Redis       goredis.UniversalClient
-	EventHub    *events.Hub
-	CallFinder  ActiveCallFinder
-	Sessions    SessionValidator
-	TokenConfig config.TokenConfig
-	Metrics     *metrics.Registry
-	Logger      *zap.Logger
+	Redis              goredis.UniversalClient
+	EventHub           *events.Hub
+	CallFinder         ActiveCallFinder
+	PresenceAuthorizer PresenceAuthorizer
+	Sessions           SessionValidator
+	TokenConfig        config.TokenConfig
+	Metrics            *metrics.Registry
+	Logger             *zap.Logger
 }
 
 var upgrader = websocket.Upgrader{
@@ -135,6 +146,9 @@ func (c *clientConn) isWatching(targetUserID string) bool {
 }
 
 func (c *clientConn) queuePresence(rec events.PresenceRecord) {
+	if rec.UserID != c.userID {
+		rec.MeetingID = ""
+	}
 	c.presMu.Lock()
 	if c.pendingPres == nil {
 		c.pendingPres = make(map[string]events.PresenceRecord)
@@ -174,16 +188,17 @@ func (c *clientConn) enqueue(raw []byte) {
 
 // Gateway manages WebSocket event connections, sharded Redis Pub/Sub fan-out, and presence watches.
 type Gateway struct {
-	gatewayID string
-	rdb       goredis.UniversalClient
-	eventHub  *events.Hub
-	calls     ActiveCallFinder
-	sessions  SessionValidator
-	tokCfg    config.TokenConfig
-	metrics   *metrics.Registry
-	log       *zap.Logger
-	ctx       context.Context
-	cancel    context.CancelFunc
+	gatewayID    string
+	rdb          goredis.UniversalClient
+	eventHub     *events.Hub
+	calls        ActiveCallFinder
+	presenceAuth PresenceAuthorizer
+	sessions     SessionValidator
+	tokCfg       config.TokenConfig
+	metrics      *metrics.Registry
+	log          *zap.Logger
+	ctx          context.Context
+	cancel       context.CancelFunc
 
 	subReady     chan struct{}
 	subReadyOnce sync.Once
@@ -209,19 +224,20 @@ func NewGateway(opts Options) *Gateway {
 		subReady = make(chan struct{})
 	}
 	gw := &Gateway{
-		gatewayID: "gw_" + uuid.New().String()[:8],
-		rdb:       opts.Redis,
-		eventHub:  hub,
-		calls:     opts.CallFinder,
-		sessions:  opts.Sessions,
-		tokCfg:    opts.TokenConfig,
-		metrics:   opts.Metrics,
-		log:       log,
-		ctx:       ctx,
-		cancel:    cancel,
-		subReady:  subReady,
-		conns:     make(map[string]map[string]*clientConn),
-		watchers:  make(map[string]map[*clientConn]struct{}),
+		gatewayID:    "gw_" + uuid.New().String()[:8],
+		rdb:          opts.Redis,
+		eventHub:     hub,
+		calls:        opts.CallFinder,
+		presenceAuth: opts.PresenceAuthorizer,
+		sessions:     opts.Sessions,
+		tokCfg:       opts.TokenConfig,
+		metrics:      opts.Metrics,
+		log:          log,
+		ctx:          ctx,
+		cancel:       cancel,
+		subReady:     subReady,
+		conns:        make(map[string]map[string]*clientConn),
+		watchers:     make(map[string]map[*clientConn]struct{}),
 	}
 	if opts.Redis != nil {
 		safe.Go(ctx, log, "ws-global-pubsub", gw.onPanic, func(context.Context) {
@@ -314,8 +330,8 @@ func (g *Gateway) handlePubSubMessage(msg *goredis.Message) {
 	case msg.Channel == events.OrgBroadcastPubSubChannel():
 		g.broadcastRaw([]byte(msg.Payload))
 	case strings.HasPrefix(msg.Channel, events.UserShardChannelPrefix):
-		if uid, rawEnv, ok := events.ParseShardedUserEvent([]byte(msg.Payload)); ok {
-			g.deliverToUser(uid, rawEnv)
+		if evt, ok := events.ParseShardedUserEventFull([]byte(msg.Payload)); ok {
+			g.deliverToUserRouted(evt.UserID, []byte(evt.Envelope), evt.TargetSessionIDs, evt.ExcludeSessionIDs)
 		}
 	}
 }
@@ -456,6 +472,10 @@ func (g *Gateway) closeSuperseded(target *clientConn) {
 }
 
 func (g *Gateway) deliverToUser(userID string, raw []byte) {
+	g.deliverToUserRouted(userID, raw, nil, nil)
+}
+
+func (g *Gateway) deliverToUserRouted(userID string, raw []byte, targetSessionIDs, excludeSessionIDs []string) {
 	var env events.Envelope
 	if json.Unmarshal(raw, &env) != nil {
 		return
@@ -488,6 +508,12 @@ func (g *Gateway) deliverToUser(userID string, raw []byte) {
 	g.mu.RUnlock()
 
 	for _, c := range userConns {
+		if len(targetSessionIDs) > 0 && (c.sessionID == "" || !slices.Contains(targetSessionIDs, c.sessionID)) {
+			continue
+		}
+		if len(excludeSessionIDs) > 0 && c.sessionID != "" && slices.Contains(excludeSessionIDs, c.sessionID) {
+			continue
+		}
 		if isKick && !shouldDeliverSessionKick(c, kickPayload) {
 			continue
 		}
@@ -671,6 +697,12 @@ func (g *Gateway) HandleEvents(c *gin.Context) {
 	userToken := strings.TrimSpace(c.GetHeader("token"))
 	sinceSeq, _ := strconv.ParseInt(c.Query("since_seq"), 10, 64)
 
+	// Clear HTTP-layer read/write deadlines before WebSocket hijack so long-lived WS connections
+	// are governed exclusively by pongWait/writeWait rather than the 30s public HTTP budget.
+	respCtrl := http.NewResponseController(c.Writer)
+	_ = respCtrl.SetReadDeadline(time.Time{})
+	_ = respCtrl.SetWriteDeadline(time.Time{})
+
 	wsConn, err := upgrader.Upgrade(c.Writer, c.Request, nil)
 	if err != nil {
 		logger.FromContext(c.Request.Context(), g.log).Warn("ws upgrade failed", zap.Error(err))
@@ -776,6 +808,19 @@ func (g *Gateway) HandleEvents(c *gin.Context) {
 		Payload:     helloPayload,
 	})
 	conn.enqueue(helloEnv)
+	if conn.sessionID != "" {
+		if recoverer, ok := g.calls.(pendingAcceptedCallRecoverer); ok {
+			if rawPayload, rErr := recoverer.ConsumePendingAcceptedCall(ctx, userID, conn.sessionID); rErr == nil && len(rawPayload) > 0 {
+				if acceptedEnv, mErr := json.Marshal(events.Envelope{
+					Type:        events.TypeCallAccepted,
+					TimestampMs: time.Now().UnixMilli(),
+					Payload:     rawPayload,
+				}); mErr == nil {
+					conn.enqueue(acceptedEnv)
+				}
+			}
+		}
+	}
 	if conn.sessionID != "" && len(activeSessions) > 1 {
 		plat := conn.platform
 		safe.Go(ctx, g.log, "ws-devices-online", g.onPanic, func(context.Context) {
@@ -941,16 +986,23 @@ func (g *Gateway) readLoop(conn *clientConn) {
 				conn.manualState = frame.ManualStatus
 			}
 			conn.pingCount++
-			if conn.pingCount%3 == 0 && (g.rdb != nil || g.sessions != nil) {
-				checkCtx, cancel := backgroundRPCCtx("ws-hb", conn.userID, time.Second)
-				kickReason := g.checkHeartbeatSession(checkCtx, conn)
-				cancel()
-				if kickReason != "" {
-					kickEnv := events.KickNotice(kickReason, time.Now().UnixMilli())
-					conn.enqueue(kickEnv)
-					time.Sleep(80 * time.Millisecond)
-					g.closeWithKick(conn, kickReason)
-					return
+			if conn.pingCount%3 == 0 {
+				if g.rdb != nil || g.sessions != nil {
+					checkCtx, cancel := backgroundRPCCtx("ws-hb", conn.userID, time.Second)
+					kickReason := g.checkHeartbeatSession(checkCtx, conn)
+					cancel()
+					if kickReason != "" {
+						kickEnv := events.KickNotice(kickReason, time.Now().UnixMilli())
+						conn.enqueue(kickEnv)
+						time.Sleep(80 * time.Millisecond)
+						g.closeWithKick(conn, kickReason)
+						return
+					}
+				}
+				if g.presenceAuth != nil {
+					pruneCtx, pruneCancel := backgroundRPCCtx("ws-pres-prune", conn.userID, 2*time.Second)
+					g.pruneUnauthorizedWatches(pruneCtx, conn)
+					pruneCancel()
 				}
 			}
 			rec, _, _ := g.eventHub.RefreshConnectionWithSession(context.Background(), conn.userID, conn.id, conn.sessionID, conn.manualState)
@@ -970,49 +1022,30 @@ func (g *Gateway) readLoop(conn *clientConn) {
 	}
 }
 
-func (g *Gateway) handlePresenceWatch(conn *clientConn, frame clientFrame) {
-	var queryIDs []string
-	conn.watchMu.Lock()
-	if frame.FixedUserIDs != nil {
-		conn.fixedWatch = make(map[string]struct{}, min(len(frame.FixedUserIDs), maxFixedWatch))
-		for _, id := range frame.FixedUserIDs {
-			id = strings.TrimSpace(id)
-			if id == "" {
-				continue
-			}
-			conn.fixedWatch[id] = struct{}{}
-			queryIDs = append(queryIDs, id)
-			if len(conn.fixedWatch) >= maxFixedWatch {
-				break
-			}
+func normalizeCappedWatchIDs(raw []string, capLimit int) []string {
+	if raw == nil {
+		return nil
+	}
+	out := make([]string, 0, min(len(raw), capLimit))
+	seen := make(map[string]struct{}, min(len(raw), capLimit))
+	for _, id := range raw {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+		if len(out) >= capLimit {
+			break
 		}
 	}
-	if frame.UserIDs != nil {
-		conn.viewportWatch = make(map[string]struct{}, min(len(frame.UserIDs), maxViewportWatch))
-		for _, id := range frame.UserIDs {
-			id = strings.TrimSpace(id)
-			if id == "" {
-				continue
-			}
-			conn.viewportWatch[id] = struct{}{}
-			queryIDs = append(queryIDs, id)
-			if len(conn.viewportWatch) >= maxViewportWatch {
-				break
-			}
-		}
-	}
-	desired := make(map[string]struct{}, 1+len(conn.fixedWatch)+len(conn.viewportWatch))
-	if conn.userID != "" {
-		desired[conn.userID] = struct{}{}
-	}
-	for id := range conn.fixedWatch {
-		desired[id] = struct{}{}
-	}
-	for id := range conn.viewportWatch {
-		desired[id] = struct{}{}
-	}
-	conn.watchMu.Unlock()
+	return out
+}
 
+func (g *Gateway) syncConnWatchers(conn *clientConn, desired map[string]struct{}) {
 	g.mu.Lock()
 	if g.conns[conn.userID][conn.id] == conn {
 		for oldID := range conn.indexedWatches {
@@ -1028,6 +1061,138 @@ func (g *Gateway) handlePresenceWatch(conn *clientConn, frame clientFrame) {
 		conn.indexedWatches = desired
 	}
 	g.mu.Unlock()
+}
+
+func (g *Gateway) pruneUnauthorizedWatches(ctx context.Context, conn *clientConn) {
+	if g == nil || g.presenceAuth == nil || conn == nil || conn.userID == "" {
+		return
+	}
+	conn.watchMu.RLock()
+	targets := make([]string, 0, len(conn.fixedWatch)+len(conn.viewportWatch))
+	seen := make(map[string]struct{}, len(conn.fixedWatch)+len(conn.viewportWatch))
+	for id := range conn.fixedWatch {
+		if id != "" && id != conn.userID {
+			if _, ok := seen[id]; !ok {
+				seen[id] = struct{}{}
+				targets = append(targets, id)
+			}
+		}
+	}
+	for id := range conn.viewportWatch {
+		if id != "" && id != conn.userID {
+			if _, ok := seen[id]; !ok {
+				seen[id] = struct{}{}
+				targets = append(targets, id)
+			}
+		}
+	}
+	conn.watchMu.RUnlock()
+	if len(targets) == 0 {
+		return
+	}
+	allowed, err := g.presenceAuth.FilterWatchablePresenceTargets(ctx, conn.userID, targets)
+	if err != nil {
+		return
+	}
+	if allowed == nil {
+		allowed = map[string]struct{}{}
+	}
+	allowed[conn.userID] = struct{}{}
+
+	conn.watchMu.Lock()
+	changed := false
+	for id := range conn.fixedWatch {
+		if _, ok := allowed[id]; !ok {
+			delete(conn.fixedWatch, id)
+			changed = true
+		}
+	}
+	for id := range conn.viewportWatch {
+		if _, ok := allowed[id]; !ok {
+			delete(conn.viewportWatch, id)
+			changed = true
+		}
+	}
+	desired := make(map[string]struct{}, 1+len(conn.fixedWatch)+len(conn.viewportWatch))
+	desired[conn.userID] = struct{}{}
+	for id := range conn.fixedWatch {
+		desired[id] = struct{}{}
+	}
+	for id := range conn.viewportWatch {
+		desired[id] = struct{}{}
+	}
+	conn.watchMu.Unlock()
+	if changed {
+		g.syncConnWatchers(conn, desired)
+	}
+}
+
+func (g *Gateway) handlePresenceWatch(conn *clientConn, frame clientFrame) {
+	fixedCandidates := normalizeCappedWatchIDs(frame.FixedUserIDs, maxFixedWatch)
+	viewportCandidates := normalizeCappedWatchIDs(frame.UserIDs, maxViewportWatch)
+
+	var allowed map[string]struct{}
+	if g.presenceAuth != nil {
+		allowed = map[string]struct{}{conn.userID: {}}
+		allCandidates := make([]string, 0, len(fixedCandidates)+len(viewportCandidates))
+		allCandidates = append(allCandidates, fixedCandidates...)
+		allCandidates = append(allCandidates, viewportCandidates...)
+		if len(allCandidates) > 0 {
+			authCtx, cancel := backgroundRPCCtx("ws-pres-auth", conn.userID, 2*time.Second)
+			filtered, err := g.presenceAuth.FilterWatchablePresenceTargets(authCtx, conn.userID, allCandidates)
+			cancel()
+			if err != nil {
+				logger.FromContext(authCtx, g.log).Warn("ws presence.watch authorization failed; failing closed to self",
+					zap.Error(err),
+					zap.String("userID", conn.userID),
+				)
+			} else {
+				for id := range filtered {
+					allowed[id] = struct{}{}
+				}
+			}
+		}
+	}
+
+	var queryIDs []string
+	conn.watchMu.Lock()
+	if frame.FixedUserIDs != nil {
+		conn.fixedWatch = make(map[string]struct{}, len(fixedCandidates))
+		for _, id := range fixedCandidates {
+			if allowed != nil {
+				if _, ok := allowed[id]; !ok {
+					continue
+				}
+			}
+			conn.fixedWatch[id] = struct{}{}
+			queryIDs = append(queryIDs, id)
+		}
+	}
+	if frame.UserIDs != nil {
+		conn.viewportWatch = make(map[string]struct{}, len(viewportCandidates))
+		for _, id := range viewportCandidates {
+			if allowed != nil {
+				if _, ok := allowed[id]; !ok {
+					continue
+				}
+			}
+			conn.viewportWatch[id] = struct{}{}
+			queryIDs = append(queryIDs, id)
+		}
+	}
+	desired := make(map[string]struct{}, 1+len(conn.fixedWatch)+len(conn.viewportWatch))
+	if conn.userID != "" {
+		desired[conn.userID] = struct{}{}
+	}
+	for id := range conn.fixedWatch {
+		desired[id] = struct{}{}
+	}
+	for id := range conn.viewportWatch {
+		desired[id] = struct{}{}
+	}
+	conn.watchMu.Unlock()
+
+	g.syncConnWatchers(conn, desired)
 
 	if len(queryIDs) > 0 && g.eventHub != nil {
 		batch, err := g.eventHub.GetPresenceBatch(context.Background(), queryIDs)

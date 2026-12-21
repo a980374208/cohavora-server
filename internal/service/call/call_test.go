@@ -24,10 +24,12 @@ import (
 
 	"github.com/a980374208/cohavora-server/internal/dto"
 	"github.com/a980374208/cohavora-server/internal/events"
+	"github.com/a980374208/cohavora-server/internal/infra/livekit"
 	"github.com/a980374208/cohavora-server/internal/infra/push"
 	"github.com/a980374208/cohavora-server/internal/pkg/errs"
 	"github.com/a980374208/cohavora-server/internal/pkg/reqctx"
 	"github.com/a980374208/cohavora-server/internal/repo/model"
+	rediskeys "github.com/a980374208/cohavora-server/internal/repo/redis"
 )
 
 // miniRedis is an in-process RESP2 test server supporting GET/SET/DEL/EXISTS/GETDEL/WATCH/MULTI/EXEC/PUBLISH/EVAL.
@@ -337,6 +339,9 @@ func (m *miniRedis) evalScriptLocked(script string, rest []string) string {
 			return respArr(respInt(0), respBulk("timeout"))
 		}
 		sess["state"] = argv[1]
+		if argv[1] == "accepted" && len(argv) > 2 && argv[2] != "" {
+			sess["acceptedSessionID"] = argv[2]
+		}
 		enc, _ := json.Marshal(sess)
 		m.setLocked(keys[0], string(enc))
 		if keys[1] != keys[0] && m.kv[keys[1]] == callID {
@@ -508,6 +513,8 @@ type fakeCallMeetingCreator struct {
 	rtc             *fakeCallRTC
 	createRoomCount int
 	err             error
+	directErr       error
+	lastDirectReq   *dto.CreateDirectCallMeetingReq
 }
 
 func (f *fakeCallMeetingCreator) CreateImmediateMeeting(_ context.Context, req *dto.CreateImmediateMeetingReq) (*dto.CreateImmediateMeetingResp, error) {
@@ -547,6 +554,53 @@ func (f *fakeCallMeetingCreator) CreateImmediateMeeting(_ context.Context, req *
 	}, nil
 }
 
+func (f *fakeCallMeetingCreator) CreateDirectCallMeeting(_ context.Context, req *dto.CreateDirectCallMeetingReq) (*dto.CreateDirectCallMeetingResp, error) {
+	f.createRoomCount++
+	if req != nil {
+		cp := *req
+		f.lastDirectReq = &cp
+	}
+	if f.directErr != nil {
+		return nil, f.directErr
+	}
+	if f.err != nil {
+		if f.rtc != nil && f.rtc.partialCloseOnCreatorErr {
+			_ = f.rtc.CloseRoom(context.Background(), "900000001")
+		}
+		return nil, f.err
+	}
+	if f.rtc != nil && f.rtc.joinTokenErr != nil {
+		_ = f.rtc.CloseRoom(context.Background(), "900000001")
+		return nil, f.rtc.joinTokenErr
+	}
+	const mid = "900000001"
+	f.meetings.mu.Lock()
+	f.meetings.meetings[mid] = &model.MeetingInfo{
+		MeetingID:          mid,
+		Title:              req.Title,
+		CreatorUserID:      req.CallerUserID,
+		MeetingType:        model.MeetingTypeDirectCall,
+		DirectCallID:       req.CallID,
+		DirectCallerUserID: req.CallerUserID,
+		DirectCalleeUserID: req.CalleeUserID,
+		Status:             model.MeetingStatusInProgress,
+		E2EERequired:       req.E2EERequired,
+	}
+	f.meetings.mu.Unlock()
+	return &dto.CreateDirectCallMeetingResp{
+		MeetingID: mid,
+		CallerLiveKit: &dto.LiveKit{
+			URL:   "wss://lk.test",
+			Token: "tok_caller_" + req.CallerUserID,
+		},
+		CalleeLiveKit: &dto.LiveKit{
+			URL:   "wss://lk.test",
+			Token: "tok_callee_" + req.CalleeUserID,
+		},
+		E2EERequired: req.E2EERequired,
+	}, nil
+}
+
 type fakeCallRTC struct {
 	rooms                    []*lklivekit.Room
 	room                     *lklivekit.Room
@@ -556,6 +610,7 @@ type fakeCallRTC struct {
 	getParticipantsErr       error
 	partialCloseOnCreatorErr bool
 	invitedCalls             int
+	lastIssuedGrant          *livekit.MediaPublishGrant
 }
 
 func (f *fakeCallRTC) GetAllRooms(_ context.Context) ([]*lklivekit.Room, error) {
@@ -591,6 +646,15 @@ func (f *fakeCallRTC) GetJoinToken(_ context.Context, _ string, identity string,
 	return "tok_" + identity, "wss://lk.test", nil
 }
 
+func (f *fakeCallRTC) GetJoinTokenWithGrant(_ context.Context, _ string, identity string, _ *dto.ParticipantMetaData, grant livekit.MediaPublishGrant) (string, string, error) {
+	cp := grant
+	f.lastIssuedGrant = &cp
+	if f.joinTokenErr != nil {
+		return "", "", f.joinTokenErr
+	}
+	return "tok_" + identity, "wss://lk.test", nil
+}
+
 func (f *fakeCallRTC) CloseRoom(_ context.Context, roomID string) error {
 	f.closedRooms = append(f.closedRooms, roomID)
 	return nil
@@ -602,6 +666,16 @@ func (f *fakeCallRTC) InvitationAdmissionVersion(_ context.Context, _, _ string)
 
 func (f *fakeCallRTC) GetInvitedJoinToken(_ context.Context, _ string, identity string, _ *dto.ParticipantMetaData, version string) (string, string, error) {
 	f.invitedCalls++
+	if f.joinTokenErr != nil {
+		return "", "", f.joinTokenErr
+	}
+	return "tok_inv_" + identity + "_" + version, "wss://lk.test", nil
+}
+
+func (f *fakeCallRTC) GetInvitedJoinTokenWithGrant(_ context.Context, _ string, identity string, _ *dto.ParticipantMetaData, version string, grant livekit.MediaPublishGrant) (string, string, error) {
+	f.invitedCalls++
+	cp := grant
+	f.lastIssuedGrant = &cp
 	if f.joinTokenErr != nil {
 		return "", "", f.joinTokenErr
 	}
@@ -687,7 +761,8 @@ func TestDirectCallLazyRoomCreationGlareAndCompensation(t *testing.T) {
 		t.Fatalf("cancel after accept err = %v, want code %d", err, errs.CallAlreadyEndedError)
 	}
 
-	// 7. Compensation on GetJoinToken failure: direct closes new room; invite preserves existing room.
+	// 7. Compensation on direct-call creation failure vs invite failure preserving existing room.
+	delete(meetings.meetings, "900000001")
 	rtc.joinTokenErr = errors.New("livekit sign error")
 	startDirectFail, err := svc.StartCall(ctx, &dto.StartCallReq{
 		CallerUserID: "u_alice", CalleeUserID: "u_bob", Mode: dto.CallModeDirect,
@@ -698,13 +773,13 @@ func TestDirectCallLazyRoomCreationGlareAndCompensation(t *testing.T) {
 	if _, err := svc.AcceptCall(ctx, &dto.AcceptCallReq{
 		CallID: startDirectFail.Session.CallID, CalleeUserID: "u_bob",
 	}); err == nil {
-		t.Fatal("expected AcceptCall failure on GetJoinToken error")
+		t.Fatal("expected AcceptCall failure on direct call creation error")
 	}
 	if len(rtc.closedRooms) != 1 || rtc.closedRooms[0] != "900000001" {
 		t.Fatalf("expected direct room closed on failure, got %v", rtc.closedRooms)
 	}
-	if meetings.meetings["900000001"].Status != model.MeetingStatusCompleted {
-		t.Fatalf("expected direct meeting completed on failure, got %s", meetings.meetings["900000001"].Status)
+	if _, leaked := meetings.meetings["900000001"]; leaked {
+		t.Fatalf("expected direct meeting not persisted on failure, got %+v", meetings.meetings["900000001"])
 	}
 
 	// Invite failure never closes existing room.
@@ -1237,4 +1312,314 @@ func TestStartCallRecoversBusyWhenRedisPresenceDeletedAndListRoomsReportsZeroCou
 	if healed, err := hub.GetUserInMeeting(ctx, "u_bob"); err != nil || healed != "room_live_busy" {
 		t.Fatalf("expected presence healed to room_live_busy, got %q err=%v", healed, err)
 	}
+}
+
+func TestDirectCallTargetedDeliveryPendingRecoveryAndIsolation(t *testing.T) {
+	mr, rdb := startMiniRedis(t)
+	hub := events.NewHub(rdb)
+	meetings := &fakeCallMeetings{meetings: make(map[string]*model.MeetingInfo)}
+	users := &fakeCallUsers{users: map[string]*model.User{
+		"u_alice":   {UserID: "u_alice", Nickname: "Alice"},
+		"u_bob":     {UserID: "u_bob", Nickname: "Bob"},
+		"u_charlie": {UserID: "u_charlie", Nickname: "Charlie"},
+	}}
+	rtc := &fakeCallRTC{}
+	creator := &fakeCallMeetingCreator{meetings: meetings, rtc: rtc}
+
+	svc := NewService(Options{
+		Redis:          rdb,
+		EventHub:       hub,
+		Meetings:       meetings,
+		Users:          users,
+		MeetingCreator: creator,
+		RTC:            rtc,
+	})
+	defer svc.Close()
+
+	aliceCtx := reqctx.WithContext(context.Background(), reqctx.RequestContext{UserID: "u_alice", SessionID: "sess_alice_1"})
+	bobCtx := reqctx.WithContext(context.Background(), reqctx.RequestContext{UserID: "u_bob", SessionID: "sess_bob_1"})
+
+	// 1. StartCall stores CallerSessionID atomically in Redis and strips internal fields from public DTO.
+	startResp, err := svc.StartCall(aliceCtx, &dto.StartCallReq{
+		CallerUserID: "u_alice",
+		CalleeUserID: "u_bob",
+		Mode:         dto.CallModeDirect,
+		MediaType:    dto.CallMediaVideo,
+	})
+	if err != nil {
+		t.Fatalf("StartCall failed: %v", err)
+	}
+	if startResp.Session.CallerSessionID != "" || startResp.Session.AcceptedSessionID != "" || startResp.Session.AdmissionVersion != "" {
+		t.Fatalf("public StartCall DTO leaked internal session fields: %+v", startResp.Session)
+	}
+	activeResp, err := svc.GetActiveIncomingCall(bobCtx, &dto.GetActiveIncomingCallReq{UserID: "u_bob"})
+	if err != nil || activeResp.Session == nil || activeResp.Session.CallerSessionID != "" {
+		t.Fatalf("GetActiveIncomingCall leaked CallerSessionID or failed: %+v err=%v", activeResp, err)
+	}
+
+	// 2. AcceptCall passes both UserID & SessionID to CreateDirectCallMeeting and routes call.accepted strictly to sess_alice_1.
+	mr.mu.Lock()
+	mr.pubLog = nil
+	mr.mu.Unlock()
+
+	accResp, err := svc.AcceptCall(bobCtx, &dto.AcceptCallReq{
+		CallID:       startResp.Session.CallID,
+		CalleeUserID: "u_bob",
+	})
+	if err != nil {
+		t.Fatalf("AcceptCall failed: %v", err)
+	}
+	if accResp.Session.CallerSessionID != "" || accResp.Session.AcceptedSessionID != "" {
+		t.Fatalf("public AcceptCall DTO leaked internal session fields: %+v", accResp.Session)
+	}
+	if creator.lastDirectReq == nil ||
+		creator.lastDirectReq.CallerUserID != "u_alice" || creator.lastDirectReq.CallerSessionID != "sess_alice_1" ||
+		creator.lastDirectReq.CalleeUserID != "u_bob" || creator.lastDirectReq.CalleeSessionID != "sess_bob_1" {
+		t.Fatalf("CreateDirectCallMeeting received unexpected req: %+v", creator.lastDirectReq)
+	}
+
+	// Inspect Redis pubsub envelopes published for Alice & Bob.
+	var sawAliceAccepted, sawAliceHandled, sawBobHandled bool
+	mr.mu.Lock()
+	pubs := append([]string(nil), mr.pubLog...)
+	mr.mu.Unlock()
+	for _, entry := range pubs {
+		parts := strings.SplitN(entry, "|", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		se, ok := events.ParseShardedUserEventFull([]byte(parts[1]))
+		if !ok {
+			continue
+		}
+		var env events.Envelope
+		if err := json.Unmarshal(se.Envelope, &env); err != nil {
+			continue
+		}
+		switch {
+		case se.UserID == "u_alice" && env.Type == events.TypeCallAccepted:
+			sawAliceAccepted = true
+			if len(se.TargetSessionIDs) != 1 || se.TargetSessionIDs[0] != "sess_alice_1" {
+				t.Fatalf("call.accepted must target only sess_alice_1, got %+v", se.TargetSessionIDs)
+			}
+			if !strings.Contains(string(env.Payload), "tok_caller_u_alice") {
+				t.Fatalf("call.accepted missing caller token: %s", string(env.Payload))
+			}
+		case se.UserID == "u_alice" && env.Type == events.TypeCallHandledElsewhere:
+			sawAliceHandled = true
+			if len(se.ExcludeSessionIDs) != 1 || se.ExcludeSessionIDs[0] != "sess_alice_1" {
+				t.Fatalf("caller handled_elsewhere must exclude sess_alice_1, got %+v", se.ExcludeSessionIDs)
+			}
+			if strings.Contains(string(env.Payload), "tok_caller_") || strings.Contains(string(env.Payload), "meetingID") {
+				t.Fatalf("caller handled_elsewhere leaked token or meetingID: %s", string(env.Payload))
+			}
+		case se.UserID == "u_bob" && env.Type == events.TypeCallHandledElsewhere:
+			sawBobHandled = true
+			if len(se.ExcludeSessionIDs) != 1 || se.ExcludeSessionIDs[0] != "sess_bob_1" {
+				t.Fatalf("callee handled_elsewhere must exclude sess_bob_1, got %+v", se.ExcludeSessionIDs)
+			}
+			if strings.Contains(string(env.Payload), "meetingID") || strings.Contains(string(env.Payload), "900000001") {
+				t.Fatalf("direct_call callee handled_elsewhere leaked meetingID: %s", string(env.Payload))
+			}
+		}
+	}
+	if !sawAliceAccepted || !sawAliceHandled || !sawBobHandled {
+		t.Fatalf("missing expected routed events: aliceAccepted=%v aliceHandled=%v bobHandled=%v", sawAliceAccepted, sawAliceHandled, sawBobHandled)
+	}
+
+	// 3. Pending accepted call recovery: wrong session gets nil; matching session gets payload once.
+	if rawOther, err := svc.ConsumePendingAcceptedCall(context.Background(), "u_alice", "sess_alice_other"); err != nil || len(rawOther) != 0 {
+		t.Fatalf("wrong session must not consume pending call.accepted, got raw=%s err=%v", string(rawOther), err)
+	}
+	rawFirst, err := svc.ConsumePendingAcceptedCall(context.Background(), "u_alice", "sess_alice_1")
+	if err != nil || len(rawFirst) == 0 || !strings.Contains(string(rawFirst), "tok_caller_u_alice") {
+		t.Fatalf("matching caller session failed to recover pending call.accepted: raw=%s err=%v", string(rawFirst), err)
+	}
+	if rawSecond, err := svc.ConsumePendingAcceptedCall(context.Background(), "u_alice", "sess_alice_1"); err != nil || len(rawSecond) != 0 {
+		t.Fatalf("pending call.accepted must be one-shot, got second=%s err=%v", string(rawSecond), err)
+	}
+
+	// 4. Direct call meeting cannot be invited into via StartCall(meeting_invite) or SetMeetingInvitees, and is hidden from GetMeetingInviteesBatch.
+	rtc.participants = []*lklivekit.ParticipantInfo{{Identity: "u_alice"}}
+	if _, err := svc.StartCall(aliceCtx, &dto.StartCallReq{
+		CallerUserID: "u_alice",
+		CalleeUserID: "u_charlie",
+		Mode:         dto.CallModeMeetingInvite,
+		MeetingID:    "900000001",
+	}); !errs.IsCode(err, errs.CallPermissionDeniedError) {
+		t.Fatalf("expected meeting_invite into direct_call rejected with CallPermissionDeniedError, got %v", err)
+	}
+	if _, err := svc.SetMeetingInvitees(aliceCtx, &dto.SetMeetingInviteesReq{
+		MeetingID:      "900000001",
+		OperatorUserID: "u_alice",
+		InviteeUserIDs: []string{"u_charlie"},
+	}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+		t.Fatalf("expected SetMeetingInvitees on direct_call rejected with MeetingAuthCheckError, got %v", err)
+	}
+	batchResp, err := svc.GetMeetingInviteesBatch(aliceCtx, &dto.GetMeetingInviteesBatchReq{
+		MeetingIDs: []string{"900000001"},
+	})
+	if err != nil {
+		t.Fatalf("GetMeetingInviteesBatch failed: %v", err)
+	}
+	if _, leaked := batchResp.Invitees["900000001"]; leaked {
+		t.Fatalf("GetMeetingInviteesBatch leaked direct_call meeting: %+v", batchResp.Invitees)
+	}
+}
+
+func TestStage2MeetingInviteAcceptBindingUnblockAndStaleRejection(t *testing.T) {
+	ctx := context.Background()
+	mr, rdb := startMiniRedis(t)
+	e2eeOff := false
+	meetings := &fakeCallMeetings{meetings: map[string]*model.MeetingInfo{
+		"m_inv_s2": {
+			MeetingID:     "m_inv_s2",
+			Title:         "Stage2 Invite Room",
+			CreatorUserID: "u_alice",
+			Status:        model.MeetingStatusInProgress,
+			E2EERequired:  &e2eeOff,
+		},
+	}}
+	users := &fakeCallUsers{users: map[string]*model.User{
+		"u_alice": {UserID: "u_alice", Nickname: "Alice"},
+		"u_bob":   {UserID: "u_bob", Nickname: "Bob"},
+	}}
+	rtc := &fakeCallRTC{
+		participants: []*lklivekit.ParticipantInfo{{Identity: "u_alice"}},
+	}
+	svc := NewService(Options{
+		Meetings:        meetings,
+		Users:           users,
+		RTC:             rtc,
+		Admission:       rtc,
+		Redis:           rdb,
+		RingingDuration: 5 * time.Second,
+	})
+	defer svc.Close()
+
+	aliceCtx := reqctx.WithContext(ctx, reqctx.RequestContext{UserID: "u_alice", SessionID: "sess_alice"})
+	bobCtx := reqctx.WithContext(ctx, reqctx.RequestContext{UserID: "u_bob", SessionID: "sess_bob_inv"})
+
+	// 1. Accepting a valid meeting_invite binds callee session reliably and clears kicked marker.
+	if err := rdb.Set(ctx, rediskeys.MeetingKickedParticipantKey("m_inv_s2", "u_bob"), "1", time.Hour).Err(); err != nil {
+		t.Fatalf("seed kicked marker failed: %v", err)
+	}
+	invResp, err := svc.StartCall(aliceCtx, &dto.StartCallReq{
+		CallerUserID: "u_alice",
+		CalleeUserID: "u_bob",
+		Mode:         dto.CallModeMeetingInvite,
+		MeetingID:    "m_inv_s2",
+	})
+	if err != nil {
+		t.Fatalf("StartCall invite failed: %v", err)
+	}
+	accResp, err := svc.AcceptCall(bobCtx, &dto.AcceptCallReq{
+		CallID:       invResp.Session.CallID,
+		CalleeUserID: "u_bob",
+	})
+	if err != nil || accResp.LiveKit == nil || accResp.LiveKit.Token == "" {
+		t.Fatalf("AcceptCall invite failed: resp=%+v err=%v", accResp, err)
+	}
+	if bound, err := rdb.Get(ctx, rediskeys.MeetingParticipantSessionKey("m_inv_s2", "u_bob")).Result(); err != nil || bound != "sess_bob_inv" {
+		t.Fatalf("callee session binding = (%q, %v), want sess_bob_inv", bound, err)
+	}
+	if exists, _ := rdb.Exists(ctx, rediskeys.MeetingKickedParticipantKey("m_inv_s2", "u_bob")).Result(); exists != 0 {
+		t.Fatalf("expected kicked marker cleared on AcceptCall(meeting_invite), still exists")
+	}
+
+	// 2. Stale meeting_invite rejected when target meeting transitions to Completed before AcceptCall.
+	invResp2, err := svc.StartCall(aliceCtx, &dto.StartCallReq{
+		CallerUserID: "u_alice",
+		CalleeUserID: "u_bob",
+		Mode:         dto.CallModeMeetingInvite,
+		MeetingID:    "m_inv_s2",
+	})
+	if err != nil {
+		t.Fatalf("second StartCall invite failed: %v", err)
+	}
+	meetings.meetings["m_inv_s2"].Status = model.MeetingStatusCompleted
+	if _, err := svc.AcceptCall(bobCtx, &dto.AcceptCallReq{
+		CallID:       invResp2.Session.CallID,
+		CalleeUserID: "u_bob",
+	}); !errs.IsCode(err, errs.CallNotFoundError) {
+		t.Fatalf("expected CallNotFoundError accepting invite to completed meeting, got %v", err)
+	}
+
+	_ = mr
+}
+
+func TestStage4AcceptCallMeetingInviteEnforcesRoomMediaPublishGrant(t *testing.T) {
+	ctx := context.Background()
+	mr, rdb := startMiniRedis(t)
+	metaJSON, _ := json.Marshal(&dto.MeetingMetadata{
+		Detail: &dto.MeetingInfoSetting{
+			Info: &dto.MeetingInfo{
+				SystemGenerated:       &dto.SystemGeneratedMeetingInfo{MeetingID: "m_s4_inv", CreatorUserID: "u_alice"},
+				CreatorDefinedMeeting: &dto.CreatorDefinedMeetingInfo{HostUserID: "u_alice"},
+			},
+			Setting: &dto.MeetingSetting{
+				CanParticipantsEnableCamera:     false,
+				CanParticipantsUnmuteMicrophone: true,
+				CanParticipantsShareScreen:      false,
+			},
+		},
+	})
+	e2eeOff := false
+	meetings := &fakeCallMeetings{
+		meetings: map[string]*model.MeetingInfo{
+			"m_s4_inv": {
+				MeetingID:     "m_s4_inv",
+				CreatorUserID: "u_alice",
+				Status:        model.MeetingStatusInProgress,
+				E2EERequired:  &e2eeOff,
+			},
+		},
+	}
+	users := &fakeCallUsers{
+		users: map[string]*model.User{
+			"u_alice": {UserID: "u_alice", Nickname: "Alice"},
+			"u_bob":   {UserID: "u_bob", Nickname: "Bob"},
+		},
+	}
+	rtc := &fakeCallRTC{
+		room: &lklivekit.Room{Name: "m_s4_inv", Metadata: string(metaJSON)},
+		participants: []*lklivekit.ParticipantInfo{
+			{Identity: "u_alice"},
+		},
+	}
+	svc := NewService(Options{
+		Meetings:        meetings,
+		Users:           users,
+		RTC:             rtc,
+		Admission:       rtc,
+		Redis:           rdb,
+		RingingDuration: 5 * time.Second,
+	})
+	defer svc.Close()
+
+	aliceCtx := reqctx.WithContext(ctx, reqctx.RequestContext{UserID: "u_alice", SessionID: "sess_alice"})
+	bobCtx := reqctx.WithContext(ctx, reqctx.RequestContext{UserID: "u_bob", SessionID: "sess_bob"})
+	invResp, err := svc.StartCall(aliceCtx, &dto.StartCallReq{
+		CallerUserID: "u_alice",
+		CalleeUserID: "u_bob",
+		Mode:         dto.CallModeMeetingInvite,
+		MeetingID:    "m_s4_inv",
+	})
+	if err != nil {
+		t.Fatalf("StartCall failed: %v", err)
+	}
+	if _, err := svc.AcceptCall(bobCtx, &dto.AcceptCallReq{
+		CallID:       invResp.Session.CallID,
+		CalleeUserID: "u_bob",
+	}); err != nil {
+		t.Fatalf("AcceptCall failed: %v", err)
+	}
+	if rtc.lastIssuedGrant == nil {
+		t.Fatal("expected AcceptCall to issue grant-scoped invite token")
+	}
+	canPub, canData, srcs := livekit.EffectiveMediaGrant(*rtc.lastIssuedGrant)
+	if !canPub || !canData || len(srcs) != 1 || srcs[0] != lklivekit.TrackSource_MICROPHONE {
+		t.Fatalf("invited attendee grant = (pub=%v, data=%v, srcs=%v), want (true, true, [MICROPHONE])", canPub, canData, srcs)
+	}
+	_ = mr
 }

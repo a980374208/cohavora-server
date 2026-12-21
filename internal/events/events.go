@@ -73,31 +73,73 @@ func UserShardPubSubChannels() []string {
 	return out
 }
 
-// ShardedUserEvent wraps an Envelope with its target userID for sharded Pub/Sub transport.
+// ShardedUserEvent wraps an Envelope with its target userID and optional session routing filters
+// for sharded Pub/Sub transport.
 type ShardedUserEvent struct {
-	UserID   string          `json:"userID"`
-	Envelope json.RawMessage `json:"envelope"`
+	UserID            string          `json:"userID"`
+	TargetSessionIDs  []string        `json:"targetSessionIDs,omitempty"`
+	ExcludeSessionIDs []string        `json:"excludeSessionIDs,omitempty"`
+	Envelope          json.RawMessage `json:"envelope"`
+}
+
+func cleanRoutingSessionIDs(ids []string) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(ids))
+	seen := make(map[string]struct{}, len(ids))
+	for _, raw := range ids {
+		sid := strings.TrimSpace(raw)
+		if sid == "" {
+			continue
+		}
+		if _, dup := seen[sid]; dup {
+			continue
+		}
+		seen[sid] = struct{}{}
+		out = append(out, sid)
+	}
+	return out
 }
 
 // MarshalShardedUserEvent serializes a userID and encoded envelope into a sharded Pub/Sub payload.
 func MarshalShardedUserEvent(userID string, rawEnv []byte) ([]byte, error) {
+	return MarshalTargetedShardedUserEvent(userID, nil, nil, rawEnv)
+}
+
+// MarshalTargetedShardedUserEvent serializes a userID, optional session filters, and encoded envelope
+// into a sharded Pub/Sub payload.
+func MarshalTargetedShardedUserEvent(userID string, targetSessionIDs, excludeSessionIDs []string, rawEnv []byte) ([]byte, error) {
 	return json.Marshal(ShardedUserEvent{
-		UserID:   userID,
-		Envelope: json.RawMessage(rawEnv),
+		UserID:            userID,
+		TargetSessionIDs:  cleanRoutingSessionIDs(targetSessionIDs),
+		ExcludeSessionIDs: cleanRoutingSessionIDs(excludeSessionIDs),
+		Envelope:          json.RawMessage(rawEnv),
 	})
+}
+
+// ParseShardedUserEventFull decodes a sharded Pub/Sub payload including optional session routing filters.
+func ParseShardedUserEventFull(raw []byte) (ShardedUserEvent, bool) {
+	var msg ShardedUserEvent
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		return ShardedUserEvent{}, false
+	}
+	msg.UserID = strings.TrimSpace(msg.UserID)
+	if msg.UserID == "" || len(msg.Envelope) == 0 {
+		return ShardedUserEvent{}, false
+	}
+	msg.TargetSessionIDs = cleanRoutingSessionIDs(msg.TargetSessionIDs)
+	msg.ExcludeSessionIDs = cleanRoutingSessionIDs(msg.ExcludeSessionIDs)
+	return msg, true
 }
 
 // ParseShardedUserEvent decodes a sharded Pub/Sub payload into (userID, rawEnvelope, ok).
 func ParseShardedUserEvent(raw []byte) (string, []byte, bool) {
-	var msg ShardedUserEvent
-	if err := json.Unmarshal(raw, &msg); err != nil {
+	msg, ok := ParseShardedUserEventFull(raw)
+	if !ok {
 		return "", nil, false
 	}
-	uid := strings.TrimSpace(msg.UserID)
-	if uid == "" || len(msg.Envelope) == 0 {
-		return "", nil, false
-	}
-	return uid, []byte(msg.Envelope), true
+	return msg.UserID, []byte(msg.Envelope), true
 }
 
 var luaPublishDurableEvent = goredis.NewScript(`
@@ -189,6 +231,26 @@ func (h *Hub) PublishDurableEvent(ctx context.Context, userID, eventType string,
 // PublishEphemeralEvent delivers real-time signals (e.g., call signaling,
 // session.kicked) without polluting the durable sync inbox.
 func (h *Hub) PublishEphemeralEvent(ctx context.Context, userID, eventType string, payload any) error {
+	return h.publishEphemeralEventRouted(ctx, userID, nil, nil, eventType, payload)
+}
+
+// PublishEphemeralEventToSessions delivers an ephemeral real-time event exclusively to the specified
+// non-empty session IDs of userID. An empty cleaned target list fails closed instead of broadcasting.
+func (h *Hub) PublishEphemeralEventToSessions(ctx context.Context, userID string, targetSessionIDs []string, eventType string, payload any) error {
+	targets := cleanRoutingSessionIDs(targetSessionIDs)
+	if len(targets) == 0 {
+		return invalidSession
+	}
+	return h.publishEphemeralEventRouted(ctx, userID, targets, nil, eventType, payload)
+}
+
+// PublishEphemeralEventExcludingSessions delivers an ephemeral real-time event to all sessions of userID
+// except those in excludeSessionIDs.
+func (h *Hub) PublishEphemeralEventExcludingSessions(ctx context.Context, userID string, excludeSessionIDs []string, eventType string, payload any) error {
+	return h.publishEphemeralEventRouted(ctx, userID, nil, cleanRoutingSessionIDs(excludeSessionIDs), eventType, payload)
+}
+
+func (h *Hub) publishEphemeralEventRouted(ctx context.Context, userID string, targetSessionIDs, excludeSessionIDs []string, eventType string, payload any) error {
 	if h == nil || h.rdb == nil || userID == "" {
 		return nil
 	}
@@ -205,7 +267,7 @@ func (h *Hub) PublishEphemeralEvent(ctx context.Context, userID, eventType strin
 	if err != nil {
 		return err
 	}
-	sharded, err := MarshalShardedUserEvent(userID, rawEnv)
+	sharded, err := MarshalTargetedShardedUserEvent(userID, targetSessionIDs, excludeSessionIDs, rawEnv)
 	if err != nil {
 		return err
 	}

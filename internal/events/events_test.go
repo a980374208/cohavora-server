@@ -803,3 +803,37 @@ func TestSessionContractVersionAndCapabilities(t *testing.T) {
 		}
 	}
 }
+
+func TestTargetedShardedUserEventRoutingAndFailClosed(t *testing.T) {
+	ctx := context.Background()
+	rdb := &stubEventsRedis{}
+	hub := NewHub(rdb)
+
+	// Fail-closed when targetSessionIDs is empty or whitespace-only.
+	if err := hub.PublishEphemeralEventToSessions(ctx, "u_alice", []string{"", "   "}, TypeCallAccepted, map[string]any{"callID": "c1"}); err == nil {
+		t.Fatal("expected PublishEphemeralEventToSessions to fail closed on empty session list")
+	}
+	if len(rdb.published) != 0 {
+		t.Fatalf("expected no pubsub publish on fail-closed call, got %d", len(rdb.published))
+	}
+
+	// Targeted publish preserves deduplicated TargetSessionIDs.
+	if err := hub.PublishEphemeralEventToSessions(ctx, "u_alice", []string{" sess_1 ", "sess_1"}, TypeCallAccepted, map[string]any{"callID": "c1"}); err != nil {
+		t.Fatalf("PublishEphemeralEventToSessions failed: %v", err)
+	}
+	_, rawTarget := rdb.lastPublished()
+	parsedTarget, ok := ParseShardedUserEventFull([]byte(rawTarget))
+	if !ok || parsedTarget.UserID != "u_alice" || len(parsedTarget.TargetSessionIDs) != 1 || parsedTarget.TargetSessionIDs[0] != "sess_1" || len(parsedTarget.ExcludeSessionIDs) != 0 {
+		t.Fatalf("unexpected parsed targeted event: ok=%v parsed=%+v", ok, parsedTarget)
+	}
+
+	// Excluding publish preserves deduplicated ExcludeSessionIDs.
+	if err := hub.PublishEphemeralEventExcludingSessions(ctx, "u_bob", []string{"sess_b1", " sess_b1 "}, TypeCallHandledElsewhere, map[string]any{"callID": "c1"}); err != nil {
+		t.Fatalf("PublishEphemeralEventExcludingSessions failed: %v", err)
+	}
+	_, rawExcl := rdb.lastPublished()
+	parsedExcl, ok := ParseShardedUserEventFull([]byte(rawExcl))
+	if !ok || parsedExcl.UserID != "u_bob" || len(parsedExcl.TargetSessionIDs) != 0 || len(parsedExcl.ExcludeSessionIDs) != 1 || parsedExcl.ExcludeSessionIDs[0] != "sess_b1" {
+		t.Fatalf("unexpected parsed excluded event: ok=%v parsed=%+v", ok, parsedExcl)
+	}
+}

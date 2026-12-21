@@ -22,6 +22,7 @@ import (
 
 	"github.com/a980374208/cohavora-server/internal/dto"
 	"github.com/a980374208/cohavora-server/internal/events"
+	"github.com/a980374208/cohavora-server/internal/infra/livekit"
 	"github.com/a980374208/cohavora-server/internal/infra/push"
 	"github.com/a980374208/cohavora-server/internal/pkg/errs"
 	"github.com/a980374208/cohavora-server/internal/pkg/logger"
@@ -29,11 +30,13 @@ import (
 	"github.com/a980374208/cohavora-server/internal/pkg/safe"
 	"github.com/a980374208/cohavora-server/internal/repo"
 	"github.com/a980374208/cohavora-server/internal/repo/model"
+	rediskeys "github.com/a980374208/cohavora-server/internal/repo/redis"
 )
 
 const (
-	callRingingDuration = 45 * time.Second
-	callSessionHardTTL  = 60 * time.Second
+	callRingingDuration    = 45 * time.Second
+	callSessionHardTTL     = 60 * time.Second
+	acceptedPendingCallTTL = 30 * time.Second
 )
 
 // MeetingStore provides persistent meeting reads and updates for calls and invitees.
@@ -54,9 +57,10 @@ type ContactBlockedChecker interface {
 	CheckBlocked(ctx context.Context, req *dto.CheckBlockedReq) (*dto.CheckBlockedResp, error)
 }
 
-// CallMeetingCreator lazily materializes an immediate meeting room when a direct call is accepted.
+// CallMeetingCreator lazily materializes a meeting room when a direct call is accepted.
 type CallMeetingCreator interface {
 	CreateImmediateMeeting(ctx context.Context, req *dto.CreateImmediateMeetingReq) (*dto.CreateImmediateMeetingResp, error)
+	CreateDirectCallMeeting(ctx context.Context, req *dto.CreateDirectCallMeetingReq) (*dto.CreateDirectCallMeetingResp, error)
 }
 
 // RoomOps defines the narrow LiveKit room operations required by call signaling.
@@ -66,6 +70,7 @@ type RoomOps interface {
 	ListParticipants(ctx context.Context, roomID string) ([]*lklivekit.ParticipantInfo, error)
 	GetParticipantUserIDs(ctx context.Context, roomID string) ([]string, error)
 	GetJoinToken(ctx context.Context, roomID, identity string, metadata *dto.ParticipantMetaData, isListener bool) (string, string, error)
+	GetJoinTokenWithGrant(ctx context.Context, roomID, identity string, metadata *dto.ParticipantMetaData, grant livekit.MediaPublishGrant) (string, string, error)
 	CloseRoom(ctx context.Context, roomID string) error
 }
 
@@ -73,6 +78,60 @@ type RoomOps interface {
 type CallAdmission interface {
 	InvitationAdmissionVersion(ctx context.Context, roomID, userID string) (string, error)
 	GetInvitedJoinToken(ctx context.Context, roomID, userID string, metadata *dto.ParticipantMetaData, admissionVersion string) (string, string, error)
+	GetInvitedJoinTokenWithGrant(ctx context.Context, roomID, userID string, metadata *dto.ParticipantMetaData, admissionVersion string, grant livekit.MediaPublishGrant) (string, string, error)
+}
+
+func computeInvitedMeetingMediaGrant(room *lklivekit.Room, info *model.MeetingInfo, userID string) livekit.MediaPublishGrant {
+	userID = strings.TrimSpace(userID)
+	var meta dto.MeetingMetadata
+	var hasMeta bool
+	if room != nil {
+		if raw := strings.TrimSpace(room.GetMetadata()); raw != "" {
+			if err := json.Unmarshal([]byte(raw), &meta); err == nil {
+				hasMeta = true
+			}
+		}
+	}
+
+	hostID := ""
+	var coHosts []string
+	if info != nil {
+		hostID = strings.TrimSpace(info.CreatorUserID)
+	}
+	if hasMeta && meta.Detail != nil && meta.Detail.Info != nil {
+		if meta.Detail.Info.SystemGenerated != nil && hostID == "" {
+			hostID = strings.TrimSpace(meta.Detail.Info.SystemGenerated.CreatorUserID)
+		}
+		if meta.Detail.Info.CreatorDefinedMeeting != nil {
+			if h := strings.TrimSpace(meta.Detail.Info.CreatorDefinedMeeting.HostUserID); h != "" {
+				hostID = h
+			}
+			coHosts = meta.Detail.Info.CreatorDefinedMeeting.CoHostUserID
+		}
+	}
+	if userID != "" && (userID == hostID || slices.Contains(coHosts, userID)) {
+		return livekit.FullMediaPublishGrant()
+	}
+
+	var setting *dto.MeetingSetting
+	if hasMeta && meta.Detail != nil && meta.Detail.Setting != nil {
+		setting = meta.Detail.Setting
+	} else if info != nil {
+		if rawSetting := strings.TrimSpace(info.Setting); rawSetting != "" && strings.HasPrefix(rawSetting, "{") {
+			var parsed dto.MeetingSetting
+			if err := json.Unmarshal([]byte(rawSetting), &parsed); err == nil {
+				setting = &parsed
+			}
+		}
+	}
+	if setting == nil {
+		return livekit.FullMediaPublishGrant()
+	}
+	return livekit.ComputeAttendeeMediaPublishGrant(
+		setting.CanParticipantsEnableCamera,
+		setting.CanParticipantsUnmuteMicrophone,
+		setting.CanParticipantsShareScreen,
+	)
 }
 
 // Options configures the call Service.
@@ -96,10 +155,16 @@ type webhookSeqMarker struct {
 	event string
 }
 
+type pendingAcceptedEntry struct {
+	payload     json.RawMessage
+	expiresAtMs int64
+}
+
 type memCallStore struct {
-	mu       sync.Mutex
-	sessions map[string]dto.CallSessionDTO
-	active   map[string]string
+	mu              sync.Mutex
+	sessions        map[string]dto.CallSessionDTO
+	active          map[string]string
+	pendingAccepted map[string]pendingAcceptedEntry
 }
 
 // Service implements 1v1 call signaling, meeting invitations, webhook deduplication, and push registration.
@@ -164,8 +229,9 @@ func NewService(opts Options) *Service {
 		ctx:             ctx,
 		cancel:          cancel,
 		memCalls: &memCallStore{
-			sessions: make(map[string]dto.CallSessionDTO),
-			active:   make(map[string]string),
+			sessions:        make(map[string]dto.CallSessionDTO),
+			active:          make(map[string]string),
+			pendingAccepted: make(map[string]pendingAcceptedEntry),
 		},
 		memPush:    newMemPushTokenStore(),
 		seenEvents: make(map[string]int64),
@@ -264,6 +330,9 @@ if ARGV[2] == "accepted" and nowMs > tonumber(sess.expiresAtMs) then
     return {0, "timeout"}
 end
 sess.state = ARGV[2]
+if ARGV[2] == "accepted" and ARGV[3] ~= "" then
+    sess.acceptedSessionID = ARGV[3]
+end
 redis.call("SET", sessKey, cjson.encode(sess), "EX", 30)
 if KEYS[2] ~= sessKey and redis.call("GET", KEYS[2]) == sess.callID then redis.call("DEL", KEYS[2]) end
 if redis.call("GET", KEYS[3]) == sess.callID then redis.call("DEL", KEYS[3]) end
@@ -315,14 +384,30 @@ func sessionIDFromContext(ctx context.Context) string {
 }
 
 func meetingParticipantSessionKey(meetingID, userID string) string {
-	return "om:meeting:participant_session:" + meetingID + ":" + userID
+	return rediskeys.MeetingParticipantSessionKey(meetingID, userID)
 }
 
-func (s *Service) recordParticipantSession(ctx context.Context, meetingID, userID, sessionID string) {
-	if s.rdb == nil || meetingID == "" || userID == "" || sessionID == "" {
+func (s *Service) recordParticipantSessionRequired(ctx context.Context, meetingID, userID, sessionID string) error {
+	if s.rdb == nil || meetingID == "" || userID == "" || strings.TrimSpace(sessionID) == "" {
+		return nil
+	}
+	if err := s.rdb.Set(ctx, meetingParticipantSessionKey(meetingID, userID), strings.TrimSpace(sessionID), 24*time.Hour).Err(); err != nil {
+		return errs.WrapMsg(err, "bind invited participant session failed")
+	}
+	return nil
+}
+
+func (s *Service) clearKickedParticipant(ctx context.Context, meetingID, userID string) {
+	if s.rdb == nil || meetingID == "" || userID == "" {
 		return
 	}
-	_ = s.rdb.Set(ctx, meetingParticipantSessionKey(meetingID, userID), sessionID, 24*time.Hour).Err()
+	if err := s.rdb.Del(ctx, rediskeys.MeetingKickedParticipantKey(meetingID, userID)).Err(); err != nil {
+		logger.FromContext(ctx, s.log).Warn("clear kicked participant marker on invite accept failed",
+			zap.Error(err),
+			zap.String("meetingID", meetingID),
+			zap.String("userID", userID),
+		)
+	}
 }
 
 func (s *Service) clearParticipantSession(ctx context.Context, meetingID, userID string) error {
@@ -578,19 +663,27 @@ func (s *Service) StartCall(ctx context.Context, req *dto.StartCallReq) (*dto.St
 				meetingTitle = meta.Detail.Info.CreatorDefinedMeeting.Title
 			}
 		}
-		// A participant inviting another user cannot downgrade the stored room policy.
-		if !e2eeRequired {
-			if s.meetings == nil {
-				return nil, errs.ErrArgs.WrapMsg("meeting encryption policy unavailable")
-			}
+		// Direct calls are strictly 2-party; never allow meeting_invite to expand a direct_call room.
+		if s.meetings != nil {
 			info, mErr := s.meetings.TakeWithError(ctx, meetingID)
 			if mErr != nil {
 				return nil, errs.WrapMsg(mErr, "read meeting encryption policy")
 			}
-			if info == nil || info.E2EERequired == nil {
-				return nil, errs.ErrArgs.WrapMsg("meeting encryption policy unavailable")
+			if info == nil {
+				return nil, errs.ErrCallNotFound.WrapMsg("meeting not found")
 			}
-			e2eeRequired = *info.E2EERequired
+			if info.MeetingType == model.MeetingTypeDirectCall {
+				return nil, errs.ErrCallPermissionDenied.WrapMsg("cannot invite additional participants into a direct call")
+			}
+			// A participant inviting another user cannot downgrade the stored room policy.
+			if !e2eeRequired {
+				if info.E2EERequired == nil {
+					return nil, errs.ErrArgs.WrapMsg("meeting encryption policy unavailable")
+				}
+				e2eeRequired = *info.E2EERequired
+			}
+		} else if !e2eeRequired {
+			return nil, errs.ErrArgs.WrapMsg("meeting encryption policy unavailable")
 		}
 	}
 
@@ -624,6 +717,7 @@ func (s *Service) StartCall(ctx context.Context, req *dto.StartCallReq) (*dto.St
 	now := time.Now()
 	sess := dto.CallSessionDTO{
 		CallID:           "call_" + uuid.New().String()[:12],
+		CallerSessionID:  callerSID,
 		Mode:             mode,
 		MediaType:        mediaType,
 		CallerUserID:     callerID,
@@ -652,12 +746,10 @@ func (s *Service) StartCall(ctx context.Context, req *dto.StartCallReq) (*dto.St
 	if err := s.saveNewCallSession(ctx, sess); err != nil {
 		return nil, err
 	}
-	if callerSID != "" && s.rdb != nil {
-		_ = s.rdb.Set(ctx, s.callRedisKey("caller_session", sess.CallID), callerSID, callSessionHardTTL).Err()
-	}
 
+	publicSess := sess.Public()
 	if s.eventHub != nil {
-		_ = s.eventHub.PublishEphemeralEvent(ctx, calleeID, events.TypeCallIncoming, sess)
+		_ = s.eventHub.PublishEphemeralEvent(ctx, calleeID, events.TypeCallIncoming, publicSess)
 	}
 	s.dispatchCallWakeAsync(ctx, calleeID, push.WakePayload{
 		Type:        push.EventCallIncoming,
@@ -668,7 +760,7 @@ func (s *Service) StartCall(ctx context.Context, req *dto.StartCallReq) (*dto.St
 
 	s.watchCallTimeoutAsync(ctx, sess.CallID, sess.CallerUserID, sess.CalleeUserID, ringingDur)
 
-	return &dto.StartCallResp{Session: sess}, nil
+	return &dto.StartCallResp{Session: publicSess}, nil
 }
 
 func (s *Service) saveNewCallSession(ctx context.Context, sess dto.CallSessionDTO) error {
@@ -797,6 +889,11 @@ func (s *Service) transitionCallStateFrom(ctx context.Context, callID, fromState
 		return &sess, sess.State, errs.ErrCallAlreadyEnded.WrapMsg("call timed out")
 	}
 	sess.State = targetState
+	if targetState == dto.CallStateAccepted {
+		if sid := sessionIDFromContext(ctx); sid != "" {
+			sess.AcceptedSessionID = sid
+		}
+	}
 	s.memCalls.sessions[callID] = sess
 	if s.memCalls.active[sess.CallerUserID] == callID {
 		delete(s.memCalls.active, sess.CallerUserID)
@@ -824,8 +921,9 @@ func (s *Service) watchCallTimeoutAsync(ctx context.Context, callID, callerID, c
 			return
 		}
 		if s.eventHub != nil {
-			_ = s.eventHub.PublishEphemeralEvent(runCtx, callerID, events.TypeCallTimeout, sess)
-			_ = s.eventHub.PublishEphemeralEvent(runCtx, calleeID, events.TypeCallTimeout, sess)
+			pub := sess.Public()
+			_ = s.eventHub.PublishEphemeralEvent(runCtx, callerID, events.TypeCallTimeout, pub)
+			_ = s.eventHub.PublishEphemeralEvent(runCtx, calleeID, events.TypeCallTimeout, pub)
 		}
 		s.dispatchCallWakeAsync(runCtx, calleeID, push.WakePayload{
 			Type:        push.EventCallTimeout,
@@ -877,18 +975,21 @@ func (s *Service) AcceptCall(ctx context.Context, req *dto.AcceptCallReq) (*dto.
 	var callerCreds *dto.LiveKitCredentials
 
 	if sess.Mode == dto.CallModeDirect {
-		if s.meetingCreator == nil || s.rtc == nil {
+		if s.meetingCreator == nil {
 			s.notifyAcceptCallFailure(ctx, sess, "", false)
 			return nil, errs.ErrInternalServer.WrapMsg("call meeting creator unavailable")
 		}
 		e2ee := sess.E2EERequired
-		createReq := &dto.CreateImmediateMeetingReq{
-			CreatorUserID: sess.CallerUserID,
-			CreatorDefinedMeetingInfo: &dto.CreatorDefinedMeetingInfo{
-				Title:           buildDirectCallTitle(sess.CallerNickname, sess.CalleeNickname),
-				ScheduledTime:   time.Now().Unix(),
-				MeetingDuration: 3600,
-			},
+		directTitle := buildDirectCallTitle(sess.CallerNickname, sess.CalleeNickname)
+		createReq := &dto.CreateDirectCallMeetingReq{
+			CallID:          sess.CallID,
+			CallerUserID:    sess.CallerUserID,
+			CallerSessionID: sess.CallerSessionID,
+			CalleeUserID:    sess.CalleeUserID,
+			CalleeSessionID: handledSID,
+			Title:           directTitle,
+			ScheduledTime:   time.Now().Unix(),
+			MeetingDuration: 3600,
 			Setting: &dto.MeetingSetting{
 				CanParticipantsEnableCamera:     true,
 				CanParticipantsUnmuteMicrophone: true,
@@ -898,61 +999,27 @@ func (s *Service) AcceptCall(ctx context.Context, req *dto.AcceptCallReq) (*dto.
 			},
 			E2EERequired: &e2ee,
 		}
-		rc := reqctx.FromContext(ctx)
-		creatorCtx := reqctx.WithContext(ctx, reqctx.RequestContext{
-			OperationID: rc.OperationID,
-			UserID:      sess.CallerUserID,
-		})
-		createResp, cErr := s.meetingCreator.CreateImmediateMeeting(creatorCtx, createReq)
+		createResp, cErr := s.meetingCreator.CreateDirectCallMeeting(ctx, createReq)
 		if cErr != nil {
 			s.notifyAcceptCallFailure(ctx, sess, "", false)
 			return nil, cErr
 		}
-		if createResp == nil || createResp.Detail == nil || createResp.Detail.Info == nil ||
-			createResp.Detail.Info.SystemGenerated == nil || createResp.LiveKit == nil {
+		if createResp == nil || strings.TrimSpace(createResp.MeetingID) == "" ||
+			createResp.CallerLiveKit == nil || createResp.CalleeLiveKit == nil {
 			s.notifyAcceptCallFailure(ctx, sess, "", false)
-			return nil, errs.ErrInternalServer.WrapMsg("invalid immediate meeting response")
+			return nil, errs.ErrInternalServer.WrapMsg("invalid direct call meeting response")
 		}
-		meetingID := createResp.Detail.Info.SystemGenerated.MeetingID
+		meetingID := strings.TrimSpace(createResp.MeetingID)
 		sess.MeetingID = meetingID
-		sess.MeetingTitle = createReq.CreatorDefinedMeetingInfo.Title
-		if s.meetings != nil {
-			_ = s.meetings.Update(ctx, meetingID, map[string]any{
-				"invitee_user_ids": []string{sess.CalleeUserID},
-				"meeting_type":     model.MeetingTypeDirectCall,
-			})
-		}
-
-		calleeUser, uErr := s.lookupSingleUser(ctx, sess.CalleeUserID)
-		if uErr != nil {
-			s.notifyAcceptCallFailure(ctx, sess, meetingID, true)
-			return nil, errs.WrapMsg(uErr, "get callee user info failed")
-		}
-		if s.eventHub != nil {
-			_ = s.eventHub.ClearUserInMeetingIdle(ctx, sess.CalleeUserID)
-		}
-		calleeToken, liveURL, tErr := s.rtc.GetJoinToken(ctx, meetingID, sess.CalleeUserID, buildParticipantMetaData(calleeUser), false)
-		if tErr != nil {
-			s.notifyAcceptCallFailure(ctx, sess, meetingID, true)
-			return nil, errs.WrapMsg(tErr, "issue callee join token failed")
-		}
-		if s.eventHub != nil {
-			_ = s.eventHub.SetUserInMeeting(ctx, sess.CalleeUserID, meetingID)
-		}
-		s.recordParticipantSession(ctx, meetingID, sess.CalleeUserID, handledSID)
-		if s.rdb != nil {
-			if callerSID, gErr := s.rdb.GetDel(ctx, s.callRedisKey("caller_session", sess.CallID)).Result(); gErr == nil && callerSID != "" {
-				s.recordParticipantSession(ctx, meetingID, sess.CallerUserID, callerSID)
-			}
-		}
+		sess.MeetingTitle = directTitle
 		calleeCreds = dto.LiveKitCredentials{
-			URL:       liveURL,
-			Token:     calleeToken,
+			URL:       createResp.CalleeLiveKit.URL,
+			Token:     createResp.CalleeLiveKit.Token,
 			MeetingID: meetingID,
 		}
 		callerCreds = &dto.LiveKitCredentials{
-			URL:       createResp.LiveKit.URL,
-			Token:     createResp.LiveKit.Token,
+			URL:       createResp.CallerLiveKit.URL,
+			Token:     createResp.CallerLiveKit.Token,
 			MeetingID: meetingID,
 		}
 	} else {
@@ -960,6 +1027,25 @@ func (s *Service) AcceptCall(ctx context.Context, req *dto.AcceptCallReq) (*dto.
 			s.notifyAcceptCallFailure(ctx, sess, "", false)
 			return nil, errs.ErrInternalServer.WrapMsg("rtc client unavailable")
 		}
+		var meetingInfo *model.MeetingInfo
+		if s.meetings != nil {
+			info, mErr := s.meetings.TakeWithError(ctx, sess.MeetingID)
+			if mErr != nil || info == nil || info.Status == model.MeetingStatusCompleted {
+				s.notifyAcceptCallFailure(ctx, sess, "", false)
+				return nil, errs.ErrCallNotFound.WrapMsg("target meeting is no longer active")
+			}
+			if info.MeetingType == model.MeetingTypeDirectCall {
+				s.notifyAcceptCallFailure(ctx, sess, "", false)
+				return nil, errs.ErrCallPermissionDenied.WrapMsg("cannot accept meeting invite into a direct call")
+			}
+			meetingInfo = info
+		}
+		if _, pErr := s.rtc.ListParticipants(ctx, sess.MeetingID); pErr != nil {
+			s.notifyAcceptCallFailure(ctx, sess, "", false)
+			return nil, errs.ErrCallNotFound.WrapMsg("active meeting room not found")
+		}
+		room, _ := s.rtc.GetRoom(ctx, sess.MeetingID)
+		mediaGrant := computeInvitedMeetingMediaGrant(room, meetingInfo, sess.CalleeUserID)
 		calleeUser, uErr := s.lookupSingleUser(ctx, sess.CalleeUserID)
 		if uErr != nil {
 			s.notifyAcceptCallFailure(ctx, sess, "", false)
@@ -972,18 +1058,27 @@ func (s *Service) AcceptCall(ctx context.Context, req *dto.AcceptCallReq) (*dto.
 		var calleeToken, liveURL string
 		var tErr error
 		if s.admission != nil {
-			calleeToken, liveURL, tErr = s.admission.GetInvitedJoinToken(ctx, sess.MeetingID, sess.CalleeUserID, participant, sess.AdmissionVersion)
+			calleeToken, liveURL, tErr = s.admission.GetInvitedJoinTokenWithGrant(ctx, sess.MeetingID, sess.CalleeUserID, participant, sess.AdmissionVersion, mediaGrant)
 		} else {
-			calleeToken, liveURL, tErr = s.rtc.GetJoinToken(ctx, sess.MeetingID, sess.CalleeUserID, participant, false)
+			calleeToken, liveURL, tErr = s.rtc.GetJoinTokenWithGrant(ctx, sess.MeetingID, sess.CalleeUserID, participant, mediaGrant)
 		}
 		if tErr != nil {
 			s.notifyAcceptCallFailure(ctx, sess, "", false)
 			return nil, errs.WrapMsg(tErr, "issue invite join token failed")
 		}
+		if bErr := s.recordParticipantSessionRequired(ctx, sess.MeetingID, sess.CalleeUserID, handledSID); bErr != nil {
+			if evictor, ok := s.admission.(interface {
+				EvictParticipantSession(context.Context, string, string) error
+			}); ok {
+				_ = evictor.EvictParticipantSession(context.WithoutCancel(ctx), sess.MeetingID, sess.CalleeUserID)
+			}
+			s.notifyAcceptCallFailure(ctx, sess, "", false)
+			return nil, bErr
+		}
+		s.clearKickedParticipant(ctx, sess.MeetingID, sess.CalleeUserID)
 		if s.eventHub != nil {
 			_ = s.eventHub.SetUserInMeeting(ctx, sess.CalleeUserID, sess.MeetingID)
 		}
-		s.recordParticipantSession(ctx, sess.MeetingID, sess.CalleeUserID, handledSID)
 		calleeCreds = dto.LiveKitCredentials{
 			URL:       liveURL,
 			Token:     calleeToken,
@@ -991,20 +1086,41 @@ func (s *Service) AcceptCall(ctx context.Context, req *dto.AcceptCallReq) (*dto.
 		}
 	}
 
+	publicSess := sess.Public()
+	callerAcceptedPayload := map[string]any{
+		"session": publicSess,
+	}
+	if callerCreds != nil {
+		callerAcceptedPayload["liveKit"] = callerCreds
+	}
+	callerSID := strings.TrimSpace(sess.CallerSessionID)
+	if callerSID != "" {
+		s.storePendingAcceptedCall(ctx, sess.CallerUserID, callerSID, callerAcceptedPayload)
+	}
 	if s.eventHub != nil {
-		payload := map[string]any{
-			"session": sess,
+		if callerSID != "" {
+			_ = s.eventHub.PublishEphemeralEventToSessions(ctx, sess.CallerUserID, []string{callerSID}, events.TypeCallAccepted, callerAcceptedPayload)
+			_ = s.eventHub.PublishEphemeralEventExcludingSessions(ctx, sess.CallerUserID, []string{callerSID}, events.TypeCallHandledElsewhere, map[string]any{
+				"callID":           sess.CallID,
+				"action":           "accepted",
+				"handledSessionID": callerSID,
+			})
+		} else {
+			_ = s.eventHub.PublishEphemeralEvent(ctx, sess.CallerUserID, events.TypeCallAccepted, callerAcceptedPayload)
 		}
-		if callerCreds != nil {
-			payload["liveKit"] = callerCreds
-		}
-		_ = s.eventHub.PublishEphemeralEvent(ctx, sess.CallerUserID, events.TypeCallAccepted, payload)
-		_ = s.eventHub.PublishEphemeralEvent(ctx, sess.CalleeUserID, events.TypeCallHandledElsewhere, map[string]any{
+		calleeHandledPayload := map[string]any{
 			"callID":           sess.CallID,
 			"action":           "accepted",
 			"handledSessionID": handledSID,
-			"meetingID":        sess.MeetingID,
-		})
+		}
+		if sess.Mode != dto.CallModeDirect {
+			calleeHandledPayload["meetingID"] = sess.MeetingID
+		}
+		if handledSID != "" {
+			_ = s.eventHub.PublishEphemeralEventExcludingSessions(ctx, sess.CalleeUserID, []string{handledSID}, events.TypeCallHandledElsewhere, calleeHandledPayload)
+		} else {
+			_ = s.eventHub.PublishEphemeralEvent(ctx, sess.CalleeUserID, events.TypeCallHandledElsewhere, calleeHandledPayload)
+		}
 	}
 	s.dispatchCallWakeAsync(ctx, sess.CalleeUserID, push.WakePayload{
 		Type:        push.EventCallEnded,
@@ -1014,7 +1130,7 @@ func (s *Service) AcceptCall(ctx context.Context, req *dto.AcceptCallReq) (*dto.
 	})
 
 	return &dto.AcceptCallResp{
-		Session: *sess,
+		Session: publicSess,
 		LiveKit: &calleeCreds,
 	}, nil
 }
@@ -1051,7 +1167,7 @@ func (s *Service) RejectCall(ctx context.Context, req *dto.RejectCallReq) (*dto.
 		return nil, err
 	}
 	if s.eventHub != nil {
-		_ = s.eventHub.PublishEphemeralEvent(ctx, sess.CallerUserID, events.TypeCallRejected, sess)
+		_ = s.eventHub.PublishEphemeralEvent(ctx, sess.CallerUserID, events.TypeCallRejected, sess.Public())
 		_ = s.eventHub.PublishEphemeralEvent(ctx, sess.CalleeUserID, events.TypeCallHandledElsewhere, map[string]any{
 			"callID":           sess.CallID,
 			"action":           "rejected",
@@ -1101,7 +1217,7 @@ func (s *Service) CancelCall(ctx context.Context, req *dto.CancelCallReq) (*dto.
 		if targetState == dto.CallStateTimeout {
 			evtType = events.TypeCallTimeout
 		}
-		_ = s.eventHub.PublishEphemeralEvent(ctx, sess.CalleeUserID, evtType, sess)
+		_ = s.eventHub.PublishEphemeralEvent(ctx, sess.CalleeUserID, evtType, sess.Public())
 	}
 	wakeType := push.EventCallCancelled
 	if targetState == dto.CallStateTimeout {
@@ -1156,7 +1272,73 @@ func (s *Service) GetActiveIncomingCall(ctx context.Context, req *dto.GetActiveI
 	if sess.CalleeUserID != userID || sess.State != dto.CallStateRinging || time.Now().UnixMilli() > sess.ExpiresAtMs {
 		return &dto.GetActiveIncomingCallResp{}, nil
 	}
-	return &dto.GetActiveIncomingCallResp{Session: sess}, nil
+	publicSess := sess.Public()
+	return &dto.GetActiveIncomingCallResp{Session: &publicSess}, nil
+}
+
+func (s *Service) storePendingAcceptedCall(ctx context.Context, userID, sessionID string, payload map[string]any) {
+	if s == nil || userID == "" || sessionID == "" || payload == nil {
+		return
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	keySuffix := userID + ":" + sessionID
+	if s.rdb != nil {
+		if err := s.rdb.Set(ctx, s.callRedisKey("accepted_pending", keySuffix), string(raw), acceptedPendingCallTTL).Err(); err != nil {
+			logger.FromContext(ctx, s.log).Warn("store pending accepted call failed",
+				zap.Error(err),
+				zap.String("userID", userID),
+			)
+		}
+		return
+	}
+	s.memCalls.mu.Lock()
+	if s.memCalls.pendingAccepted == nil {
+		s.memCalls.pendingAccepted = make(map[string]pendingAcceptedEntry)
+	}
+	s.memCalls.pendingAccepted[keySuffix] = pendingAcceptedEntry{
+		payload:     json.RawMessage(raw),
+		expiresAtMs: time.Now().Add(acceptedPendingCallTTL).UnixMilli(),
+	}
+	s.memCalls.mu.Unlock()
+}
+
+// ConsumePendingAcceptedCall atomically pops a short-lived accepted call credential payload
+// bound strictly to (userID, sessionID) for caller WebSocket flash-disconnect recovery.
+func (s *Service) ConsumePendingAcceptedCall(ctx context.Context, userID, sessionID string) (json.RawMessage, error) {
+	userID = strings.TrimSpace(userID)
+	sessionID = strings.TrimSpace(sessionID)
+	if s == nil || userID == "" || sessionID == "" {
+		return nil, nil
+	}
+	keySuffix := userID + ":" + sessionID
+	if s.rdb != nil {
+		raw, err := s.rdb.GetDel(ctx, s.callRedisKey("accepted_pending", keySuffix)).Result()
+		if errors.Is(err, goredis.Nil) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(raw) == "" {
+			return nil, nil
+		}
+		return json.RawMessage(raw), nil
+	}
+	nowMs := time.Now().UnixMilli()
+	s.memCalls.mu.Lock()
+	defer s.memCalls.mu.Unlock()
+	entry, ok := s.memCalls.pendingAccepted[keySuffix]
+	if !ok {
+		return nil, nil
+	}
+	delete(s.memCalls.pendingAccepted, keySuffix)
+	if entry.expiresAtMs > 0 && nowMs > entry.expiresAtMs {
+		return nil, nil
+	}
+	return entry.payload, nil
 }
 
 // CancelPendingMeetingInvite cancels any active ringing meeting_invite for userID into meetingID.
@@ -1214,6 +1396,9 @@ func (s *Service) SetMeetingInvitees(ctx context.Context, req *dto.SetMeetingInv
 	info, err := s.meetings.TakeWithError(ctx, meetingID)
 	if err != nil {
 		return nil, err
+	}
+	if info.MeetingType == model.MeetingTypeDirectCall {
+		return nil, errs.ErrMeetingAuthCheck.WrapMsg("direct call invitees cannot be modified")
 	}
 	if opUserID != "" && info.CreatorUserID != opUserID {
 		return nil, errs.ErrMeetingAuthCheck.WrapMsg("only creator can manage meeting invitees")
@@ -1281,7 +1466,10 @@ func (s *Service) GetMeetingInviteesBatch(ctx context.Context, req *dto.GetMeeti
 		return nil, err
 	}
 	for _, m := range meetings {
-		if m != nil && len(m.InviteeUserIDs) > 0 {
+		if m == nil || m.MeetingType == model.MeetingTypeDirectCall {
+			continue
+		}
+		if len(m.InviteeUserIDs) > 0 {
 			if m.CreatorUserID != userID {
 				meta := s.loadRoomMetadata(ctx, m.MeetingID)
 				if !isMeetingHostOrCoHost(meta, m.CreatorUserID, userID) {
@@ -1322,7 +1510,7 @@ func (s *Service) notifyAcceptCallFailure(ctx context.Context, sess *dto.CallSes
 	if s.rdb != nil {
 		_ = s.rdb.Del(compCtx, s.callRedisKey("caller_session", sess.CallID)).Err()
 	}
-	failed := *sess
+	failed := sess.Public()
 	failed.State = dto.CallStateCancelled
 	if s.eventHub != nil {
 		_ = s.eventHub.PublishEphemeralEvent(compCtx, sess.CallerUserID, events.TypeCallCancelled, &failed)

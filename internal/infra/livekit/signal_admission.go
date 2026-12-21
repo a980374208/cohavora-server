@@ -171,10 +171,78 @@ func (c *Client) KickParticipant(ctx context.Context, roomID, identity string) e
 	return c.RemoveParticipant(ctx, roomID, identity)
 }
 
+// EvictParticipantSession revokes identity's active signaling admission generation (if not already
+// host-blocked) and removes the participant from LiveKit if currently connected, without setting a
+// host-kick block so the user may later rejoin via a fresh authenticated JoinMeeting.
+func (c *Client) EvictParticipantSession(ctx context.Context, roomID, identity string) error {
+	if c != nil && c.admission != nil {
+		lockCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		key := admissionKey(roomID, identity)
+		unlock, err := c.admission.lock(lockCtx, key)
+		if err != nil {
+			return err
+		}
+		val, getErr := c.admission.redis.Get(lockCtx, key).Result()
+		if getErr != nil && !errors.Is(getErr, goredis.Nil) {
+			unlock()
+			return getErr
+		}
+		if val != "" && !strings.HasPrefix(val, blockedAdmission) {
+			if delErr := c.admission.redis.Del(lockCtx, key).Err(); delErr != nil {
+				unlock()
+				return delErr
+			}
+		}
+		unlock()
+	}
+	err := c.RemoveParticipant(ctx, roomID, identity)
+	if err != nil && (errors.Is(err, errs.ErrRecordNotFound) || errs.IsCode(err, errs.RecordNotFoundError)) {
+		return nil
+	}
+	return err
+}
+
+// ClearParticipantBlock removes a host-kick admission block for (roomID, identity) when
+// an authorized organizer explicitly re-invites the participant.
+func (c *Client) ClearParticipantBlock(ctx context.Context, roomID, identity string) error {
+	if c == nil || c.admission == nil {
+		return nil
+	}
+	lockCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	key := admissionKey(roomID, identity)
+	unlock, err := c.admission.lock(lockCtx, key)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	val, getErr := c.admission.redis.Get(lockCtx, key).Result()
+	if getErr != nil {
+		if errors.Is(getErr, goredis.Nil) {
+			return nil
+		}
+		return getErr
+	}
+	if strings.HasPrefix(val, blockedAdmission) {
+		return c.admission.redis.Del(lockCtx, key).Err()
+	}
+	return nil
+}
+
 // GetInvitedJoinToken issues a join token only if admissionVer matches the current
 // admission snapshot for (roomID, identity), unblocking a kicked participant on re-invite.
 func (c *Client) GetInvitedJoinToken(ctx context.Context, roomID, identity string, metadata *dto.ParticipantMetaData, admissionVer string) (string, string, error) {
-	return c.getJoinToken(ctx, roomID, identity, metadata, false, &admissionVer)
+	return c.GetInvitedJoinTokenWithGrant(ctx, roomID, identity, metadata, admissionVer, MediaPublishGrant{
+		Restricted:     false,
+		CanPublish:     true,
+		CanPublishData: true,
+	})
+}
+
+// GetInvitedJoinTokenWithGrant issues an invitation-bound join token with explicit SFU media publish permissions.
+func (c *Client) GetInvitedJoinTokenWithGrant(ctx context.Context, roomID, identity string, metadata *dto.ParticipantMetaData, admissionVer string, grant MediaPublishGrant) (string, string, error) {
+	return c.getJoinToken(ctx, roomID, identity, metadata, grant, &admissionVer)
 }
 
 // InvitationAdmissionVersion snapshots the current admission state for (roomID, identity)

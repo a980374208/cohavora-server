@@ -31,10 +31,14 @@ type RouterDeps struct {
 	AgentService     AgentService
 	WebhookService   WebhookService
 	WSGateway        WSGatewayHandler
-	Redis            goredis.UniversalClient
-	LoginLimiter     *mw.IPRateLimiter
-	RefreshLimiter   *mw.DualBucketLimiter
-	LiveKitAPIKey    string
+	Redis               goredis.UniversalClient
+	LoginLimiter        *mw.IPRateLimiter
+	LoginAccountLimiter *mw.DualBucketLimiter
+	RefreshLimiter      *mw.DualBucketLimiter
+	PasswordLimiter     *mw.DualBucketLimiter
+	MeetingJoinLimiter  *mw.DualBucketLimiter
+	MeetingTokenLimiter *mw.DualBucketLimiter
+	LiveKitAPIKey       string
 	LiveKitAPISecret string
 	Logger           *zap.Logger
 	ExtraMiddleware  []gin.HandlerFunc
@@ -97,9 +101,25 @@ func RegisterRoutes(engine *gin.Engine, deps RouterDeps) {
 	if loginLimiter == nil {
 		loginLimiter = mw.NewRedisIPRateLimiter(deps.Redis, "login", 120, time.Minute)
 	}
+	loginAccountLimiter := deps.LoginAccountLimiter
+	if loginAccountLimiter == nil {
+		loginAccountLimiter = mw.NewDualBucketLimiter(deps.Redis, "login_account", 20, 120, time.Minute)
+	}
 	refreshLimiter := deps.RefreshLimiter
 	if refreshLimiter == nil {
 		refreshLimiter = mw.NewDualBucketLimiter(deps.Redis, "refresh", 10, 600, time.Minute)
+	}
+	passwordLimiter := deps.PasswordLimiter
+	if passwordLimiter == nil {
+		passwordLimiter = mw.NewDualBucketLimiter(deps.Redis, "password_update", 10, 60, time.Minute)
+	}
+	meetingJoinLimiter := deps.MeetingJoinLimiter
+	if meetingJoinLimiter == nil {
+		meetingJoinLimiter = mw.NewDualBucketLimiter(deps.Redis, "meeting_join", 30, 300, time.Minute)
+	}
+	meetingTokenLimiter := deps.MeetingTokenLimiter
+	if meetingTokenLimiter == nil {
+		meetingTokenLimiter = mw.NewDualBucketLimiter(deps.Redis, "meeting_token", 60, 600, time.Minute)
 	}
 
 	webhookSvc := deps.WebhookService
@@ -109,10 +129,12 @@ func RegisterRoutes(engine *gin.Engine, deps RouterDeps) {
 		}
 	}
 
-	userHandler := NewUserHandler(deps.AuthService, deps.UserService, refreshLimiter)
+	userHandler := NewUserHandler(deps.AuthService, deps.UserService, refreshLimiter).
+		WithRateLimiters(loginAccountLimiter, passwordLimiter)
 	contactHandler := NewContactHandler(deps.ContactService)
 	callHandler := NewCallHandler(deps.CallService)
-	meetingHandler := NewMeetingHandler(deps.MeetingService, deps.AgentService)
+	meetingHandler := NewMeetingHandler(deps.MeetingService, deps.AgentService).
+		WithRateLimiters(meetingJoinLimiter, meetingTokenLimiter)
 	webhookHandler := NewLiveKitWebhookHandler(deps.LiveKitAPIKey, deps.LiveKitAPISecret, webhookSvc, deps.Logger)
 
 	// /user group (11 routes)

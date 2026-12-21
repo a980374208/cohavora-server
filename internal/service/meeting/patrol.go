@@ -309,6 +309,9 @@ func (s *Service) reconcileInProgressMeetings(ctx context.Context, now time.Time
 		if s.isMeetingMetaDirty(ctx, meetingID) {
 			s.reconcileDirtyRoomMetadata(ctx, meetingID)
 		}
+		if s.isMeetingPermDirty(ctx, meetingID) {
+			s.reconcileDirtyRoomPermissions(ctx, meetingID)
+		}
 		if m.MeetingType == model.MeetingTypeDirectCall {
 			s.enforceDirectCallSoloGrace(ctx, m, now)
 		}
@@ -384,6 +387,52 @@ func (s *Service) reconcileDirtyRoomMetadata(ctx context.Context, meetingID stri
 		return nil
 	}); lErr != nil {
 		logger.FromContext(ctx, s.log).Warn("patrol metadata reconcile lock or DB read failed",
+			zap.Error(lErr),
+			zap.String("meetingID", meetingID),
+		)
+	}
+}
+
+func (s *Service) reconcileDirtyRoomPermissions(ctx context.Context, meetingID string) {
+	if s == nil || s.rtc == nil || meetingID == "" {
+		return
+	}
+	if lErr := s.withRoomLock(ctx, meetingID, func() error {
+		if !s.isMeetingPermDirty(ctx, meetingID) {
+			return nil
+		}
+		cur, tErr := s.meetings.TakeWithError(ctx, meetingID)
+		if tErr != nil {
+			if isNotFoundError(tErr) {
+				s.clearMeetingPermDirty(ctx, meetingID)
+				return nil
+			}
+			return tErr
+		}
+		if cur == nil || cur.Status != model.MeetingStatusInProgress {
+			s.clearMeetingPermDirty(ctx, meetingID)
+			return nil
+		}
+		readCtx, readCancel := context.WithTimeout(ctx, patrolRoomRPCTimeout)
+		remote, rErr := s.rtc.GetRoomData(readCtx, meetingID)
+		readCancel()
+		if rErr != nil {
+			if isNotFoundError(rErr) {
+				s.clearMeetingPermDirty(ctx, meetingID)
+				return nil
+			}
+			logger.FromContext(ctx, s.log).Warn("patrol permission reconcile read failed; retaining dirty marker",
+				zap.Error(rErr),
+				zap.String("meetingID", meetingID),
+			)
+			return nil
+		}
+		syncCtx, syncCancel := context.WithTimeout(ctx, patrolRoomRPCTimeout)
+		s.syncRoomParticipantsMediaPermissions(syncCtx, meetingID, remote, cur, nil)
+		syncCancel()
+		return nil
+	}); lErr != nil {
+		logger.FromContext(ctx, s.log).Warn("patrol permission reconcile lock or DB read failed",
 			zap.Error(lErr),
 			zap.String("meetingID", meetingID),
 		)
@@ -543,9 +592,18 @@ func (s *Service) clearSoloSince(ctx context.Context, meetingID string) {
 func (s *Service) cleanupClosedMeetingState(ctx context.Context, m *model.MeetingInfo, activeHumans []string) {
 	s.clearSoloSince(ctx, m.MeetingID)
 	s.clearMeetingMetaDirty(ctx, m.MeetingID)
+	s.clearMeetingPermDirty(ctx, m.MeetingID)
 	users := make(map[string]struct{})
 	if m.CreatorUserID != "" {
 		users[m.CreatorUserID] = struct{}{}
+	}
+	if callerPeer, calleePeer := directCallPeers(m); callerPeer != "" || calleePeer != "" {
+		if callerPeer != "" {
+			users[callerPeer] = struct{}{}
+		}
+		if calleePeer != "" {
+			users[calleePeer] = struct{}{}
+		}
 	}
 	for _, inv := range m.InviteeUserIDs {
 		if inv != "" {

@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	goredis "github.com/redis/go-redis/v9"
@@ -54,7 +55,15 @@ func (s *Service) advanceInviteKeyConfirmation(
 	}
 	isCaller := userID == sess.CallerUserID
 	if isCaller {
-		if callerSID, err := s.rdb.Get(ctx, s.callRedisKey("caller_session", sess.CallID)).Result(); err != nil || callerSID != sid {
+		callerSID := strings.TrimSpace(sess.CallerSessionID)
+		if callerSID == "" {
+			legacySID, err := s.rdb.Get(ctx, s.callRedisKey("caller_session", sess.CallID)).Result()
+			if err != nil {
+				return nil, denied
+			}
+			callerSID = strings.TrimSpace(legacySID)
+		}
+		if callerSID == "" || callerSID != sid {
 			return nil, denied
 		}
 	} else if userID != sess.CalleeUserID {
@@ -127,7 +136,7 @@ func (s *Service) advanceInviteKeyConfirmation(
 			if err != nil {
 				return nil, err
 			}
-			return &dto.AcceptCallResp{Session: *sess, KeyState: &result.InviteKeyState}, nil
+			return &dto.AcceptCallResp{Session: sess.Public(), KeyState: &result.InviteKeyState}, nil
 		}
 	}
 	return nil, denied

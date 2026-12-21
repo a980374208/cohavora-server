@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	lklivekit "github.com/livekit/protocol/livekit"
 	goredis "github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
 
@@ -22,6 +23,7 @@ import (
 	"github.com/a980374208/cohavora-server/internal/pkg/errs"
 	"github.com/a980374208/cohavora-server/internal/pkg/logger"
 	"github.com/a980374208/cohavora-server/internal/pkg/metrics"
+	"github.com/a980374208/cohavora-server/internal/pkg/reqctx"
 	"github.com/a980374208/cohavora-server/internal/repo"
 	"github.com/a980374208/cohavora-server/internal/repo/model"
 	rediskeys "github.com/a980374208/cohavora-server/internal/repo/redis"
@@ -86,6 +88,11 @@ type Service struct {
 	soloSince   map[string]int64
 	dirtyMetaMu sync.Mutex
 	dirtyMeta   map[string]struct{}
+	dirtyPermMu sync.Mutex
+	dirtyPerm   map[string]struct{}
+	memSessMu   sync.RWMutex
+	memSessions map[string]string
+	memKicked   map[string]struct{}
 	patrolMu    sync.Mutex
 	roomLocks   [roomLockShardCount]sync.Mutex
 }
@@ -126,6 +133,8 @@ func NewService(opts Options) *Service {
 		patrolInterval:     patrolInterval,
 		soloSince:          make(map[string]int64),
 		dirtyMeta:          make(map[string]struct{}),
+		memSessions:        make(map[string]string),
+		memKicked:          make(map[string]struct{}),
 	}
 }
 
@@ -329,15 +338,35 @@ func (s *Service) checkUserNotInOtherRoom(ctx context.Context, userID, excludeMe
 	return nil
 }
 
-func (s *Service) bindParticipantSession(ctx context.Context, meetingID, userID, sessionID string) {
-	if s == nil || s.rdb == nil || meetingID == "" || userID == "" {
-		return
+func participantSessionMemKey(meetingID, userID string) string {
+	return meetingID + ":" + userID
+}
+
+func (s *Service) bindParticipantSessionRequired(ctx context.Context, meetingID, userID, sessionID string) error {
+	if s == nil || meetingID == "" || userID == "" {
+		return nil
 	}
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" {
-		return
+		return nil
 	}
-	if err := s.rdb.Set(ctx, rediskeys.MeetingParticipantSessionKey(meetingID, userID), sessionID, participantSessionTTL).Err(); err != nil {
+	if s.rdb != nil {
+		if err := s.rdb.Set(ctx, rediskeys.MeetingParticipantSessionKey(meetingID, userID), sessionID, participantSessionTTL).Err(); err != nil {
+			return errs.WrapMsg(err, "bind participant session failed")
+		}
+		return nil
+	}
+	s.memSessMu.Lock()
+	if s.memSessions == nil {
+		s.memSessions = make(map[string]string)
+	}
+	s.memSessions[participantSessionMemKey(meetingID, userID)] = sessionID
+	s.memSessMu.Unlock()
+	return nil
+}
+
+func (s *Service) bindParticipantSession(ctx context.Context, meetingID, userID, sessionID string) {
+	if err := s.bindParticipantSessionRequired(ctx, meetingID, userID, sessionID); err != nil {
 		logger.FromContext(ctx, s.log).Warn("bind participant session failed",
 			zap.Error(err),
 			zap.String("meetingID", meetingID),
@@ -347,27 +376,130 @@ func (s *Service) bindParticipantSession(ctx context.Context, meetingID, userID,
 }
 
 func (s *Service) getParticipantSession(ctx context.Context, meetingID, userID string) (string, error) {
-	if s == nil || s.rdb == nil || meetingID == "" || userID == "" {
+	if s == nil || meetingID == "" || userID == "" {
 		return "", nil
 	}
-	val, err := s.rdb.Get(ctx, rediskeys.MeetingParticipantSessionKey(meetingID, userID)).Result()
-	if errors.Is(err, goredis.Nil) {
-		return "", nil
+	if s.rdb != nil {
+		val, err := s.rdb.Get(ctx, rediskeys.MeetingParticipantSessionKey(meetingID, userID)).Result()
+		if errors.Is(err, goredis.Nil) {
+			return "", nil
+		}
+		return strings.TrimSpace(val), err
 	}
-	return strings.TrimSpace(val), err
+	s.memSessMu.RLock()
+	val := s.memSessions[participantSessionMemKey(meetingID, userID)]
+	s.memSessMu.RUnlock()
+	return strings.TrimSpace(val), nil
 }
 
 func (s *Service) clearParticipantSession(ctx context.Context, meetingID, userID string) {
-	if s == nil || s.rdb == nil || meetingID == "" || userID == "" {
+	if s == nil || meetingID == "" || userID == "" {
 		return
 	}
-	if err := s.rdb.Del(ctx, rediskeys.MeetingParticipantSessionKey(meetingID, userID)).Err(); err != nil {
-		logger.FromContext(ctx, s.log).Warn("clear participant session failed",
-			zap.Error(err),
-			zap.String("meetingID", meetingID),
-			zap.String("userID", userID),
-		)
+	if s.rdb != nil {
+		if err := s.rdb.Del(ctx, rediskeys.MeetingParticipantSessionKey(meetingID, userID)).Err(); err != nil {
+			logger.FromContext(ctx, s.log).Warn("clear participant session failed",
+				zap.Error(err),
+				zap.String("meetingID", meetingID),
+				zap.String("userID", userID),
+			)
+		}
+		return
 	}
+	s.memSessMu.Lock()
+	delete(s.memSessions, participantSessionMemKey(meetingID, userID))
+	s.memSessMu.Unlock()
+}
+
+func (s *Service) markParticipantKicked(ctx context.Context, meetingID, userID string) error {
+	if s == nil || meetingID == "" || userID == "" {
+		return nil
+	}
+	if s.rdb != nil {
+		if err := s.rdb.Set(ctx, rediskeys.MeetingKickedParticipantKey(meetingID, userID), "1", participantSessionTTL).Err(); err != nil {
+			return errs.WrapMsg(err, "mark participant kicked failed")
+		}
+		return nil
+	}
+	s.memSessMu.Lock()
+	if s.memKicked == nil {
+		s.memKicked = make(map[string]struct{})
+	}
+	s.memKicked[participantSessionMemKey(meetingID, userID)] = struct{}{}
+	s.memSessMu.Unlock()
+	return nil
+}
+
+func (s *Service) isParticipantKicked(ctx context.Context, meetingID, userID string) (bool, error) {
+	if s == nil || meetingID == "" || userID == "" {
+		return false, nil
+	}
+	if s.rdb != nil {
+		exists, err := s.rdb.Exists(ctx, rediskeys.MeetingKickedParticipantKey(meetingID, userID)).Result()
+		if err != nil {
+			return false, errs.WrapMsg(err, "check participant kicked state failed")
+		}
+		return exists > 0, nil
+	}
+	s.memSessMu.RLock()
+	_, kicked := s.memKicked[participantSessionMemKey(meetingID, userID)]
+	s.memSessMu.RUnlock()
+	return kicked, nil
+}
+
+func (s *Service) clearParticipantKicked(ctx context.Context, meetingID, userID string) {
+	if s == nil || meetingID == "" || userID == "" {
+		return
+	}
+	if s.rdb != nil {
+		if err := s.rdb.Del(ctx, rediskeys.MeetingKickedParticipantKey(meetingID, userID)).Err(); err != nil {
+			logger.FromContext(ctx, s.log).Warn("clear kicked participant marker failed",
+				zap.Error(err),
+				zap.String("meetingID", meetingID),
+				zap.String("userID", userID),
+			)
+		}
+		return
+	}
+	s.memSessMu.Lock()
+	delete(s.memKicked, participantSessionMemKey(meetingID, userID))
+	s.memSessMu.Unlock()
+}
+
+func (s *Service) requireMatchingDirectCallSession(ctx context.Context, meetingID, userID string) error {
+	boundSID, sErr := s.getParticipantSession(ctx, meetingID, userID)
+	if sErr != nil {
+		return errs.WrapMsg(sErr, "verify direct call session binding failed")
+	}
+	if boundSID == "" {
+		return nil
+	}
+	ctxSID := strings.TrimSpace(reqctx.FromContext(ctx).SessionID)
+	if ctxSID == "" || ctxSID != boundSID {
+		return errs.ErrMeetingAuthCheck.WrapMsg("direct call is bound to another session")
+	}
+	return nil
+}
+
+func (s *Service) authorizeDirectCallSession(ctx context.Context, meetingID, userID string, allowRebindWhenUnbound bool) error {
+	boundSID, sErr := s.getParticipantSession(ctx, meetingID, userID)
+	if sErr != nil {
+		return errs.WrapMsg(sErr, "verify direct call session binding failed")
+	}
+	ctxSID := strings.TrimSpace(reqctx.FromContext(ctx).SessionID)
+	if boundSID != "" {
+		if ctxSID == "" || ctxSID != boundSID {
+			return errs.ErrMeetingAuthCheck.WrapMsg("direct call is bound to another session")
+		}
+		return s.bindParticipantSessionRequired(ctx, meetingID, userID, ctxSID)
+	}
+	if !allowRebindWhenUnbound {
+		return errs.ErrMeetingAuthCheck.WrapMsg("direct call session binding missing")
+	}
+	if ctxSID != "" {
+		return s.bindParticipantSessionRequired(ctx, meetingID, userID, ctxSID)
+	}
+	return nil
 }
 
 func (s *Service) setUserInMeeting(ctx context.Context, userID, meetingID string) {
@@ -490,6 +622,188 @@ func (s *Service) isMeetingMetaDirty(ctx context.Context, meetingID string) bool
 	return ok
 }
 
+func (s *Service) markMeetingPermDirty(ctx context.Context, meetingID string) {
+	if s == nil || meetingID == "" {
+		return
+	}
+	s.dirtyPermMu.Lock()
+	if s.dirtyPerm == nil {
+		s.dirtyPerm = make(map[string]struct{})
+	}
+	s.dirtyPerm[meetingID] = struct{}{}
+	s.dirtyPermMu.Unlock()
+
+	if s.rdb != nil {
+		if err := s.rdb.Set(ctx, rediskeys.MeetingPermDirtyKey(meetingID), "1", meetingMetaDirtyTTL).Err(); err != nil {
+			logger.FromContext(ctx, s.log).Warn("mark meeting permission dirty in redis failed",
+				zap.Error(err),
+				zap.String("meetingID", meetingID),
+			)
+		}
+	}
+}
+
+func (s *Service) clearMeetingPermDirty(ctx context.Context, meetingID string) {
+	if s == nil || meetingID == "" {
+		return
+	}
+	s.dirtyPermMu.Lock()
+	if s.dirtyPerm != nil {
+		delete(s.dirtyPerm, meetingID)
+	}
+	s.dirtyPermMu.Unlock()
+
+	if s.rdb != nil {
+		if err := s.rdb.Del(ctx, rediskeys.MeetingPermDirtyKey(meetingID)).Err(); err != nil {
+			logger.FromContext(ctx, s.log).Warn("clear meeting permission dirty key in redis failed",
+				zap.Error(err),
+				zap.String("meetingID", meetingID),
+			)
+		}
+	}
+}
+
+func (s *Service) isMeetingPermDirty(ctx context.Context, meetingID string) bool {
+	if s == nil || meetingID == "" {
+		return false
+	}
+	if s.rdb != nil {
+		n, err := s.rdb.Exists(ctx, rediskeys.MeetingPermDirtyKey(meetingID)).Result()
+		if err == nil && n > 0 {
+			return true
+		}
+	}
+	s.dirtyPermMu.Lock()
+	_, ok := s.dirtyPerm[meetingID]
+	s.dirtyPermMu.Unlock()
+	return ok
+}
+
+func (s *Service) isActiveHumanParticipantInRoom(ctx context.Context, meetingID, userID string) (bool, error) {
+	userID = strings.TrimSpace(userID)
+	if s == nil || s.rtc == nil || meetingID == "" || userID == "" || strings.HasPrefix(userID, livekit.AgentIdentityPrefix) {
+		return false, nil
+	}
+	participants, err := s.rtc.ListParticipants(ctx, meetingID)
+	if err != nil {
+		if isNotFoundError(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	for _, p := range participants {
+		if p == nil {
+			continue
+		}
+		if p.GetIdentity() == userID && p.GetState() != lklivekit.ParticipantInfo_DISCONNECTED {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// syncRoomParticipantsMediaPermissions synchronizes SFU publish permissions (and mutes newly disallowed tracks)
+// for connected non-agent participants. When targetUserIDs is empty, all connected non-agent participants are reconciled.
+func (s *Service) syncRoomParticipantsMediaPermissions(
+	ctx context.Context,
+	meetingID string,
+	meta *dto.MeetingMetadata,
+	info *model.MeetingInfo,
+	targetUserIDs []string,
+) bool {
+	if s == nil || s.rtc == nil || meetingID == "" {
+		return true
+	}
+	participants, err := s.rtc.ListParticipants(ctx, meetingID)
+	if err != nil {
+		if isNotFoundError(err) {
+			s.clearMeetingPermDirty(ctx, meetingID)
+			return true
+		}
+		logger.FromContext(ctx, s.log).Warn("list participants for SFU permission sync failed; marking dirty",
+			zap.Error(err),
+			zap.String("meetingID", meetingID),
+		)
+		s.markMeetingPermDirty(ctx, meetingID)
+		return false
+	}
+
+	var filterSet map[string]struct{}
+	if len(targetUserIDs) > 0 {
+		filterSet = make(map[string]struct{}, len(targetUserIDs))
+		for _, id := range cleanNonEmpty(targetUserIDs) {
+			filterSet[id] = struct{}{}
+		}
+	}
+
+	allConverged := true
+	for _, p := range participants {
+		if p == nil {
+			continue
+		}
+		id := strings.TrimSpace(p.GetIdentity())
+		if id == "" || strings.HasPrefix(id, livekit.AgentIdentityPrefix) || p.GetState() == lklivekit.ParticipantInfo_DISCONNECTED {
+			continue
+		}
+		if filterSet != nil {
+			if _, ok := filterSet[id]; !ok {
+				continue
+			}
+		}
+
+		grant := buildParticipantMediaGrant(meta, info, id)
+		canPublish, _, allowedSources := livekit.EffectiveMediaGrant(grant)
+		needPermUpdate := p.GetPermission() == nil || !livekit.MediaPublishGrantMatchesPermission(grant, p.GetPermission())
+		if needPermUpdate {
+			var lastErr error
+			for attempt := 0; attempt < 2; attempt++ {
+				lastErr = s.rtc.UpdateParticipantPermission(ctx, meetingID, id, grant)
+				if lastErr == nil || isNotFoundError(lastErr) {
+					lastErr = nil
+					break
+				}
+			}
+			if lastErr != nil {
+				allConverged = false
+				logger.FromContext(ctx, s.log).Warn("sync participant SFU permission failed; queuing patrol reconciliation",
+					zap.Error(lastErr),
+					zap.String("meetingID", meetingID),
+					zap.String("userID", id),
+				)
+				continue
+			}
+		}
+
+		if !canPublish || len(allowedSources) < 4 {
+			var muteErr error
+			for attempt := 0; attempt < 2; attempt++ {
+				muteErr = s.rtc.MuteDisallowedParticipantTracks(ctx, meetingID, id, allowedSources)
+				if muteErr == nil || isNotFoundError(muteErr) {
+					muteErr = nil
+					break
+				}
+			}
+			if muteErr != nil {
+				allConverged = false
+				logger.FromContext(ctx, s.log).Warn("mute disallowed participant tracks failed; queuing patrol reconciliation",
+					zap.Error(muteErr),
+					zap.String("meetingID", meetingID),
+					zap.String("userID", id),
+				)
+			}
+		}
+	}
+
+	if !allConverged {
+		s.markMeetingPermDirty(ctx, meetingID)
+		return false
+	}
+	if len(targetUserIDs) == 0 {
+		s.clearMeetingPermDirty(ctx, meetingID)
+	}
+	return true
+}
+
 func (s *Service) lookupUsersMap(ctx context.Context, userIDs []string) (map[string]*model.User, error) {
 	cleanIDs := cleanNonEmpty(userIDs)
 	if s == nil || s.users == nil || len(cleanIDs) == 0 {
@@ -567,6 +881,7 @@ func sanitizeDetailForRoomMetadata(detail *dto.MeetingInfoSetting) *dto.MeetingI
 			cd := *detail.Info.CreatorDefinedMeeting
 			// Room metadata must never expose the meeting join password.
 			cd.Password = ""
+			cd.HasPassword = false
 			if detail.Info.CreatorDefinedMeeting.CoHostUserID != nil {
 				cd.CoHostUserID = append([]string(nil), detail.Info.CreatorDefinedMeeting.CoHostUserID...)
 			}

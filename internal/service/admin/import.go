@@ -16,13 +16,18 @@ import (
 	"github.com/a980374208/cohavora-server/internal/dto"
 	"github.com/a980374208/cohavora-server/internal/pkg/errs"
 	"github.com/a980374208/cohavora-server/internal/pkg/password"
+	"github.com/a980374208/cohavora-server/internal/pkg/urlguard"
 	"github.com/a980374208/cohavora-server/internal/pkg/xlsx"
 	"github.com/a980374208/cohavora-server/internal/repo/model"
+	redisrepo "github.com/a980374208/cohavora-server/internal/repo/redis"
 )
 
 const (
-	maxJobTitleRunes  = 64
-	maxSignatureRunes = 128
+	maxJobTitleRunes          = 64
+	maxSignatureRunes         = 128
+	orgWriteLockTTL           = 30 * time.Second
+	orgWriteLockWaitTimeout   = 15 * time.Second
+	orgWriteLockRetryInterval = 25 * time.Millisecond
 )
 
 type preparedImportItem struct {
@@ -54,6 +59,14 @@ func (s *Service) ImportUsers(ctx context.Context, rows []xlsx.ImportUserRow) (*
 	if s.contacts == nil {
 		return nil, errs.ErrInternalServer.WrapMsg("contact store unavailable")
 	}
+	if s.importSem != nil {
+		select {
+		case s.importSem <- struct{}{}:
+			defer func() { <-s.importSem }()
+		case <-ctx.Done():
+			return nil, errs.ErrArgs.WrapMsg("import request canceled or timed out while waiting for import slot")
+		}
+	}
 
 	items, hashIndices, err := s.prepareImportItems(ctx, rows)
 	if err != nil {
@@ -63,66 +76,70 @@ func (s *Service) ImportUsers(ctx context.Context, rows []xlsx.ImportUserRow) (*
 		return nil, err
 	}
 
-	existingDeptIDs, deptNameByID := s.loadDepartmentCatalog(ctx)
-	deptCache := make(map[string]deptResolveEntry)
 	var (
-		orgCode          string
+		newVer           int64
 		createdUserIDs   []string
 		updatedUserIDs   []string
 		createdDeptPaths []string
 	)
+	if err := s.withOrgWriteLock(ctx, func() error {
+		existingDeptIDs, deptNameByID := s.loadDepartmentCatalog(ctx)
+		deptCache := make(map[string]deptResolveEntry)
+		var orgCode string
 
-	ensureOrgCode := func() (string, error) {
-		if orgCode != "" {
+		ensureOrgCode := func() (string, error) {
+			if orgCode != "" {
+				return orgCode, nil
+			}
+			code, codeErr := s.contacts.EnsureOrgCode(ctx)
+			if codeErr != nil {
+				return "", codeErr
+			}
+			orgCode = code
 			return orgCode, nil
 		}
-		code, codeErr := s.contacts.EnsureOrgCode(ctx)
-		if codeErr != nil {
-			return "", codeErr
-		}
-		orgCode = code
-		return orgCode, nil
-	}
 
-	for i := range items {
-		item := &items[i]
-		var (
-			deptIDs   []string
-			deptNames []string
-		)
-		if item.deptPath != "" {
-			resolved, created, deptErr := s.resolveImportDepartment(ctx, item.deptPath, existingDeptIDs, deptNameByID, deptCache)
-			if deptErr != nil {
-				return nil, deptErr
+		for i := range items {
+			item := &items[i]
+			var (
+				deptIDs   []string
+				deptNames []string
+			)
+			if item.deptPath != "" {
+				resolved, created, deptErr := s.resolveImportDepartment(ctx, item.deptPath, existingDeptIDs, deptNameByID, deptCache)
+				if deptErr != nil {
+					return deptErr
+				}
+				if created {
+					createdDeptPaths = append(createdDeptPaths, item.deptPath)
+				}
+				if resolved.leafDeptID != "" {
+					deptIDs = []string{resolved.leafDeptID}
+				}
+				if resolved.leafDeptName != "" {
+					deptNames = []string{resolved.leafDeptName}
+				}
 			}
-			if created {
-				createdDeptPaths = append(createdDeptPaths, item.deptPath)
-			}
-			if resolved.leafDeptID != "" {
-				deptIDs = []string{resolved.leafDeptID}
-			}
-			if resolved.leafDeptName != "" {
-				deptNames = []string{resolved.leafDeptName}
+
+			if item.existing == nil {
+				uid, createErr := s.createImportedUser(ctx, item, deptIDs, deptNames, ensureOrgCode)
+				if createErr != nil {
+					return createErr
+				}
+				createdUserIDs = append(createdUserIDs, uid)
+			} else {
+				uid, updateErr := s.updateImportedUser(ctx, item, deptIDs, deptNames, deptNameByID, ensureOrgCode)
+				if updateErr != nil {
+					return updateErr
+				}
+				updatedUserIDs = append(updatedUserIDs, uid)
 			}
 		}
 
-		if item.existing == nil {
-			uid, createErr := s.createImportedUser(ctx, item, deptIDs, deptNames, ensureOrgCode)
-			if createErr != nil {
-				return nil, createErr
-			}
-			createdUserIDs = append(createdUserIDs, uid)
-		} else {
-			uid, updateErr := s.updateImportedUser(ctx, item, deptIDs, deptNames, deptNameByID, ensureOrgCode)
-			if updateErr != nil {
-				return nil, updateErr
-			}
-			updatedUserIDs = append(updatedUserIDs, uid)
-		}
-	}
-
-	newVer, err := s.contacts.BumpOrgTreeVersion(ctx, time.Now().UnixMilli())
-	if err != nil {
+		var bumpErr error
+		newVer, bumpErr = s.contacts.BumpOrgTreeVersion(ctx, time.Now().UnixMilli())
+		return bumpErr
+	}); err != nil {
 		return nil, err
 	}
 
@@ -145,6 +162,31 @@ func (s *Service) ImportUsers(ctx context.Context, rows []xlsx.ImportUserRow) (*
 		CreatedDeptPaths:  createdDeptPaths,
 		OrgTreeNotifiedTo: notifiedTo,
 	}, nil
+}
+
+func (s *Service) withOrgWriteLock(ctx context.Context, fn func() error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.rdb != nil {
+		lockCtx, cancel := context.WithTimeout(ctx, orgWriteLockWaitTimeout)
+		release, err := redisrepo.AcquireDistributedLock(
+			lockCtx,
+			s.rdb,
+			redisrepo.OrgWriteLockKey(),
+			orgWriteLockTTL,
+			orgWriteLockRetryInterval,
+		)
+		cancel()
+		if err != nil {
+			return errs.WrapMsg(err, "acquire organization write lock failed")
+		}
+		defer release()
+	}
+	return fn()
 }
 
 func (s *Service) prepareImportItems(ctx context.Context, rows []xlsx.ImportUserRow) ([]preparedImportItem, []int, error) {
@@ -181,6 +223,10 @@ func (s *Service) prepareImportItems(ctx context.Context, rows []xlsx.ImportUser
 				return nil, nil, errs.ErrArgs.WrapMsg(fmt.Sprintf("row %d (%s): %s", i+1, account, err.Msg()))
 			}
 			needHash = true
+		}
+
+		if err := urlguard.ValidateAvatarURL(raw.AvatarURL); err != nil {
+			return nil, nil, errs.ErrArgs.WrapMsg(fmt.Sprintf("row %d (%s): %s", i+1, account, err.Error()))
 		}
 
 		items[i] = preparedImportItem{
@@ -468,6 +514,23 @@ func (s *Service) updateImportedUser(
 	if item.hashedPassword != "" {
 		if _, err := s.users.UpdatePassword(ctx, u.UserID, u.Account, item.hashedPassword); err != nil {
 			return "", err
+		}
+		if s.rdb != nil {
+			if delErr := s.rdb.Del(ctx, redisrepo.AdminTokenKey(u.UserID)).Err(); delErr != nil {
+				s.log.Warn("delete admin token on imported user password update failed",
+					zap.String("userID", u.UserID),
+					zap.Error(delErr),
+				)
+			}
+		}
+		if s.auth != nil {
+			if _, rErr := s.auth.RevokeAllUserSessions(ctx, &dto.RevokeAllUserSessionsReq{
+				UserID:    u.UserID,
+				Reason:    model.RevokeReasonPasswordChanged,
+				BumpEpoch: false,
+			}); rErr != nil {
+				return "", rErr
+			}
 		}
 	}
 

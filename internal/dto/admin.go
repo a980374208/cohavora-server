@@ -31,9 +31,10 @@ type AdminMeResp struct {
 
 // ForceLogoutUserReq represents POST /admin/user/force_logout input.
 type ForceLogoutUserReq struct {
-	UserID    string `json:"userID"`
-	Reason    string `json:"reason,omitempty"`
-	BumpEpoch *bool  `json:"bumpEpoch,omitempty"`
+	UserID         string `json:"userID"`
+	Reason         string `json:"reason,omitempty"`
+	BumpEpoch      *bool  `json:"bumpEpoch,omitempty"`
+	OperatorUserID string `json:"-"`
 }
 
 // ImportUsersResp summarizes a bulk JSON or XLSX user & department import batch.

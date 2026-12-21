@@ -11,8 +11,10 @@ import (
 	"errors"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	goredis "github.com/redis/go-redis/v9"
 	"go.uber.org/zap"
 
@@ -27,7 +29,21 @@ import (
 	redisrepo "github.com/a980374208/cohavora-server/internal/repo/redis"
 )
 
-const defaultAdminTokenTTL = 24 * time.Hour
+const (
+	defaultAdminTokenTTL         = 24 * time.Hour
+	defaultMaxConcurrentImports  = 2
+	founderStatusLockRedisKey    = "cohavora:admin:founder_status_lock"
+	founderStatusLockTTL         = 5 * time.Second
+	founderStatusLockRetryCount  = 20
+	founderStatusLockRetryDelay  = 25 * time.Millisecond
+)
+
+var releaseFounderLockScript = goredis.NewScript(`
+if redis.call("GET", KEYS[1]) == ARGV[1] then
+	return redis.call("DEL", KEYS[1])
+end
+return 0
+`)
 
 // AuthAdminOps defines the session and account-status operations delegated to auth.Service.
 type AuthAdminOps interface {
@@ -46,27 +62,30 @@ type Options struct {
 	OrgFounders   []string
 	EventHub      *events.Hub
 	Metrics       *metrics.Registry
-	Logger        *zap.Logger
-	BcryptWorkers int
+	Logger               *zap.Logger
+	BcryptWorkers        int
+	MaxConcurrentImports int
 	// HashFunc overrides password.Hash strictly for testing bounded bcrypt concurrency.
 	HashFunc func(string) (string, error)
 }
 
 // Service implements founder authentication, user lifecycle administration, and bulk imports.
 type Service struct {
-	users         repo.UserStore
-	contacts      repo.ContactDB
-	auth          AuthAdminOps
-	rdb           goredis.UniversalClient
-	adminJWT      *jwt.Manager
-	adminTokenTTL time.Duration
-	founders      []string
-	founderSet    map[string]struct{}
-	eventHub      *events.Hub
-	metrics       *metrics.Registry
-	log           *zap.Logger
-	bcryptWorkers int
-	hashFunc      func(string) (string, error)
+	users           repo.UserStore
+	contacts        repo.ContactDB
+	auth            AuthAdminOps
+	rdb             goredis.UniversalClient
+	adminJWT        *jwt.Manager
+	adminTokenTTL   time.Duration
+	founders        []string
+	founderSet      map[string]struct{}
+	eventHub        *events.Hub
+	metrics         *metrics.Registry
+	log             *zap.Logger
+	bcryptWorkers   int
+	hashFunc        func(string) (string, error)
+	importSem       chan struct{}
+	founderStatusMu sync.Mutex
 }
 
 // NewService constructs an admin Service from opts.
@@ -88,6 +107,10 @@ func NewService(opts Options) *Service {
 	if log == nil {
 		log = zap.NewNop()
 	}
+	maxImports := opts.MaxConcurrentImports
+	if maxImports <= 0 {
+		maxImports = defaultMaxConcurrentImports
+	}
 	return &Service{
 		users:         opts.Users,
 		contacts:      opts.Contacts,
@@ -102,6 +125,7 @@ func NewService(opts Options) *Service {
 		log:           log,
 		bcryptWorkers: workers,
 		hashFunc:      hashFn,
+		importSem:     make(chan struct{}, maxImports),
 	}
 }
 
@@ -273,7 +297,79 @@ func (s *Service) GetMe(_ context.Context, founder *model.User) *dto.AdminMeResp
 	}
 }
 
+func (s *Service) acquireFounderStatusLock(ctx context.Context) (func(), error) {
+	s.founderStatusMu.Lock()
+	if s.rdb == nil {
+		return func() { s.founderStatusMu.Unlock() }, nil
+	}
+	token := uuid.NewString()
+	acquired := false
+	for attempt := 0; attempt < founderStatusLockRetryCount; attempt++ {
+		ok, err := s.rdb.SetNX(ctx, founderStatusLockRedisKey, token, founderStatusLockTTL).Result()
+		if err != nil {
+			s.founderStatusMu.Unlock()
+			return nil, errs.WrapMsg(err, "acquire founder status lock failed")
+		}
+		if ok {
+			acquired = true
+			break
+		}
+		select {
+		case <-ctx.Done():
+			s.founderStatusMu.Unlock()
+			return nil, ctx.Err()
+		case <-time.After(founderStatusLockRetryDelay):
+		}
+	}
+	if !acquired {
+		s.founderStatusMu.Unlock()
+		return nil, errs.ErrNoPermission.WrapMsg("another founder status change is in progress, please retry")
+	}
+	return func() {
+		releaseCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = releaseFounderLockScript.Run(releaseCtx, s.rdb, []string{founderStatusLockRedisKey}, token).Err()
+		s.founderStatusMu.Unlock()
+	}, nil
+}
+
+func (s *Service) countOtherActiveFounders(ctx context.Context, excludeUserID string) (int, error) {
+	if s == nil || s.users == nil || len(s.founders) == 0 {
+		return 0, nil
+	}
+	seen := make(map[string]*model.User, len(s.founders))
+	byID, err := s.users.FindByUserIDs(ctx, s.founders)
+	if err != nil {
+		return 0, err
+	}
+	for _, u := range byID {
+		if u != nil && u.UserID != "" {
+			seen[u.UserID] = u
+		}
+	}
+	byAcct, err := s.users.FindByAccounts(ctx, s.founders)
+	if err != nil {
+		return 0, err
+	}
+	for _, u := range byAcct {
+		if u != nil && u.UserID != "" {
+			seen[u.UserID] = u
+		}
+	}
+	activeOthers := 0
+	for uid, u := range seen {
+		if uid == excludeUserID {
+			continue
+		}
+		if u.Status == model.UserStatusActive && s.isFounder(u) {
+			activeOthers++
+		}
+	}
+	return activeOthers, nil
+}
+
 // SetUserStatus enables (0) or disables (1) a user account and clears any admin token on disable.
+// Disabling oneself or the last active founder is rejected to prevent administrative lockout.
 func (s *Service) SetUserStatus(ctx context.Context, req *dto.SetUserAccountStatusReq) (*dto.SetUserAccountStatusResp, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -289,6 +385,33 @@ func (s *Service) SetUserStatus(ctx context.Context, req *dto.SetUserAccountStat
 	}
 
 	uid := strings.TrimSpace(req.UserID)
+	operatorID := strings.TrimSpace(req.OperatorUserID)
+	if req.Status == model.UserStatusDisabled && operatorID != "" && uid == operatorID {
+		return nil, errs.ErrNoPermission.WrapMsg("cannot disable your own founder account")
+	}
+
+	if req.Status == model.UserStatusDisabled && s.users != nil && len(s.founders) > 0 {
+		unlock, lockErr := s.acquireFounderStatusLock(ctx)
+		if lockErr != nil {
+			return nil, lockErr
+		}
+		defer unlock()
+
+		targets, findErr := s.users.FindByUserIDs(ctx, []string{uid})
+		if findErr != nil {
+			return nil, findErr
+		}
+		if len(targets) > 0 && targets[0] != nil && s.isFounder(targets[0]) {
+			remaining, countErr := s.countOtherActiveFounders(ctx, targets[0].UserID)
+			if countErr != nil {
+				return nil, countErr
+			}
+			if remaining == 0 {
+				return nil, errs.ErrNoPermission.WrapMsg("cannot disable the last active organization founder")
+			}
+		}
+	}
+
 	resp, err := s.auth.SetUserAccountStatus(ctx, &dto.SetUserAccountStatusReq{
 		UserID: uid,
 		Status: req.Status,
@@ -318,6 +441,9 @@ func (s *Service) ForceLogoutUser(ctx context.Context, req *dto.ForceLogoutUserR
 	}
 
 	uid := strings.TrimSpace(req.UserID)
+	if operatorID := strings.TrimSpace(req.OperatorUserID); operatorID != "" && uid == operatorID {
+		return nil, errs.ErrNoPermission.WrapMsg("cannot force logout your own founder account")
+	}
 	if s.rdb != nil {
 		if err := s.rdb.Del(ctx, redisrepo.AdminTokenKey(uid)).Err(); err != nil {
 			return nil, errs.WrapMsg(err, "delete admin token failed")

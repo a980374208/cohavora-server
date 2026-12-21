@@ -23,6 +23,7 @@ import (
 	"time"
 
 	jwt "github.com/golang-jwt/jwt/v5"
+	"github.com/livekit/protocol/auth"
 	lkproto "github.com/livekit/protocol/livekit"
 	goredis "github.com/redis/go-redis/v9"
 	"github.com/twitchtv/twirp"
@@ -74,6 +75,19 @@ func (m *memUniversalClient) SetNX(_ context.Context, key string, value interfac
 	}
 	m.data[key] = fmt.Sprint(value)
 	return goredis.NewBoolResult(true, nil)
+}
+
+func (m *memUniversalClient) Del(_ context.Context, keys ...string) *goredis.IntCmd {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var n int64
+	for _, k := range keys {
+		if _, ok := m.data[k]; ok {
+			delete(m.data, k)
+			n++
+		}
+	}
+	return goredis.NewIntResult(n, nil)
 }
 
 type memRedisErr string
@@ -1006,6 +1020,41 @@ func TestProtectedSignalAdmissionServeHTTPAndRevocation(t *testing.T) {
 	if !reflect.DeepEqual(gotRemoved, []string{"user-1"}) {
 		t.Fatalf("removedUsers = %v, want [user-1]", gotRemoved)
 	}
+
+	// EvictParticipantSession revokes active signaling ticket (403) without blocking future JoinMeeting.
+	if err := protected.EvictParticipantSession(ctx, "room-sig", "user-1"); err != nil {
+		t.Fatalf("EvictParticipantSession failed: %v", err)
+	}
+	reqEvicted, _ := http.NewRequest(http.MethodGet, proxySrv.URL+"/rtc/v1", nil)
+	reqEvicted.Header.Set("Authorization", "Bearer "+invitedTok)
+	respEvicted, err := httpClient.Do(reqEvicted)
+	if err != nil {
+		t.Fatalf("GET /rtc/v1 evicted ticket failed: %v", err)
+	}
+	respEvicted.Body.Close()
+	if respEvicted.StatusCode != http.StatusForbidden {
+		t.Fatalf("evicted ticket status = %d, want 403", respEvicted.StatusCode)
+	}
+	if freshTok, _, err := protected.GetJoinToken(ctx, "room-sig", "user-1", nil, false); err != nil || freshTok == "" {
+		t.Fatalf("expected fresh uninvited GetJoinToken allowed after EvictParticipantSession, got (%q, %v)", freshTok, err)
+	}
+
+	// EvictParticipantSession preserves an existing host-kick blocked:* state; ClearParticipantBlock removes it.
+	if err := protected.KickParticipant(ctx, "room-sig", "user-1"); err != nil {
+		t.Fatalf("second KickParticipant failed: %v", err)
+	}
+	if err := protected.EvictParticipantSession(ctx, "room-sig", "user-1"); err != nil {
+		t.Fatalf("EvictParticipantSession after kick failed: %v", err)
+	}
+	if _, _, err := protected.GetJoinToken(ctx, "room-sig", "user-1", nil, false); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+		t.Fatalf("expected blocked:* preserved after EvictParticipantSession, got %v", err)
+	}
+	if err := protected.ClearParticipantBlock(ctx, "room-sig", "user-1"); err != nil {
+		t.Fatalf("ClearParticipantBlock failed: %v", err)
+	}
+	if unblockedTok, _, err := protected.GetJoinToken(ctx, "room-sig", "user-1", nil, false); err != nil || unblockedTok == "" {
+		t.Fatalf("expected GetJoinToken allowed after ClearParticipantBlock, got (%q, %v)", unblockedTok, err)
+	}
 }
 
 func TestIsNotFoundErrorIgnoresRoutingTwirpNotFound(t *testing.T) {
@@ -1027,5 +1076,112 @@ func TestIsNotFoundErrorIgnoresRoutingTwirpNotFound(t *testing.T) {
 		if got := isNotFoundError(tc.err); got != tc.want {
 			t.Errorf("%s: isNotFoundError(%v) = %v, want %v", tc.name, tc.err, got, tc.want)
 		}
+	}
+}
+
+func TestStage4GetJoinTokenWithGrant_SourceScopingAndZeroSources(t *testing.T) {
+	const (
+		apiKey    = "devkey_s4"
+		apiSecret = "super_secret_s4_signing_key_123456"
+	)
+	c := NewClient(config.LiveKitConfig{
+		URL:                    []string{"ws://127.0.0.1:17880"},
+		APIKey:                 apiKey,
+		APISecret:              apiSecret,
+		JoinTokenExpireSeconds: 1800,
+	}, zap.NewNop())
+
+	parseGrant := func(tok string) *auth.VideoGrant {
+		t.Helper()
+		var claims signalClaims
+		parsed, err := jwt.ParseWithClaims(tok, &claims, func(_ *jwt.Token) (any, error) {
+			return []byte(apiSecret), nil
+		}, jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}))
+		if err != nil || !parsed.Valid || claims.Video == nil {
+			t.Fatalf("parse JWT failed: err=%v valid=%v video=%+v", err, parsed != nil && parsed.Valid, claims.Video)
+		}
+		return claims.Video
+	}
+
+	// 1. Full 4-source grant (host / co-host / direct_call)
+	fullTok, _, err := c.GetJoinTokenWithGrant(context.Background(), "room-s4", "u_host", nil, FullMediaPublishGrant())
+	if err != nil {
+		t.Fatalf("full grant token failed: %v", err)
+	}
+	fullGrant := parseGrant(fullTok)
+	if !fullGrant.GetCanPublish() || !fullGrant.GetCanPublishData() || !fullGrant.GetCanSubscribe() || fullGrant.GetCanUpdateOwnMetadata() {
+		t.Fatalf("unexpected full grant flags: %+v", fullGrant)
+	}
+	for _, src := range []lkproto.TrackSource{
+		lkproto.TrackSource_CAMERA,
+		lkproto.TrackSource_MICROPHONE,
+		lkproto.TrackSource_SCREEN_SHARE,
+		lkproto.TrackSource_SCREEN_SHARE_AUDIO,
+	} {
+		if !fullGrant.GetCanPublishSource(src) {
+			t.Fatalf("expected full grant to allow %v, sources=%v", src, fullGrant.CanPublishSources)
+		}
+	}
+
+	// 2. Partial attendee grant (camera + mic only, screen share blocked)
+	partialGrantSpec := ComputeAttendeeMediaPublishGrant(true, true, false)
+	partialTok, _, err := c.GetJoinTokenWithGrant(context.Background(), "room-s4", "u_att1", nil, partialGrantSpec)
+	if err != nil {
+		t.Fatalf("partial grant token failed: %v", err)
+	}
+	partialGrant := parseGrant(partialTok)
+	if !partialGrant.GetCanPublish() || !partialGrant.GetCanPublishData() || !partialGrant.GetCanSubscribe() {
+		t.Fatalf("unexpected partial grant flags: %+v", partialGrant)
+	}
+	if !partialGrant.GetCanPublishSource(lkproto.TrackSource_CAMERA) || !partialGrant.GetCanPublishSource(lkproto.TrackSource_MICROPHONE) {
+		t.Fatalf("expected camera+mic allowed, got %v", partialGrant.CanPublishSources)
+	}
+	if partialGrant.GetCanPublishSource(lkproto.TrackSource_SCREEN_SHARE) || partialGrant.GetCanPublishSource(lkproto.TrackSource_SCREEN_SHARE_AUDIO) {
+		t.Fatalf("expected screen share sources denied, got %v", partialGrant.CanPublishSources)
+	}
+
+	// 3. Zero-source attendee grant MUST set CanPublish=false while keeping CanPublishData=true & CanSubscribe=true
+	// (guarding against LiveKit's empty CanPublishSources + CanPublish=true => allow-all trap).
+	zeroGrantSpec := ComputeAttendeeMediaPublishGrant(false, false, false)
+	zeroTok, _, err := c.GetJoinTokenWithGrant(context.Background(), "room-s4", "u_att2", nil, zeroGrantSpec)
+	if err != nil {
+		t.Fatalf("zero grant token failed: %v", err)
+	}
+	zeroGrant := parseGrant(zeroTok)
+	if zeroGrant.GetCanPublish() {
+		t.Fatalf("expected CanPublish=false when 0 sources allowed, got %+v", zeroGrant)
+	}
+	if len(zeroGrant.CanPublishSources) != 0 {
+		t.Fatalf("expected empty CanPublishSources when CanPublish=false, got %v", zeroGrant.CanPublishSources)
+	}
+	if !zeroGrant.GetCanPublishData() || !zeroGrant.GetCanSubscribe() {
+		t.Fatalf("expected CanPublishData=true and CanSubscribe=true even when media blocked, got %+v", zeroGrant)
+	}
+	if zeroGrant.GetCanPublishSource(lkproto.TrackSource_MICROPHONE) || zeroGrant.GetCanPublishSource(lkproto.TrackSource_CAMERA) {
+		t.Fatalf("zero grant must deny all media track sources")
+	}
+
+	// 4. MediaPublishGrantMatchesPermission exact reconciliation check
+	matchedPerm := &lkproto.ParticipantPermission{
+		CanSubscribe:      true,
+		CanPublish:        true,
+		CanPublishData:    true,
+		CanUpdateMetadata: false,
+		CanPublishSources: []lkproto.TrackSource{lkproto.TrackSource_MICROPHONE, lkproto.TrackSource_CAMERA},
+	}
+	if !MediaPublishGrantMatchesPermission(partialGrantSpec, matchedPerm) {
+		t.Fatal("expected MediaPublishGrantMatchesPermission to treat unordered source sets as equal")
+	}
+	if MediaPublishGrantMatchesPermission(zeroGrantSpec, matchedPerm) {
+		t.Fatal("expected mismatch between zeroGrantSpec and camera+mic permission")
+	}
+	zeroPerm := &lkproto.ParticipantPermission{
+		CanSubscribe:      true,
+		CanPublish:        false,
+		CanPublishData:    true,
+		CanUpdateMetadata: false,
+	}
+	if !MediaPublishGrantMatchesPermission(zeroGrantSpec, zeroPerm) {
+		t.Fatal("expected zeroGrantSpec to match zeroPerm")
 	}
 }

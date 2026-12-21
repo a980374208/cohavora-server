@@ -16,7 +16,9 @@ const (
 	meetingPatrolLockKey           = "om:meeting:patrol_lock"
 	meetingSoloSinceKeyPrefix      = "om:meeting:solo_since:"
 	meetingMetaDirtyKeyPrefix      = "om:meeting:meta_dirty:"
+	meetingPermDirtyKeyPrefix      = "om:meeting:perm_dirty:"
 	meetingPartSessionKeyPrefix    = "om:meeting:participant_session:"
+	meetingKickedKeyPrefix         = "om:meeting:kicked:"
 	meetingAgentLockKeyPrefix      = "meeting:agent:lock:"
 	meetingAgentPendingKeyPrefix   = "meeting:agent:pending:"
 	adminTokenKeyPrefix            = "om:admin:token:"
@@ -79,9 +81,19 @@ func MeetingMetaDirtyKey(meetingID string) string {
 	return meetingMetaDirtyKeyPrefix + meetingID
 }
 
+// MeetingPermDirtyKey marks a room whose LiveKit participant media permission sync failed and needs patrol reconciliation.
+func MeetingPermDirtyKey(meetingID string) string {
+	return meetingPermDirtyKeyPrefix + meetingID
+}
+
 // MeetingParticipantSessionKey returns the Redis key binding a room participant to an auth sessionID.
 func MeetingParticipantSessionKey(meetingID, userID string) string {
 	return meetingPartSessionKeyPrefix + meetingID + ":" + userID
+}
+
+// MeetingKickedParticipantKey returns the Redis key marking a participant removed by host/co-host until re-invited.
+func MeetingKickedParticipantKey(meetingID, userID string) string {
+	return meetingKickedKeyPrefix + meetingID + ":" + userID
 }
 
 // MeetingAgentLockKey returns the distributed lock key serializing AI agent claims in a meeting.

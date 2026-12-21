@@ -293,3 +293,37 @@ func TestRuntimeModesAndInvalidMode(t *testing.T) {
 		}
 	})
 }
+
+func TestRuntimeListenerHTTPTimeouts(t *testing.T) {
+	rt, err := New(Options{
+		Config: testConfigAllEphemeral(true),
+		Mode:   ModeAll,
+		Logger: zap.NewNop(),
+	})
+	if err != nil {
+		t.Fatalf("New failed: %v", err)
+	}
+	if err := rt.Listen(); err != nil {
+		t.Fatalf("Listen failed: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = rt.Shutdown(context.Background())
+	})
+
+	byName := make(map[string]*http.Server, len(rt.listeners))
+	for _, item := range rt.listeners {
+		byName[item.name] = item.server
+	}
+	for _, name := range []string{"public", "admin"} {
+		srv := byName[name]
+		if srv == nil || srv.ReadHeaderTimeout != 10*time.Second || srv.ReadTimeout != 30*time.Second || srv.WriteTimeout != 30*time.Second || srv.IdleTimeout != 120*time.Second {
+			t.Fatalf("%s server timeouts unexpected: %+v", name, srv)
+		}
+	}
+	if srv := byName["metrics"]; srv == nil || srv.ReadHeaderTimeout != 5*time.Second || srv.ReadTimeout != 10*time.Second || srv.WriteTimeout != 15*time.Second || srv.IdleTimeout != 60*time.Second {
+		t.Fatalf("metrics server timeouts unexpected: %+v", srv)
+	}
+	if srv := byName["signal"]; srv == nil || srv.ReadHeaderTimeout != 10*time.Second || srv.IdleTimeout != 120*time.Second || srv.ReadTimeout != 0 || srv.WriteTimeout != 0 {
+		t.Fatalf("signal server timeouts unexpected: %+v", srv)
+	}
+}

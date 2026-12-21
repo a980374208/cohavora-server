@@ -18,6 +18,12 @@ import (
 // DefaultMaxImportRows is the default upper bound on imported data rows when maxRows <= 0.
 const DefaultMaxImportRows = 2000
 
+// DefaultMaxUnzipBytes caps total uncompressed XLSX archive expansion (64 MiB vs excelize's 15.625 GiB default).
+const DefaultMaxUnzipBytes int64 = 64 << 20
+
+// DefaultMaxWorksheetXMLBytes caps in-memory XML expansion for a single XLSX part (16 MiB).
+const DefaultMaxWorksheetXMLBytes int64 = 16 << 20
+
 // ImportUserRow represents one user and optional organization assignment row from JSON or XLSX import.
 type ImportUserRow struct {
 	Account    string `json:"account"`
@@ -120,17 +126,52 @@ func buildColumnBindings(header []string) []columnBinding {
 	return bindings
 }
 
+func resolveMaxUnzipBytes(maxUnzipBytes int64) int64 {
+	if maxUnzipBytes <= 0 {
+		return DefaultMaxUnzipBytes
+	}
+	return maxUnzipBytes
+}
+
+func formatXLSXReadError(prefix string, err error) errs.CodeError {
+	if err == nil {
+		return errs.ErrArgs.WrapMsg(prefix)
+	}
+	lower := strings.ToLower(err.Error())
+	if strings.Contains(lower, "unzip") && strings.Contains(lower, "limit") {
+		return errs.ErrArgs.WrapMsg("xlsx uncompressed size exceeds limit")
+	}
+	if strings.Contains(lower, "not a valid zip") || strings.Contains(lower, "zip:") {
+		return errs.ErrArgs.WrapMsg("invalid xlsx archive format")
+	}
+	return errs.ErrArgs.WrapMsg(prefix)
+}
+
 // ParseXLSX streams rows from an XLSX workbook using excelize.Rows without loading all cells into memory.
-// It prefers the "user" sheet, then "Sheet1", then the first sheet, skips empty rows, and rejects >maxRows data rows.
+// It enforces DefaultMaxUnzipBytes and DefaultMaxWorksheetXMLBytes, prefers the "user" sheet, then "Sheet1",
+// then the first sheet, skips empty rows, and rejects >maxRows data rows.
 func ParseXLSX(r io.Reader, maxRows int) ([]ImportUserRow, error) {
+	return ParseXLSXWithLimit(r, maxRows, DefaultMaxUnzipBytes)
+}
+
+// ParseXLSXWithLimit streams rows from an XLSX workbook while enforcing explicit row and unzip byte budgets.
+func ParseXLSXWithLimit(r io.Reader, maxRows int, maxUnzipBytes int64) ([]ImportUserRow, error) {
 	if r == nil {
 		return nil, errs.ErrArgs.WrapMsg("xlsx reader is nil")
 	}
 	limit := resolveMaxRows(maxRows)
+	unzipLimit := resolveMaxUnzipBytes(maxUnzipBytes)
+	xmlLimit := DefaultMaxWorksheetXMLBytes
+	if unzipLimit < xmlLimit {
+		xmlLimit = unzipLimit
+	}
 
-	f, err := excelize.OpenReader(r)
+	f, err := excelize.OpenReader(r, excelize.Options{
+		UnzipSizeLimit:    unzipLimit,
+		UnzipXMLSizeLimit: xmlLimit,
+	})
 	if err != nil {
-		return nil, errs.ErrArgs.WrapMsg("open xlsx failed: " + err.Error())
+		return nil, formatXLSXReadError("open xlsx failed", err)
 	}
 	defer func() {
 		_ = f.Close()
@@ -143,7 +184,7 @@ func ParseXLSX(r io.Reader, maxRows int) ([]ImportUserRow, error) {
 
 	rows, err := f.Rows(sheet)
 	if err != nil {
-		return nil, errs.ErrArgs.WrapMsg("read xlsx sheet failed: " + err.Error())
+		return nil, formatXLSXReadError("read xlsx sheet failed", err)
 	}
 	defer func() {
 		_ = rows.Close()
@@ -157,7 +198,7 @@ func ParseXLSX(r io.Reader, maxRows int) ([]ImportUserRow, error) {
 	for rows.Next() {
 		cols, colErr := rows.Columns()
 		if colErr != nil {
-			return nil, errs.ErrArgs.WrapMsg("read xlsx row failed: " + colErr.Error())
+			return nil, formatXLSXReadError("read xlsx row failed", colErr)
 		}
 		if isBlankRow(cols) {
 			continue
@@ -182,7 +223,7 @@ func ParseXLSX(r io.Reader, maxRows int) ([]ImportUserRow, error) {
 		result = append(result, row)
 	}
 	if err := rows.Error(); err != nil {
-		return nil, errs.ErrArgs.WrapMsg("stream xlsx rows failed: " + err.Error())
+		return nil, formatXLSXReadError("stream xlsx rows failed", err)
 	}
 	if !foundHeader {
 		return nil, errs.ErrArgs.WrapMsg("xlsx sheet is empty")

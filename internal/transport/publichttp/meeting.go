@@ -6,12 +6,14 @@ package publichttp
 import (
 	"context"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 
 	"github.com/a980374208/cohavora-server/internal/dto"
 	"github.com/a980374208/cohavora-server/internal/pkg/apiresp"
 	"github.com/a980374208/cohavora-server/internal/pkg/errs"
+	"github.com/a980374208/cohavora-server/internal/transport/mw"
 )
 
 const headerMeetingE2EERequired = "X-Meeting-E2EE-Required"
@@ -43,8 +45,10 @@ type AgentService interface {
 
 // MeetingHandler exposes HTTP handlers for all 17 /meeting/* endpoints.
 type MeetingHandler struct {
-	meeting MeetingService
-	agent   AgentService
+	meeting      MeetingService
+	agent        AgentService
+	joinLimiter  *mw.DualBucketLimiter
+	tokenLimiter *mw.DualBucketLimiter
 }
 
 // NewMeetingHandler constructs a MeetingHandler delegating to meeting and agent services.
@@ -53,6 +57,16 @@ func NewMeetingHandler(meeting MeetingService, agent AgentService) *MeetingHandl
 		meeting: meeting,
 		agent:   agent,
 	}
+}
+
+// WithRateLimiters attaches optional per-user/per-IP join and token rate limiters.
+func (h *MeetingHandler) WithRateLimiters(joinLimiter, tokenLimiter *mw.DualBucketLimiter) *MeetingHandler {
+	if h == nil {
+		return nil
+	}
+	h.joinLimiter = joinLimiter
+	h.tokenLimiter = tokenLimiter
+	return h
 }
 
 func parseE2EEHeader(c *gin.Context) (*bool, bool) {
@@ -153,6 +167,15 @@ func (h *MeetingHandler) CreateImmediateMeeting(c *gin.Context) {
 
 // JoinMeeting handles POST /meeting/join_meeting.
 func (h *MeetingHandler) JoinMeeting(c *gin.Context) {
+	if h != nil && h.joinLimiter != nil {
+		if !h.joinLimiter.Allow(RequestContext(c), strings.TrimSpace(OpUserID(c)), c.ClientIP()) {
+			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
+				"errCode": http.StatusTooManyRequests,
+				"errMsg":  "too many join meeting requests, please try again later",
+			})
+			return
+		}
+	}
 	callMeeting(h, c, func(ctx context.Context, req *dto.JoinMeetingReq) (*dto.JoinMeetingResp, error) {
 		return h.meeting.JoinMeeting(ctx, req)
 	}, func(req *dto.JoinMeetingReq) error {
@@ -165,6 +188,15 @@ func (h *MeetingHandler) JoinMeeting(c *gin.Context) {
 
 // GetMeetingToken handles POST /meeting/get_meeting_token.
 func (h *MeetingHandler) GetMeetingToken(c *gin.Context) {
+	if h != nil && h.tokenLimiter != nil {
+		if !h.tokenLimiter.Allow(RequestContext(c), strings.TrimSpace(OpUserID(c)), c.ClientIP()) {
+			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
+				"errCode": http.StatusTooManyRequests,
+				"errMsg":  "too many meeting token requests, please try again later",
+			})
+			return
+		}
+	}
 	callMeeting(h, c, func(ctx context.Context, req *dto.GetMeetingTokenReq) (*dto.GetMeetingTokenResp, error) {
 		return h.meeting.GetMeetingToken(ctx, req)
 	}, func(req *dto.GetMeetingTokenReq) error {

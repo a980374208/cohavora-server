@@ -425,9 +425,14 @@ func BuildRuntimeWithDeps(
 
 	var userSvc *usersvc.Service
 	if userStore != nil {
+		var profileProjector usersvc.PublicProfileProjector
+		if contactSvc != nil {
+			profileProjector = contactSvc
+		}
 		userSvc = usersvc.NewService(usersvc.Options{
 			Users:           userStore,
 			PasswordUpdater: authSvc,
+			Projector:       profileProjector,
 			Metrics:         reg,
 			Logger:          log,
 		})
@@ -489,14 +494,19 @@ func BuildRuntimeWithDeps(
 		if callSvc != nil {
 			callFinder = callSvc
 		}
+		var presenceAuth ws.PresenceAuthorizer
+		if contactSvc != nil {
+			presenceAuth = contactSvc
+		}
 		wsGateway = ws.NewGateway(ws.Options{
-			Redis:       redisRaw,
-			EventHub:    eventHub,
-			CallFinder:  callFinder,
-			Sessions:    authSvc,
-			TokenConfig: norm.Auth.PublicToken,
-			Metrics:     reg,
-			Logger:      log,
+			Redis:              redisRaw,
+			EventHub:           eventHub,
+			CallFinder:         callFinder,
+			PresenceAuthorizer: presenceAuth,
+			Sessions:           authSvc,
+			TokenConfig:        norm.Auth.PublicToken,
+			Metrics:            reg,
+			Logger:             log,
 		})
 		wsHandler = wsGateway
 	}
@@ -510,7 +520,11 @@ func BuildRuntimeWithDeps(
 	})
 
 	loginLimiter := mw.NewRedisIPRateLimiter(redisRaw, "login", 120, time.Minute)
+	loginAccountLimiter := mw.NewDualBucketLimiter(redisRaw, "login_account", 20, 120, time.Minute)
 	refreshLimiter := mw.NewDualBucketLimiter(redisRaw, "refresh", 10, 600, time.Minute)
+	passwordLimiter := mw.NewDualBucketLimiter(redisRaw, "password_update", 10, 60, time.Minute)
+	meetingJoinLimiter := mw.NewDualBucketLimiter(redisRaw, "meeting_join", 30, 300, time.Minute)
+	meetingTokenLimiter := mw.NewDualBucketLimiter(redisRaw, "meeting_token", 60, 600, time.Minute)
 	adminAuthLimiter := mw.NewRedisIPRateLimiter(redisRaw, "admin_auth", 20, time.Minute)
 
 	var (
@@ -549,10 +563,14 @@ func BuildRuntimeWithDeps(
 			AgentService:     agentHandler,
 			WebhookService:   webhookHandler,
 			WSGateway:        wsHandler,
-			Redis:            redisRaw,
-			LoginLimiter:     loginLimiter,
-			RefreshLimiter:   refreshLimiter,
-			LiveKitAPIKey:    norm.LiveKit.APIKey,
+			Redis:               redisRaw,
+			LoginLimiter:        loginLimiter,
+			LoginAccountLimiter: loginAccountLimiter,
+			RefreshLimiter:      refreshLimiter,
+			PasswordLimiter:     passwordLimiter,
+			MeetingJoinLimiter:  meetingJoinLimiter,
+			MeetingTokenLimiter: meetingTokenLimiter,
+			LiveKitAPIKey:       norm.LiveKit.APIKey,
 			LiveKitAPISecret: norm.LiveKit.APISecret,
 			Logger:           log,
 		})

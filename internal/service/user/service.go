@@ -15,8 +15,15 @@ import (
 	"github.com/a980374208/cohavora-server/internal/pkg/errs"
 	"github.com/a980374208/cohavora-server/internal/pkg/metrics"
 	"github.com/a980374208/cohavora-server/internal/pkg/password"
+	"github.com/a980374208/cohavora-server/internal/pkg/reqctx"
+	"github.com/a980374208/cohavora-server/internal/pkg/urlguard"
 	"github.com/a980374208/cohavora-server/internal/repo"
 	"github.com/a980374208/cohavora-server/internal/repo/model"
+)
+
+const (
+	maxGetUsersInfoBatch    = 100
+	maxGetUsersInfoRawInput = 200
 )
 
 // PasswordUpdater updates a user's password after current-password verification and session revocation.
@@ -25,10 +32,17 @@ type PasswordUpdater interface {
 	ChangePassword(ctx context.Context, req *dto.ChangePasswordReq) (*dto.ChangePasswordResp, error)
 }
 
+// PublicProfileProjector projects batch user public info under the viewer's directory/contact visibility.
+// Implemented by internal/service/contact.Service.
+type PublicProfileProjector interface {
+	ProjectPublicUsersInfo(ctx context.Context, viewerUserID string, users []*model.User) (map[string]*dto.UserPublicInfo, error)
+}
+
 // Options configures a user Service.
 type Options struct {
 	Users           repo.UserStore
 	PasswordUpdater PasswordUpdater
+	Projector       PublicProfileProjector
 	Metrics         *metrics.Registry
 	Logger          *zap.Logger
 }
@@ -37,6 +51,7 @@ type Options struct {
 type Service struct {
 	Users           repo.UserStore
 	PasswordUpdater PasswordUpdater
+	Projector       PublicProfileProjector
 	Metrics         *metrics.Registry
 	Logger          *zap.Logger
 }
@@ -50,12 +65,13 @@ func NewService(opts Options) *Service {
 	return &Service{
 		Users:           opts.Users,
 		PasswordUpdater: opts.PasswordUpdater,
+		Projector:       opts.Projector,
 		Metrics:         opts.Metrics,
 		Logger:          log,
 	}
 }
 
-// GetUsersPublicInfo returns sanitized public profiles for the requested user IDs.
+// GetUsersPublicInfo returns visibility-scoped, minimized public profiles for the requested user IDs.
 func (s *Service) GetUsersPublicInfo(ctx context.Context, req *dto.GetUsersInfoReq) (*dto.GetUsersInfoResp, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -63,9 +79,15 @@ func (s *Service) GetUsersPublicInfo(ctx context.Context, req *dto.GetUsersInfoR
 	if req == nil {
 		return nil, errs.ErrArgs.WrapMsg("request is nil")
 	}
-	cleanIDs := cleanNonEmpty(req.UserIDs)
+	if len(req.UserIDs) > maxGetUsersInfoRawInput {
+		return nil, errs.ErrArgs.WrapMsg("too many userIDs in request; maximum is 100")
+	}
+	cleanIDs := cleanUniqueNonEmpty(req.UserIDs)
 	if len(cleanIDs) == 0 {
 		return &dto.GetUsersInfoResp{UsersInfo: []*dto.UserPublicInfo{}}, nil
+	}
+	if len(cleanIDs) > maxGetUsersInfoBatch {
+		return nil, errs.ErrArgs.WrapMsg("too many unique userIDs in request; maximum is 100")
 	}
 	if s == nil || s.Users == nil {
 		return nil, errs.ErrInternalServer.WrapMsg("user store unavailable")
@@ -75,23 +97,50 @@ func (s *Service) GetUsersPublicInfo(ctx context.Context, req *dto.GetUsersInfoR
 	if err != nil {
 		return nil, err
 	}
+	viewerID := strings.TrimSpace(reqctx.FromContext(ctx).UserID)
 	out := make([]*dto.UserPublicInfo, 0, len(users))
+	if s.Projector != nil {
+		projected, err := s.Projector.ProjectPublicUsersInfo(ctx, viewerID, users)
+		if err != nil {
+			return nil, err
+		}
+		for _, u := range users {
+			if u == nil {
+				continue
+			}
+			if info := projected[u.UserID]; info != nil {
+				out = append(out, info)
+			}
+		}
+		return &dto.GetUsersInfoResp{UsersInfo: out}, nil
+	}
 	for _, u := range users {
 		if u == nil {
 			continue
 		}
+		safeAvatar := urlguard.SanitizeAvatarURL(u.AvatarURL)
+		if viewerID != "" && u.UserID == viewerID {
+			out = append(out, &dto.UserPublicInfo{
+				UserID:     u.UserID,
+				Nickname:   u.Nickname,
+				Account:    u.Account,
+				FaceURL:    safeAvatar,
+				AvatarURL:  safeAvatar,
+				EmployeeNo: u.EmployeeNo,
+				JobTitle:   u.JobTitle,
+				Signature:  u.Signature,
+				Status:     u.Status,
+			})
+			continue
+		}
+		if u.Status == model.UserStatusDisabled {
+			continue
+		}
 		out = append(out, &dto.UserPublicInfo{
-			UserID:     u.UserID,
-			Nickname:   u.Nickname,
-			Account:    u.Account,
-			FaceURL:    u.AvatarURL,
-			AvatarURL:  u.AvatarURL,
-			Email:      u.Email,
-			Phone:      u.Phone,
-			EmployeeNo: u.EmployeeNo,
-			JobTitle:   u.JobTitle,
-			Signature:  u.Signature,
-			Status:     u.Status,
+			UserID:    u.UserID,
+			Nickname:  u.Nickname,
+			FaceURL:   safeAvatar,
+			AvatarURL: safeAvatar,
 		})
 	}
 	return &dto.GetUsersInfoResp{UsersInfo: out}, nil
@@ -206,15 +255,22 @@ func (s *Service) UpdateUserPassword(ctx context.Context, req *dto.ChangePasswor
 	return s.PasswordUpdater.ChangePassword(ctx, req)
 }
 
-func cleanNonEmpty(items []string) []string {
+func cleanUniqueNonEmpty(items []string) []string {
 	if len(items) == 0 {
 		return nil
 	}
+	seen := make(map[string]struct{}, len(items))
 	out := make([]string, 0, len(items))
 	for _, raw := range items {
-		if trimmed := strings.TrimSpace(raw); trimmed != "" {
-			out = append(out, trimmed)
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
 		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
 	}
 	return out
 }

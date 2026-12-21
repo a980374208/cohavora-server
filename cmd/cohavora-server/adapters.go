@@ -59,6 +59,14 @@ func (d *deferredMeetingCreator) CreateImmediateMeeting(ctx context.Context, req
 	return svc.CreateImmediateMeeting(ctx, req)
 }
 
+func (d *deferredMeetingCreator) CreateDirectCallMeeting(ctx context.Context, req *dto.CreateDirectCallMeetingReq) (*dto.CreateDirectCallMeetingResp, error) {
+	svc := d.target.Load()
+	if svc == nil {
+		return nil, errs.ErrInternalServer.WrapMsg("meeting service unavailable")
+	}
+	return svc.CreateDirectCallMeeting(ctx, req)
+}
+
 type agentRTCAdapter struct {
 	rtc livekit.MeetingRTC
 }

@@ -18,6 +18,9 @@ type MeetingInfo struct {
 	E2EERequired                    *bool    `bson:"e2ee_required,omitempty" json:"e2eeRequired,omitempty"`
 	MeetingID                       string   `bson:"meeting_id" json:"meetingID"`
 	MeetingType                     string   `bson:"meeting_type,omitempty" json:"meetingType,omitempty"`
+	DirectCallID                    string   `bson:"direct_call_id,omitempty" json:"directCallID,omitempty"`
+	DirectCallerUserID              string   `bson:"direct_caller_user_id,omitempty" json:"directCallerUserID,omitempty"`
+	DirectCalleeUserID              string   `bson:"direct_callee_user_id,omitempty" json:"directCalleeUserID,omitempty"`
 	Title                           string   `bson:"title" json:"title"`
 	ScheduledTime                   int64    `bson:"scheduled_time" json:"scheduledTime"`
 	MeetingDuration                 int64    `bson:"meeting_duration" json:"meetingDuration"`

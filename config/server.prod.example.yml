@@ -1,0 +1,137 @@
+# SPDX-License-Identifier: Apache-2.0
+# Cohavora unified server PRODUCTION configuration template.
+# Secrets are intentionally left blank; inject them via environment variables
+# (see deployments/.env.prod.example) or a mounted secret file.
+#
+# NOTE on listenIP: inside Docker containers, listenIP stays "0.0.0.0" so
+# bridge networking and container healthchecks work properly; host-side port
+# exposure is restricted to 127.0.0.1 in deployments/docker-compose.prod.yml.
+
+server:
+  environment: "production"
+  public:
+    listenIP: "0.0.0.0"
+    port: 11102
+    trustedProxies: []
+  admin:
+    listenIP: "0.0.0.0"
+    port: 11022
+    trustedProxies: []
+    # Server-designated organization founders (account or userID).
+    # Provided via OPENMEETING_ORG_FOUNDERS in production.
+    orgFounders: []
+    # Public self-registration is disabled by default in production.
+    allowPublicRegister: false
+  metrics:
+    enable: true
+    listenIP: "0.0.0.0"
+    port: 21100
+
+auth:
+  publicToken:
+    # Required via COHAVORA_PUBLIC_TOKEN_SECRET (>= 32 bytes, distinct from adminToken.secret).
+    secret: ""
+    previousSecrets: []
+    expire: 1
+    accessExpireSeconds: 7200
+    refreshExpireDays: 30
+    maxSessionLifetimeDays: 180
+    refreshGraceSeconds: 60
+    accessVersionGraceSeconds: 30
+    maxActiveSessions:
+      desktop: 1
+      mobile: 1
+      web: 2
+  adminToken:
+    # Required via COHAVORA_ADMIN_TOKEN_SECRET (>= 32 bytes, distinct from publicToken.secret).
+    secret: ""
+    previousSecrets: []
+    expire: 1
+    accessExpireSeconds: 7200
+    refreshExpireDays: 30
+    maxSessionLifetimeDays: 180
+    refreshGraceSeconds: 60
+    accessVersionGraceSeconds: 30
+    maxActiveSessions:
+      desktop: 1
+      mobile: 1
+      web: 2
+
+mongo:
+  # Required via authenticated COHAVORA_MONGO_URI (or username + password).
+  uri: ""
+  address:
+    - "mongo:27017"
+  database: "openmeeting_v1"
+  username: ""
+  password: ""
+  maxPoolSize: 100
+  maxRetry: 10
+
+redis:
+  # Required via COHAVORA_REDIS_ADDR and COHAVORA_REDIS_PASSWORD.
+  address:
+    - "redis:6379"
+  username: ""
+  password: ""
+  enablePipeline: false
+  clusterMode: false
+  db: 0
+  maxRetry: 10
+
+livekit:
+  # Required via COHAVORA_LIVEKIT_URL (public wss:// signaling proxy URL).
+  url: []
+  innerURL: "http://livekit:7880"
+  signalListen: ":17880"
+  signalVersions:
+    - "v0"
+    - "v1"
+  # Required via COHAVORA_LIVEKIT_API_KEY and COHAVORA_LIVEKIT_API_SECRET (>= 32 bytes).
+  apiKey: ""
+  apiSecret: ""
+  joinTokenExpireSeconds: 21600
+  emptyTimeoutSeconds: 300
+
+push:
+  enable: false
+  timeoutSec: 5
+  mipush:
+    enable: false
+    appSecret: ""
+    packageName: ""
+    endpoint: "https://api.xmpush.xiaomi.com/v3/message/regid"
+    channelID: "cohavora_incoming_calls"
+  fcm:
+    enable: false
+    projectID: ""
+    serviceAccountFile: ""
+    serviceAccountJSON: ""
+    tokenURI: "https://oauth2.googleapis.com/token"
+    endpointBase: "https://fcm.googleapis.com"
+  webhook:
+    enable: false
+    url: ""
+    secret: ""
+  hms:
+    enable: false
+  oppo:
+    enable: false
+  vivo:
+    enable: false
+  honor:
+    enable: false
+  apnsVoip:
+    enable: false
+  ohosPush:
+    enable: false
+
+log:
+  storageLocation: "./logs/"
+  rotationTime: 24
+  remainRotationCount: 7
+  remainLogLevel: 4
+  isStdout: true
+  isJson: true
+  isSimplify: false
+  withStack: false

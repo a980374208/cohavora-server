@@ -1225,6 +1225,9 @@ func (r *memMeetingRTC) toggleCount(mediaType string) int {
 func (r *memMeetingRTC) GetJoinToken(_ context.Context, _, _ string, _ *dto.ParticipantMetaData, _ bool) (string, string, error) {
 	return "lk-join-token", "ws://127.0.0.1:17880", nil
 }
+func (r *memMeetingRTC) GetJoinTokenWithGrant(_ context.Context, _, _ string, _ *dto.ParticipantMetaData, _ livekit.MediaPublishGrant) (string, string, error) {
+	return "lk-join-token", "ws://127.0.0.1:17880", nil
+}
 func (r *memMeetingRTC) GetAgentJoinToken(context.Context, livekit.AgentTokenOptions) (string, string, int64, error) {
 	return "lk-agent-token", "ws://127.0.0.1:17880", time.Now().Add(time.Minute).Unix(), nil
 }
@@ -1238,6 +1241,9 @@ func (r *memMeetingRTC) CreateRoom(_ context.Context, roomID, identity string, r
 	r.rooms[roomID] = string(raw)
 	r.members[roomID] = []string{identity}
 	return "RM_" + roomID, "lk-host-token", "ws://127.0.0.1:17880", nil
+}
+func (r *memMeetingRTC) CreateRoomWithGrant(ctx context.Context, roomID, identity string, roomMeta *dto.MeetingMetadata, userMeta *dto.ParticipantMetaData, _ livekit.MediaPublishGrant) (string, string, string, error) {
+	return r.CreateRoom(ctx, roomID, identity, roomMeta, userMeta)
 }
 func (r *memMeetingRTC) GetRoomData(_ context.Context, roomID string) (*dto.MeetingMetadata, error) {
 	r.mu.Lock()
@@ -1299,6 +1305,12 @@ func (r *memMeetingRTC) ToggleMediaStream(_ context.Context, _, _, mediaType str
 	r.toggles[mediaType]++
 	return nil
 }
+func (r *memMeetingRTC) UpdateParticipantPermission(context.Context, string, string, livekit.MediaPublishGrant) error {
+	return nil
+}
+func (r *memMeetingRTC) MuteDisallowedParticipantTracks(context.Context, string, string, []lklivekit.TrackSource) error {
+	return nil
+}
 func (r *memMeetingRTC) SendRoomData(context.Context, string, *[]string, *meetingnotify.NotifyMeetingData) error {
 	return nil
 }
@@ -1323,10 +1335,17 @@ func (r *memMeetingRTC) GetParticipantMetaData(context.Context, string, string) 
 	return &dto.ParticipantMetaData{UserInfo: &dto.UserInfo{}}, nil
 }
 func (r *memMeetingRTC) KickParticipant(context.Context, string, string) error { return nil }
+func (r *memMeetingRTC) EvictParticipantSession(context.Context, string, string) error {
+	return nil
+}
+func (r *memMeetingRTC) ClearParticipantBlock(context.Context, string, string) error { return nil }
 func (r *memMeetingRTC) InvitationAdmissionVersion(context.Context, string, string) (string, error) {
 	return "adm-v1", nil
 }
 func (r *memMeetingRTC) GetInvitedJoinToken(context.Context, string, string, *dto.ParticipantMetaData, string) (string, string, error) {
+	return "lk-invited-token", "ws://127.0.0.1:17880", nil
+}
+func (r *memMeetingRTC) GetInvitedJoinTokenWithGrant(context.Context, string, string, *dto.ParticipantMetaData, string, livekit.MediaPublishGrant) (string, string, error) {
 	return "lk-invited-token", "ws://127.0.0.1:17880", nil
 }
 

@@ -163,6 +163,7 @@ func (s *CatalogService) BuildMeetingDetailWithMetadata(
 		ScheduledTime:   info.ScheduledTime,
 		MeetingDuration: info.MeetingDuration,
 		Password:        info.Password,
+		HasPassword:     info.Password != "",
 		TimeZone:        info.TimeZone,
 		HostUserID:      info.CreatorUserID,
 	}

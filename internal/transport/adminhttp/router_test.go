@@ -323,8 +323,8 @@ func TestAdminRouter_AuthHeadersRateLimitsAndHandlers(t *testing.T) {
 		ErrDlt  string `json:"errDlt"`
 	}
 	_ = json.Unmarshal(wImpMissing.Body.Bytes(), &impErrEnv)
-	if impErrEnv.ErrCode != errs.ArgsError || !strings.Contains(impErrEnv.ErrDlt, "get form file failed") {
-		t.Fatalf("missing form file expected ArgsError with get form file failed, got %s", wImpMissing.Body.String())
+	if impErrEnv.ErrCode != errs.ArgsError || !strings.Contains(impErrEnv.ErrDlt, "missing or invalid multipart form file") {
+		t.Fatalf("missing form file expected ArgsError with sanitized multipart message, got %s", wImpMissing.Body.String())
 	}
 
 	// 8. SetUserStatus, ForceLogout, and Logout.

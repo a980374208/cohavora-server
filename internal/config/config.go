@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -58,9 +59,20 @@ type Config struct {
 
 // ServerConfig configures public, admin, and Prometheus HTTP listeners.
 type ServerConfig struct {
-	Public  ListenerConfig      `yaml:"public"`
-	Admin   AdminListenerConfig `yaml:"admin"`
-	Metrics MetricsConfig       `yaml:"metrics"`
+	Environment string              `yaml:"environment"`
+	Public      ListenerConfig      `yaml:"public"`
+	Admin       AdminListenerConfig `yaml:"admin"`
+	Metrics     MetricsConfig       `yaml:"metrics"`
+}
+
+// IsProduction reports whether the server is configured for production mode.
+func (s ServerConfig) IsProduction() bool {
+	switch strings.ToLower(strings.TrimSpace(s.Environment)) {
+	case "production", "prod":
+		return true
+	default:
+		return false
+	}
 }
 
 // ListenerConfig describes a standard HTTP listener and proxy trust list.
@@ -348,6 +360,9 @@ func Load(path string) (*Config, error) {
 }
 
 func (c *Config) applyEnvOverrides() {
+	if v := strings.TrimSpace(os.Getenv("COHAVORA_ENV")); v != "" {
+		c.Server.Environment = v
+	}
 	if founders := strings.TrimSpace(os.Getenv("OPENMEETING_ORG_FOUNDERS")); founders != "" {
 		c.Server.Admin.OrgFounders = appendUniqueCSV(c.Server.Admin.OrgFounders, founders)
 	}
@@ -359,6 +374,12 @@ func (c *Config) applyEnvOverrides() {
 	}
 	if v := strings.TrimSpace(os.Getenv("COHAVORA_MONGO_URI")); v != "" {
 		c.Mongo.URI = v
+	}
+	if v := strings.TrimSpace(os.Getenv("COHAVORA_MONGO_USERNAME")); v != "" {
+		c.Mongo.Username = v
+	}
+	if v := os.Getenv("COHAVORA_MONGO_PASSWORD"); strings.TrimSpace(v) != "" {
+		c.Mongo.Password = v
 	}
 	if v := strings.TrimSpace(os.Getenv("COHAVORA_REDIS_ADDR")); v != "" {
 		if addrs := appendUniqueCSV(nil, v); len(addrs) > 0 {
@@ -647,7 +668,119 @@ func (c *Config) Validate(mode string) error {
 		}
 	}
 
+	if norm.Server.IsProduction() {
+		if err := validateProductionGuardrails(norm, needPublic, needAdmin, needMongo, needRedis, needLiveKit); err != nil {
+			return err
+		}
+	}
+
 	return nil
+}
+
+func validateProductionGuardrails(norm *Config, needPublic, needAdmin, needMongo, needRedis, needLiveKit bool) error {
+	if needPublic {
+		if err := rejectDevTokenSecrets("auth.publicToken", norm.Auth.PublicToken); err != nil {
+			return err
+		}
+	}
+	if needAdmin {
+		if err := rejectDevTokenSecrets("auth.adminToken", norm.Auth.AdminToken); err != nil {
+			return err
+		}
+	}
+	if needPublic && needAdmin {
+		pubSet := make(map[string]struct{}, 1+len(norm.Auth.PublicToken.PreviousSecrets))
+		pubSet[strings.TrimSpace(norm.Auth.PublicToken.Secret)] = struct{}{}
+		for _, prev := range norm.Auth.PublicToken.PreviousSecrets {
+			pubSet[strings.TrimSpace(prev)] = struct{}{}
+		}
+		adminKeys := make([]string, 0, 1+len(norm.Auth.AdminToken.PreviousSecrets))
+		adminKeys = append(adminKeys, norm.Auth.AdminToken.Secret)
+		adminKeys = append(adminKeys, norm.Auth.AdminToken.PreviousSecrets...)
+		for _, key := range adminKeys {
+			if _, shared := pubSet[strings.TrimSpace(key)]; shared {
+				return errors.New("production requires distinct auth.publicToken and auth.adminToken signing secrets")
+			}
+		}
+	}
+	if needMongo && !hasMongoAuthentication(norm.Mongo) {
+		return errors.New("production requires authenticated mongo configuration (mongo.username/password or authenticated mongo.uri)")
+	}
+	if needRedis {
+		if strings.TrimSpace(norm.Redis.Password) == "" {
+			return errors.New("production requires redis.password")
+		}
+		if isKnownDevSecret(norm.Redis.Password) {
+			return errors.New("production rejects known development redis.password")
+		}
+	}
+	if needLiveKit {
+		if isKnownDevSecret(norm.LiveKit.APIKey) {
+			return errors.New("production rejects known development livekit.apiKey")
+		}
+		if isKnownDevSecret(norm.LiveKit.APISecret) {
+			return errors.New("production rejects known development livekit.apiSecret")
+		}
+		if len(strings.TrimSpace(norm.LiveKit.APISecret)) < minSigningSecretBytes {
+			return fmt.Errorf("production requires livekit.apiSecret with at least %d non-whitespace bytes", minSigningSecretBytes)
+		}
+	}
+	return nil
+}
+
+func rejectDevTokenSecrets(prefix string, tc TokenConfig) error {
+	keys := make([]string, 0, 1+len(tc.PreviousSecrets))
+	keys = append(keys, tc.Secret)
+	keys = append(keys, tc.PreviousSecrets...)
+	for _, k := range keys {
+		if isKnownDevSecret(k) {
+			return fmt.Errorf("production rejects known development secret in %s", prefix)
+		}
+	}
+	return nil
+}
+
+func isKnownDevSecret(raw string) bool {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	if lower == "" {
+		return true
+	}
+	if strings.HasPrefix(lower, "cohavora-dev-") {
+		return true
+	}
+	switch lower {
+	case "cohavora_dev_redis",
+		"devkey",
+		"secret",
+		"apicohavoradevkey",
+		"cohavoradevlivekitsecret0123456789":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasMongoAuthentication(m MongoConfig) bool {
+	if strings.TrimSpace(m.Username) != "" && strings.TrimSpace(m.Password) != "" {
+		return true
+	}
+	uri := strings.TrimSpace(m.URI)
+	if uri == "" {
+		return false
+	}
+	u, err := url.Parse(uri)
+	if err != nil {
+		return false
+	}
+	if u.User != nil && strings.TrimSpace(u.User.Username()) != "" {
+		if pw, ok := u.User.Password(); ok && strings.TrimSpace(pw) != "" {
+			return true
+		}
+	}
+	if strings.TrimSpace(u.Query().Get("authMechanism")) != "" {
+		return true
+	}
+	return false
 }
 
 func parseListenPort(addr string) (int, bool) {

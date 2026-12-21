@@ -110,7 +110,29 @@ func TestGinErrorResponses(t *testing.T) {
 	if err := json.Unmarshal(wPlain.Body.Bytes(), &plainResp); err != nil {
 		t.Fatal(err)
 	}
-	if plainResp.ErrCode != errs.ServerInternalError || plainResp.ErrDlt != "unexpected io error" {
-		t.Fatalf("unexpected plain error response: %+v", plainResp)
+	if plainResp.ErrCode != errs.ServerInternalError || plainResp.ErrDlt != "" {
+		t.Fatalf("expected plain internal error detail redacted, got: %+v", plainResp)
+	}
+}
+
+func TestFromErrorRedactsInternalAndDriverDetails(t *testing.T) {
+	dbResp := FromError(errs.ErrDatabase.WrapMsg("mongo: E11000 duplicate key error collection: cohavora.users"))
+	if dbResp.ErrCode != errs.DatabaseError || dbResp.ErrDlt != "" {
+		t.Fatalf("expected DatabaseError detail redacted, got %+v", dbResp)
+	}
+
+	internalResp := FromError(errs.ErrInternalServer.WrapMsg("dial tcp 10.0.0.5:6379: connection refused"))
+	if internalResp.ErrCode != errs.ServerInternalError || internalResp.ErrDlt != "" {
+		t.Fatalf("expected ServerInternalError detail redacted, got %+v", internalResp)
+	}
+
+	leakedBiz := FromError(errs.ErrArgs.WrapMsg("redis: WRONGTYPE Operation against a key holding the wrong kind of value"))
+	if leakedBiz.ErrCode != errs.ArgsError || leakedBiz.ErrDlt != "" {
+		t.Fatalf("expected driver-marker business detail redacted, got %+v", leakedBiz)
+	}
+
+	safeBiz := FromError(errs.ErrArgs.WrapMsg("meeting password must be 4-64 characters"))
+	if safeBiz.ErrCode != errs.ArgsError || !strings.Contains(safeBiz.ErrDlt, "meeting password must be 4-64 characters") {
+		t.Fatalf("expected safe business detail preserved, got %+v", safeBiz)
 	}
 }

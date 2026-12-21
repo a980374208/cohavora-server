@@ -351,9 +351,30 @@ type sentRoomDataCall struct {
 }
 
 type fakeRoomState struct {
-	sid          string
-	meta         *dto.MeetingMetadata
-	participants map[string]*dto.ParticipantMetaData
+	sid               string
+	meta              *dto.MeetingMetadata
+	participants      map[string]*dto.ParticipantMetaData
+	participantStates map[string]lklivekit.ParticipantInfo_State
+	participantPerms  map[string]*lklivekit.ParticipantPermission
+}
+
+type issuedGrantCall struct {
+	RoomID   string
+	Identity string
+	Grant    livekit.MediaPublishGrant
+	ViaCreate bool
+}
+
+type permUpdateCall struct {
+	RoomID string
+	UserID string
+	Grant  livekit.MediaPublishGrant
+}
+
+type mutedDisallowedCall struct {
+	RoomID         string
+	UserID         string
+	AllowedSources []lklivekit.TrackSource
 }
 
 type fakeMeetingRTC struct {
@@ -362,12 +383,20 @@ type fakeMeetingRTC struct {
 	toggleCalls     []toggleCall
 	toggleErrs      map[string]error // key: userID + ":" + mediaType or userID
 	sentData        []sentRoomDataCall
+	issuedGrants    []issuedGrantCall
+	permUpdates     []permUpdateCall
+	mutedDisallowed []mutedDisallowedCall
+	updatePermErrs  map[string]error
+	updatePermFails map[string]int
 	closedRooms     []string
 	removedUsers    []string // roomID + ":" + userID
 	kickedUsers     []string // roomID + ":" + userID
+	evictedUsers    []string // roomID + ":" + userID
+	clearedBlocks   []string // roomID + ":" + userID
 	kickErrs        map[string]error
 	removeErrs      map[string]error
 	createRoomErr        error
+	joinTokenErr         error
 	getAllErr            error
 	roomExistsErr        error
 	roomExistsCalls      int
@@ -389,6 +418,8 @@ func newFakeMeetingRTC() *fakeMeetingRTC {
 	return &fakeMeetingRTC{
 		rooms:                      make(map[string]*fakeRoomState),
 		toggleErrs:                 make(map[string]error),
+		updatePermErrs:             make(map[string]error),
+		updatePermFails:            make(map[string]int),
 		kickErrs:                   make(map[string]error),
 		removeErrs:                 make(map[string]error),
 		laggingParticipantCountMap: make(map[string]bool),
@@ -399,19 +430,45 @@ func (f *fakeMeetingRTC) seedRoom(roomID string, meta *dto.MeetingMetadata, part
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	st := &fakeRoomState{
-		sid:          "RM_" + roomID,
-		meta:         meta,
-		participants: make(map[string]*dto.ParticipantMetaData, len(participantIDs)),
+		sid:               "RM_" + roomID,
+		meta:              meta,
+		participants:      make(map[string]*dto.ParticipantMetaData, len(participantIDs)),
+		participantStates: make(map[string]lklivekit.ParticipantInfo_State, len(participantIDs)),
+		participantPerms:  make(map[string]*lklivekit.ParticipantPermission, len(participantIDs)),
 	}
 	for _, id := range participantIDs {
 		st.participants[id] = &dto.ParticipantMetaData{
 			UserInfo: &dto.UserInfo{UserID: id, Nickname: "Nick_" + id},
 		}
+		st.participantStates[id] = lklivekit.ParticipantInfo_ACTIVE
 	}
 	f.rooms[roomID] = st
 }
 
 func (f *fakeMeetingRTC) GetJoinToken(_ context.Context, roomID, identity string, _ *dto.ParticipantMetaData, _ bool) (string, string, error) {
+	f.mu.Lock()
+	err := f.joinTokenErr
+	f.mu.Unlock()
+	if err != nil {
+		return "", "", err
+	}
+	return "tok_" + roomID + "_" + identity, "ws://lk.test:17880", nil
+}
+
+func (f *fakeMeetingRTC) GetJoinTokenWithGrant(_ context.Context, roomID, identity string, _ *dto.ParticipantMetaData, grant livekit.MediaPublishGrant) (string, string, error) {
+	f.mu.Lock()
+	err := f.joinTokenErr
+	if err == nil {
+		f.issuedGrants = append(f.issuedGrants, issuedGrantCall{
+			RoomID:   roomID,
+			Identity: identity,
+			Grant:    grant,
+		})
+	}
+	f.mu.Unlock()
+	if err != nil {
+		return "", "", err
+	}
 	return "tok_" + roomID + "_" + identity, "ws://lk.test:17880", nil
 }
 
@@ -424,17 +481,29 @@ func (f *fakeMeetingRTC) ListOnlineAgents(_ context.Context, _ string) ([]liveki
 }
 
 func (f *fakeMeetingRTC) CreateRoom(_ context.Context, roomID, identity string, roomMeta *dto.MeetingMetadata, participantMeta *dto.ParticipantMetaData) (string, string, string, error) {
+	return f.CreateRoomWithGrant(context.Background(), roomID, identity, roomMeta, participantMeta, livekit.FullMediaPublishGrant())
+}
+
+func (f *fakeMeetingRTC) CreateRoomWithGrant(_ context.Context, roomID, identity string, roomMeta *dto.MeetingMetadata, participantMeta *dto.ParticipantMetaData, grant livekit.MediaPublishGrant) (string, string, string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.createRoomErr != nil {
 		return "", "", "", f.createRoomErr
 	}
 	st := &fakeRoomState{
-		sid:          "RM_" + roomID,
-		meta:         roomMeta,
-		participants: map[string]*dto.ParticipantMetaData{identity: participantMeta},
+		sid:               "RM_" + roomID,
+		meta:              roomMeta,
+		participants:      map[string]*dto.ParticipantMetaData{identity: participantMeta},
+		participantStates: map[string]lklivekit.ParticipantInfo_State{identity: lklivekit.ParticipantInfo_ACTIVE},
+		participantPerms:  make(map[string]*lklivekit.ParticipantPermission),
 	}
 	f.rooms[roomID] = st
+	f.issuedGrants = append(f.issuedGrants, issuedGrantCall{
+		RoomID:    roomID,
+		Identity:  identity,
+		Grant:     grant,
+		ViaCreate: true,
+	})
 	return st.sid, "tok_" + roomID + "_" + identity, "ws://lk.test:17880", nil
 }
 
@@ -605,12 +674,79 @@ func (f *fakeMeetingRTC) KickParticipant(_ context.Context, roomID, identity str
 	return f.RemoveParticipant(context.Background(), roomID, identity)
 }
 
+func (f *fakeMeetingRTC) EvictParticipantSession(_ context.Context, roomID, identity string) error {
+	f.mu.Lock()
+	f.evictedUsers = append(f.evictedUsers, roomID+":"+identity)
+	f.mu.Unlock()
+	if err := f.RemoveParticipant(context.Background(), roomID, identity); err != nil && !isNotFoundError(err) {
+		return err
+	}
+	return nil
+}
+
+func (f *fakeMeetingRTC) ClearParticipantBlock(_ context.Context, roomID, identity string) error {
+	f.mu.Lock()
+	f.clearedBlocks = append(f.clearedBlocks, roomID+":"+identity)
+	f.mu.Unlock()
+	return nil
+}
+
 func (f *fakeMeetingRTC) InvitationAdmissionVersion(_ context.Context, _, _ string) (string, error) {
 	return "v1", nil
 }
 
 func (f *fakeMeetingRTC) GetInvitedJoinToken(_ context.Context, roomID, identity string, meta *dto.ParticipantMetaData, _ string) (string, string, error) {
 	return f.GetJoinToken(context.Background(), roomID, identity, meta, false)
+}
+
+func (f *fakeMeetingRTC) GetInvitedJoinTokenWithGrant(_ context.Context, roomID, identity string, meta *dto.ParticipantMetaData, _ string, grant livekit.MediaPublishGrant) (string, string, error) {
+	return f.GetJoinTokenWithGrant(context.Background(), roomID, identity, meta, grant)
+}
+
+func (f *fakeMeetingRTC) UpdateParticipantPermission(_ context.Context, roomID, userID string, grant livekit.MediaPublishGrant) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if n := f.updatePermFails[userID]; n > 0 {
+		f.updatePermFails[userID] = n - 1
+		if err := f.updatePermErrs[userID]; err != nil {
+			return err
+		}
+		return errors.New("transient permission update failure")
+	}
+	if err := f.updatePermErrs[userID]; err != nil {
+		return err
+	}
+	st, ok := f.rooms[roomID]
+	if !ok {
+		return errs.ErrRecordNotFound.WrapMsg("room does not exist")
+	}
+	if _, exists := st.participants[userID]; !exists {
+		return errs.ErrRecordNotFound.WrapMsg("participant does not exist")
+	}
+	canPublish, canPublishData, sources := livekit.EffectiveMediaGrant(grant)
+	if st.participantPerms == nil {
+		st.participantPerms = make(map[string]*lklivekit.ParticipantPermission)
+	}
+	st.participantPerms[userID] = &lklivekit.ParticipantPermission{
+		CanSubscribe:      true,
+		CanPublish:        canPublish,
+		CanPublishData:    canPublishData,
+		CanPublishSources: sources,
+		CanUpdateMetadata: false,
+	}
+	f.permUpdates = append(f.permUpdates, permUpdateCall{RoomID: roomID, UserID: userID, Grant: grant})
+	return nil
+}
+
+func (f *fakeMeetingRTC) MuteDisallowedParticipantTracks(_ context.Context, roomID, userID string, allowedSources []lklivekit.TrackSource) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.mutedDisallowed = append(f.mutedDisallowed, mutedDisallowedCall{
+		RoomID:         roomID,
+		UserID:         userID,
+		AllowedSources: append([]lklivekit.TrackSource(nil), allowedSources...),
+	})
+	return nil
 }
 
 func (f *fakeMeetingRTC) ToggleMediaStream(_ context.Context, roomID, userID, mediaType string, mute bool) error {
@@ -659,7 +795,21 @@ func (f *fakeMeetingRTC) ListParticipants(_ context.Context, roomID string) ([]*
 	}
 	out := make([]*lklivekit.ParticipantInfo, 0, len(st.participants))
 	for id := range st.participants {
-		out = append(out, &lklivekit.ParticipantInfo{Identity: id})
+		state := lklivekit.ParticipantInfo_ACTIVE
+		if st.participantStates != nil {
+			if s, ok := st.participantStates[id]; ok {
+				state = s
+			}
+		}
+		var perm *lklivekit.ParticipantPermission
+		if st.participantPerms != nil {
+			perm = st.participantPerms[id]
+		}
+		out = append(out, &lklivekit.ParticipantInfo{
+			Identity:   id,
+			State:      state,
+			Permission: perm,
+		})
 	}
 	return out, nil
 }
@@ -1570,31 +1720,49 @@ func TestGetMeetingRedactsPasswordAndHidesUnauthorized(t *testing.T) {
 		},
 	}, "host", "cohost")
 
-	// Creator/host sees password.
+	// Creator/host sees password and HasPassword=true.
 	hostResp, err := svc.GetMeeting(ctxWithUserAndSession("host", "s1"), &dto.GetMeetingReq{UserID: "host", MeetingID: mID})
 	if err != nil {
 		t.Fatalf("host GetMeeting failed: %v", err)
 	}
-	if hostResp.MeetingDetail.Info.CreatorDefinedMeeting.Password != "topsecret" {
-		t.Fatalf("expected host to keep password, got %q", hostResp.MeetingDetail.Info.CreatorDefinedMeeting.Password)
+	if hostResp.MeetingDetail.Info.CreatorDefinedMeeting.Password != "topsecret" || !hostResp.MeetingDetail.Info.CreatorDefinedMeeting.HasPassword {
+		t.Fatalf("expected host to keep password and HasPassword=true, got %+v", hostResp.MeetingDetail.Info.CreatorDefinedMeeting)
 	}
 
-	// Co-host can view, password redacted.
+	// Co-host can view, password redacted while HasPassword stays true.
 	coResp, err := svc.GetMeeting(ctxWithUserAndSession("cohost", "s2"), &dto.GetMeetingReq{UserID: "cohost", MeetingID: mID})
 	if err != nil {
 		t.Fatalf("cohost GetMeeting failed: %v", err)
 	}
-	if coResp.MeetingDetail.Info.CreatorDefinedMeeting.Password != "" {
-		t.Fatalf("expected cohost password redacted, got %q", coResp.MeetingDetail.Info.CreatorDefinedMeeting.Password)
+	if coResp.MeetingDetail.Info.CreatorDefinedMeeting.Password != "" || !coResp.MeetingDetail.Info.CreatorDefinedMeeting.HasPassword {
+		t.Fatalf("expected cohost password redacted with HasPassword=true, got %+v", coResp.MeetingDetail.Info.CreatorDefinedMeeting)
 	}
 
-	// Invitee can view, password redacted.
+	// Invitee can view, password redacted while HasPassword stays true.
 	invResp, err := svc.GetMeeting(ctxWithUserAndSession("member", "s3"), &dto.GetMeetingReq{UserID: "member", MeetingID: mID})
 	if err != nil {
 		t.Fatalf("invitee GetMeeting failed: %v", err)
 	}
-	if invResp.MeetingDetail.Info.CreatorDefinedMeeting.Password != "" {
-		t.Fatalf("expected invitee password redacted, got %q", invResp.MeetingDetail.Info.CreatorDefinedMeeting.Password)
+	if invResp.MeetingDetail.Info.CreatorDefinedMeeting.Password != "" || !invResp.MeetingDetail.Info.CreatorDefinedMeeting.HasPassword {
+		t.Fatalf("expected invitee password redacted with HasPassword=true, got %+v", invResp.MeetingDetail.Info.CreatorDefinedMeeting)
+	}
+
+	// Passwordless meeting keeps HasPassword=false.
+	const noPwdID = "000000402"
+	_ = meetings.Create(ctx, []*model.MeetingInfo{{
+		MeetingID:      noPwdID,
+		Title:          "Open Sync",
+		CreatorUserID:  "host",
+		Password:       "",
+		Status:         model.MeetingStatusScheduled,
+		InviteeUserIDs: []string{"member"},
+	}})
+	openInvResp, err := svc.GetMeeting(ctxWithUserAndSession("member", "s3"), &dto.GetMeetingReq{UserID: "member", MeetingID: noPwdID})
+	if err != nil {
+		t.Fatalf("invitee GetMeeting(noPwd) failed: %v", err)
+	}
+	if openInvResp.MeetingDetail.Info.CreatorDefinedMeeting.Password != "" || openInvResp.MeetingDetail.Info.CreatorDefinedMeeting.HasPassword {
+		t.Fatalf("expected passwordless meeting HasPassword=false, got %+v", openInvResp.MeetingDetail.Info.CreatorDefinedMeeting)
 	}
 
 	// Outsider hidden as 1004 RecordNotFoundError.
@@ -1630,8 +1798,11 @@ func TestCleanPreviousMeetingsSessionScoped(t *testing.T) {
 	if len(inv.clearedAllUsers) != 0 {
 		t.Fatalf("expected ClearUserPushTokens NOT called on scoped cleanup, got %v", inv.clearedAllUsers)
 	}
-	if !slices.Equal(rtc.kickedUsers, []string{room1 + ":member"}) {
-		t.Fatalf("kickedUsers = %v, want [%s:member]", rtc.kickedUsers, room1)
+	if !slices.Equal(rtc.evictedUsers, []string{room1 + ":member"}) {
+		t.Fatalf("evictedUsers = %v, want [%s:member]", rtc.evictedUsers, room1)
+	}
+	if len(rtc.kickedUsers) != 0 {
+		t.Fatalf("session-scoped cleanup must evict without setting host kick block, got kickedUsers=%v", rtc.kickedUsers)
 	}
 	if len(rtc.sentData) != 1 || rtc.sentData[0].RoomID != room1 {
 		t.Fatalf("unexpected kick notifications: %+v", rtc.sentData)
@@ -1659,8 +1830,11 @@ func TestCleanPreviousMeetingsSessionScoped(t *testing.T) {
 	if !slices.Equal(inv.clearedAllUsers, []string{"member"}) {
 		t.Fatalf("clearedAllUsers = %v, want [member]", inv.clearedAllUsers)
 	}
-	if !slices.Contains(rtc.kickedUsers, room2+":member") {
-		t.Fatalf("expected room2:member kicked on unbounded cleanup, got %v", rtc.kickedUsers)
+	if !slices.Contains(rtc.evictedUsers, room2+":member") {
+		t.Fatalf("expected room2:member evicted on unbounded cleanup, got %v", rtc.evictedUsers)
+	}
+	if len(rtc.kickedUsers) != 0 {
+		t.Fatalf("unbounded logout cleanup must evict without setting host kick block, got kickedUsers=%v", rtc.kickedUsers)
 	}
 	if val, _ := rdb.Get(ctx, "om:presence:meeting:member").Result(); val != "" {
 		t.Fatalf("expected member presence cleared, got %q", val)
@@ -1833,14 +2007,14 @@ func TestBookMeetingAndGetMeetingsFlow(t *testing.T) {
 	if len(hostMeetings.MeetingDetails) != 2 {
 		t.Fatalf("got %d meetings for host, want 2", len(hostMeetings.MeetingDetails))
 	}
-	if hostMeetings.MeetingDetails[0].Info.CreatorDefinedMeeting.Password != "livepwd" {
-		t.Fatalf("expected host to keep livepwd")
+	if hostMeetings.MeetingDetails[0].Info.CreatorDefinedMeeting.Password != "livepwd" || !hostMeetings.MeetingDetails[0].Info.CreatorDefinedMeeting.HasPassword {
+		t.Fatalf("expected host to keep livepwd and HasPassword=true")
 	}
 	if !slices.Equal(hostMeetings.MeetingDetails[0].InviteeUserIDs, []string{"outsider"}) {
 		t.Fatalf("expected merged batch invitees [outsider], got %v", hostMeetings.MeetingDetails[0].InviteeUserIDs)
 	}
 
-	// Member sees booked meeting with password redacted.
+	// Member sees booked meeting with password redacted and HasPassword=true.
 	memberMeetings, err := svc.GetMeetings(ctxWithUserAndSession("member", "s_m"), &dto.GetMeetingsReq{
 		UserID: "member",
 		Status: []string{model.MeetingStatusScheduled},
@@ -1848,8 +2022,8 @@ func TestBookMeetingAndGetMeetingsFlow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetMeetings(member) failed: %v", err)
 	}
-	if len(memberMeetings.MeetingDetails) != 1 || memberMeetings.MeetingDetails[0].Info.CreatorDefinedMeeting.Password != "" {
-		t.Fatalf("expected 1 meeting with redacted password, got %+v", memberMeetings.MeetingDetails)
+	if len(memberMeetings.MeetingDetails) != 1 || memberMeetings.MeetingDetails[0].Info.CreatorDefinedMeeting.Password != "" || !memberMeetings.MeetingDetails[0].Info.CreatorDefinedMeeting.HasPassword {
+		t.Fatalf("expected 1 meeting with redacted password and HasPassword=true, got %+v", memberMeetings.MeetingDetails)
 	}
 
 	// Outsider with no meetings receives non-nil empty slice.
@@ -2060,12 +2234,34 @@ func TestJoinMeetingAndGetMeetingTokenFlows(t *testing.T) {
 	}); err != nil || resp.LiveKit.Token == "" {
 		t.Fatalf("expected non-empty binding allowed when session omitted from ctx, got %v", err)
 	}
-	// Invitee allowed on GetMeetingToken.
+	// Unjoined invitee is NOT allowed to bypass JoinMeeting (password/lock) via GetMeetingToken; must join first.
 	_ = meetings.Update(ctx, mEarlyOff, map[string]any{"invitee_user_ids": []string{"member"}})
+	if _, err := svc.GetMeetingToken(ctxWithUserAndSession("member", "sm"), &dto.GetMeetingTokenReq{
+		MeetingID: mEarlyOff, UserID: "member",
+	}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+		t.Fatalf("expected unjoined invitee rejected with 200003 on GetMeetingToken, got %v", err)
+	}
+	if _, err := svc.JoinMeeting(ctxWithUserAndSession("member", "sm"), &dto.JoinMeetingReq{
+		MeetingID: mEarlyOff, UserID: "member", Password: "p123",
+	}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+		t.Fatalf("expected unjoined invitee rejected on locked JoinMeeting, got %v", err)
+	}
+	meta.Detail.Setting.LockMeeting = false
+	_ = rtc.UpdateMetadata(ctx, meta)
+	if _, err := svc.JoinMeeting(ctxWithUserAndSession("member", "sm"), &dto.JoinMeetingReq{
+		MeetingID: mEarlyOff, UserID: "member", Password: "p123",
+	}); err != nil {
+		t.Fatalf("invitee JoinMeeting with valid password failed: %v", err)
+	}
 	if resp, err := svc.GetMeetingToken(ctxWithUserAndSession("member", "sm"), &dto.GetMeetingTokenReq{
 		MeetingID: mEarlyOff, UserID: "member",
 	}); err != nil || resp.MeetingID != mEarlyOff {
-		t.Fatalf("expected invitee allowed on GetMeetingToken, got %v", err)
+		t.Fatalf("expected admitted invitee with bound session allowed on GetMeetingToken, got (%+v, %v)", resp, err)
+	}
+	if _, err := svc.GetMeetingToken(ctxWithUserAndSession("member", "sm_other"), &dto.GetMeetingTokenReq{
+		MeetingID: mEarlyOff, UserID: "member",
+	}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+		t.Fatalf("expected sibling session of admitted invitee rejected with 200003 on GetMeetingToken, got %v", err)
 	}
 }
 
@@ -2303,7 +2499,7 @@ func TestConcurrentRoomMetadataMutationsPreserveAllUpdates(t *testing.T) {
 				CanParticipantsUnmuteMicrophone: true,
 			},
 		},
-	}, "host")
+	}, "host", "cohost")
 
 	// Simulate 2 separate stateless monolith instances sharing the same Redis, DB, and LiveKit room.
 	svcA := NewService(Options{Meetings: meetings, Users: users, RTC: rtc, Redis: rdb})
@@ -2700,8 +2896,8 @@ func TestCheckUserNotInOtherRoomSkipsEmptyRoomsAndPreservesPresenceOnRPCError(t 
 	rtc.mu.Lock()
 	allCalls, partCalls = rtc.getAllRoomsCalls, rtc.getParticipantsCalls
 	rtc.mu.Unlock()
-	if allCalls != 1 || partCalls != 3 {
-		t.Fatalf("expected stale cache check (1) + room scan (2) = 3 part calls & 1 GetAllRooms, got all=%d part=%d", allCalls, partCalls)
+	if allCalls != 1 || (partCalls != 2 && partCalls != 3) {
+		t.Fatalf("expected stale cache check (1) + room scan (1..2 depending on map order) = 2..3 part calls & 1 GetAllRooms, got all=%d part=%d", allCalls, partCalls)
 	}
 	if pres, _ := rdb.Get(ctx, "om:presence:meeting:host").Result(); pres != "active_room" {
 		t.Fatalf("expected anomaly recovery to heal presence to active_room, got %q", pres)
@@ -3255,4 +3451,740 @@ func TestUpdateMeetingMetadataUncertainPreservesDBAndReconcilesInPatrol(t *testi
 	t.Run("RemoteUnchangedAndReadBackTimedOut", func(t *testing.T) {
 		runSubcase(t, "000000980b", false)
 	})
+}
+
+func TestDirectCallAtomicCreationAndFullEndpointIsolation(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Failure compensation: callee GetJoinToken error rolls back room, DB, bindings, and leaves no in_meeting presence.
+	t.Run("RollbackOnCalleeTokenError", func(t *testing.T) {
+		svc, meetings, _, rtc, rdb, _, _ := newTestMeetingEnv(t)
+		rtc.joinTokenErr = errors.New("livekit callee token error")
+
+		_, err := svc.CreateDirectCallMeeting(ctx, &dto.CreateDirectCallMeetingReq{
+			CallID:          "call_fail_tok",
+			CallerUserID:    "host",
+			CallerSessionID: "sess_host_1",
+			CalleeUserID:    "member",
+			CalleeSessionID: "sess_member_1",
+			Title:           "Direct Fail Token",
+		})
+		if err == nil {
+			t.Fatal("expected CreateDirectCallMeeting to fail on callee token error")
+		}
+		if len(rtc.closedRooms) != 1 {
+			t.Fatalf("expected newly created LiveKit room closed on rollback, got %v", rtc.closedRooms)
+		}
+		if len(meetings.items) != 0 {
+			t.Fatalf("expected DB record deleted on rollback, got %d items", len(meetings.items))
+		}
+		if v, _ := rdb.Get(ctx, "om:presence:meeting:host").Result(); v != "" {
+			t.Fatalf("expected no host in_meeting presence on rollback, got %q", v)
+		}
+		if v, _ := rdb.Get(ctx, "om:presence:meeting:member").Result(); v != "" {
+			t.Fatalf("expected no member in_meeting presence on rollback, got %q", v)
+		}
+	})
+
+	// 2. Failure compensation: Redis session bind error rolls back room, DB, and leaves no presence.
+	t.Run("RollbackOnSessionBindError", func(t *testing.T) {
+		svc, meetings, _, rtc, rdb, _, _ := newTestMeetingEnv(t)
+		rdb.setErr = errors.New("redis unavailable")
+
+		_, err := svc.CreateDirectCallMeeting(ctx, &dto.CreateDirectCallMeetingReq{
+			CallID:          "call_fail_bind",
+			CallerUserID:    "host",
+			CallerSessionID: "sess_host_1",
+			CalleeUserID:    "member",
+			CalleeSessionID: "sess_member_1",
+			Title:           "Direct Fail Bind",
+		})
+		if err == nil {
+			t.Fatal("expected CreateDirectCallMeeting to fail on session bind Redis error")
+		}
+		if len(rtc.closedRooms) != 1 {
+			t.Fatalf("expected LiveKit room closed on bind rollback, got %v", rtc.closedRooms)
+		}
+		if len(meetings.items) != 0 {
+			t.Fatalf("expected DB record deleted on bind rollback, got %d items", len(meetings.items))
+		}
+		if v, _ := rdb.Get(ctx, "om:presence:meeting:host").Result(); v != "" {
+			t.Fatalf("expected no presence persisted on bind rollback, got %q", v)
+		}
+	})
+
+	// 3. Full-endpoint isolation & session binding enforcement for direct_call rooms.
+	t.Run("FullEndpointIsolationAndSessionBinding", func(t *testing.T) {
+		svc, meetings, _, rtc, rdb, _, _ := newTestMeetingEnv(t)
+
+		resp, err := svc.CreateDirectCallMeeting(ctx, &dto.CreateDirectCallMeetingReq{
+			CallID:          "call_ok_1",
+			CallerUserID:    "host",
+			CallerSessionID: "sess_host_1",
+			CalleeUserID:    "member",
+			CalleeSessionID: "sess_member_1",
+			Title:           "1v1 Private Call",
+		})
+		if err != nil {
+			t.Fatalf("CreateDirectCallMeeting failed: %v", err)
+		}
+		mid := resp.MeetingID
+		if mid == "" || resp.CallerLiveKit == nil || resp.CalleeLiveKit == nil {
+			t.Fatalf("unexpected CreateDirectCallMeeting resp: %+v", resp)
+		}
+
+		stored, err := meetings.TakeWithError(ctx, mid)
+		if err != nil {
+			t.Fatalf("TakeWithError failed: %v", err)
+		}
+		if stored.MeetingType != model.MeetingTypeDirectCall ||
+			stored.DirectCallID != "call_ok_1" ||
+			stored.DirectCallerUserID != "host" ||
+			stored.DirectCalleeUserID != "member" {
+			t.Fatalf("direct_call immutable fields not persisted: %+v", stored)
+		}
+		// Seed member into LiveKit room participants as if callee connected.
+		rtc.mu.Lock()
+		rtc.rooms[mid].participants["member"] = &dto.ParticipantMetaData{UserInfo: &dto.UserInfo{UserID: "member", Nickname: "MemberUser"}}
+		rtc.mu.Unlock()
+
+		hostCtx := ctxWithUserAndSession("host", "sess_host_1")
+		hostOtherCtx := ctxWithUserAndSession("host", "sess_host_other")
+		memberCtx := ctxWithUserAndSession("member", "sess_member_1")
+		memberOtherCtx := ctxWithUserAndSession("member", "sess_member_other")
+		outsiderCtx := ctxWithUserAndSession("outsider", "sess_outsider_1")
+
+		// Outsider rejected across ALL meeting endpoints.
+		if _, err := svc.JoinMeeting(outsiderCtx, &dto.JoinMeetingReq{MeetingID: mid, UserID: "outsider"}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+			t.Fatalf("outsider JoinMeeting err = %v, want MeetingAuthCheckError", err)
+		}
+		if _, err := svc.GetMeetingToken(outsiderCtx, &dto.GetMeetingTokenReq{MeetingID: mid, UserID: "outsider"}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+			t.Fatalf("outsider GetMeetingToken err = %v, want MeetingAuthCheckError", err)
+		}
+		if _, err := svc.GetMeeting(outsiderCtx, &dto.GetMeetingReq{MeetingID: mid, UserID: "outsider"}); err == nil {
+			t.Fatal("outsider GetMeeting must be rejected")
+		}
+		if _, err := svc.UpdateMeeting(outsiderCtx, &dto.UpdateMeetingReq{MeetingID: mid, UpdatingUserID: "outsider", Title: dto.StringPtr("hacked")}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+			t.Fatalf("outsider UpdateMeeting err = %v, want MeetingAuthCheckError", err)
+		}
+		if _, err := svc.LeaveMeeting(outsiderCtx, &dto.LeaveMeetingReq{MeetingID: mid, UserID: "outsider"}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+			t.Fatalf("outsider LeaveMeeting err = %v, want MeetingAuthCheckError", err)
+		}
+		normalEnd := &dto.FlexInt32{Value: dto.MeetingEndNormal}
+		if _, err := svc.EndMeeting(outsiderCtx, &dto.EndMeetingReq{MeetingID: mid, UserID: "outsider", EndType: normalEnd}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+			t.Fatalf("outsider EndMeeting err = %v, want MeetingAuthCheckError", err)
+		}
+		if _, err := svc.GetPersonalMeetingSettings(outsiderCtx, &dto.GetPersonalMeetingSettingsReq{MeetingID: mid, UserID: "outsider"}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+			t.Fatalf("outsider GetPersonalMeetingSettings err = %v, want MeetingAuthCheckError", err)
+		}
+		if _, err := svc.SetPersonalMeetingSettings(outsiderCtx, &dto.SetPersonalMeetingSettingsReq{MeetingID: mid, UserID: "outsider", MicrophoneOnEntry: dto.BoolPtr(false)}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+			t.Fatalf("outsider SetPersonalMeetingSettings err = %v, want MeetingAuthCheckError", err)
+		}
+		if _, err := svc.OperateRoomAllStream(outsiderCtx, &dto.OperateRoomAllStreamReq{MeetingID: mid, OperatorUserID: "outsider", MicrophoneOnEntry: dto.BoolPtr(false)}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+			t.Fatalf("outsider OperateRoomAllStream err = %v, want MeetingAuthCheckError", err)
+		}
+		if _, err := svc.ModifyMeetingParticipantNickName(outsiderCtx, &dto.ModifyMeetingParticipantNickNameReq{MeetingID: mid, UserID: "outsider", ParticipantUserID: "outsider", Nickname: "Evil"}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+			t.Fatalf("outsider ModifyMeetingParticipantNickName err = %v, want MeetingAuthCheckError", err)
+		}
+		if _, err := svc.RemoveMeetingParticipants(outsiderCtx, &dto.RemoveMeetingParticipantsReq{MeetingID: mid, UserID: "outsider", ParticipantUserIDs: []string{"member"}}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+			t.Fatalf("outsider RemoveMeetingParticipants err = %v, want MeetingAuthCheckError", err)
+		}
+		if _, err := svc.SetMeetingHostInfo(outsiderCtx, &dto.SetMeetingHostInfoReq{MeetingID: mid, UserID: "outsider", HostUserID: dto.StringPtr("outsider")}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+			t.Fatalf("outsider SetMeetingHostInfo err = %v, want MeetingAuthCheckError", err)
+		}
+
+		// Same user on a DIFFERENT session must be rejected across direct_call endpoints.
+		if _, err := svc.GetMeetingToken(hostOtherCtx, &dto.GetMeetingTokenReq{MeetingID: mid, UserID: "host"}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+			t.Fatalf("mismatched session GetMeetingToken err = %v, want MeetingAuthCheckError", err)
+		}
+		if _, err := svc.JoinMeeting(memberOtherCtx, &dto.JoinMeetingReq{MeetingID: mid, UserID: "member"}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+			t.Fatalf("mismatched session JoinMeeting err = %v, want MeetingAuthCheckError", err)
+		}
+		if _, err := svc.GetPersonalMeetingSettings(hostOtherCtx, &dto.GetPersonalMeetingSettingsReq{MeetingID: mid, UserID: "host"}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+			t.Fatalf("mismatched session GetPersonalMeetingSettings err = %v, want MeetingAuthCheckError", err)
+		}
+		if _, err := svc.SetPersonalMeetingSettings(hostOtherCtx, &dto.SetPersonalMeetingSettingsReq{MeetingID: mid, UserID: "host", MicrophoneOnEntry: dto.BoolPtr(false)}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+			t.Fatalf("mismatched session SetPersonalMeetingSettings err = %v, want MeetingAuthCheckError", err)
+		}
+		if _, err := svc.ModifyMeetingParticipantNickName(memberOtherCtx, &dto.ModifyMeetingParticipantNickNameReq{MeetingID: mid, UserID: "member", ParticipantUserID: "member", Nickname: "Other"}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+			t.Fatalf("mismatched session ModifyMeetingParticipantNickName err = %v, want MeetingAuthCheckError", err)
+		}
+		if _, err := svc.LeaveMeeting(memberOtherCtx, &dto.LeaveMeetingReq{MeetingID: mid, UserID: "member"}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+			t.Fatalf("mismatched session LeaveMeeting err = %v, want MeetingAuthCheckError", err)
+		}
+		if _, err := svc.EndMeeting(hostOtherCtx, &dto.EndMeetingReq{MeetingID: mid, UserID: "host", EndType: normalEnd}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+			t.Fatalf("mismatched session EndMeeting err = %v, want MeetingAuthCheckError", err)
+		}
+
+		// Fixed peers cannot invoke prohibited management endpoints or mutate the other peer's settings/nickname.
+		if _, err := svc.UpdateMeeting(hostCtx, &dto.UpdateMeetingReq{MeetingID: mid, UpdatingUserID: "host", Title: dto.StringPtr("Renamed")}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+			t.Fatalf("peer UpdateMeeting err = %v, want MeetingAuthCheckError", err)
+		}
+		if _, err := svc.SetMeetingHostInfo(hostCtx, &dto.SetMeetingHostInfoReq{MeetingID: mid, UserID: "host", HostUserID: dto.StringPtr("member")}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+			t.Fatalf("peer SetMeetingHostInfo err = %v, want MeetingAuthCheckError", err)
+		}
+		if _, err := svc.RemoveMeetingParticipants(hostCtx, &dto.RemoveMeetingParticipantsReq{MeetingID: mid, UserID: "host", ParticipantUserIDs: []string{"member"}}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+			t.Fatalf("peer RemoveMeetingParticipants err = %v, want MeetingAuthCheckError", err)
+		}
+		if _, err := svc.OperateRoomAllStream(hostCtx, &dto.OperateRoomAllStreamReq{MeetingID: mid, OperatorUserID: "host", MicrophoneOnEntry: dto.BoolPtr(false)}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+			t.Fatalf("peer OperateRoomAllStream err = %v, want MeetingAuthCheckError", err)
+		}
+		cancelType := &dto.FlexInt32{Value: dto.MeetingEndCancel}
+		if _, err := svc.EndMeeting(hostCtx, &dto.EndMeetingReq{MeetingID: mid, UserID: "host", EndType: cancelType}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+			t.Fatalf("peer EndMeeting(Cancel) err = %v, want MeetingAuthCheckError", err)
+		}
+		if _, err := svc.SetPersonalMeetingSettings(hostCtx, &dto.SetPersonalMeetingSettingsReq{MeetingID: mid, UserID: "member", MicrophoneOnEntry: dto.BoolPtr(false)}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+			t.Fatalf("peer editing other peer settings err = %v, want MeetingAuthCheckError", err)
+		}
+		if _, err := svc.ModifyMeetingParticipantNickName(hostCtx, &dto.ModifyMeetingParticipantNickNameReq{MeetingID: mid, UserID: "host", ParticipantUserID: "member", Nickname: "RenamedPeer"}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+			t.Fatalf("peer renaming other peer err = %v, want MeetingAuthCheckError", err)
+		}
+
+		// Fixed peers with matching SessionID succeed on token renewal, self personal settings, self rename, and normal end.
+		if tokResp, err := svc.GetMeetingToken(hostCtx, &dto.GetMeetingTokenReq{MeetingID: mid, UserID: "host"}); err != nil || tokResp.LiveKit == nil || tokResp.LiveKit.Token == "" {
+			t.Fatalf("matching caller GetMeetingToken failed: resp=%+v err=%v", tokResp, err)
+		}
+		if tokResp, err := svc.GetMeetingToken(memberCtx, &dto.GetMeetingTokenReq{MeetingID: mid, UserID: "member"}); err != nil || tokResp.LiveKit == nil || tokResp.LiveKit.Token == "" {
+			t.Fatalf("matching callee GetMeetingToken failed: resp=%+v err=%v", tokResp, err)
+		}
+		if _, err := svc.GetPersonalMeetingSettings(memberCtx, &dto.GetPersonalMeetingSettingsReq{MeetingID: mid, UserID: "member"}); err != nil {
+			t.Fatalf("matching callee GetPersonalMeetingSettings failed: %v", err)
+		}
+		if _, err := svc.SetPersonalMeetingSettings(memberCtx, &dto.SetPersonalMeetingSettingsReq{MeetingID: mid, UserID: "member", MicrophoneOnEntry: dto.BoolPtr(false)}); err != nil {
+			t.Fatalf("matching callee SetPersonalMeetingSettings failed: %v", err)
+		}
+		if _, err := svc.ModifyMeetingParticipantNickName(memberCtx, &dto.ModifyMeetingParticipantNickNameReq{MeetingID: mid, UserID: "member", ParticipantUserID: "member", Nickname: "MemberSelf"}); err != nil {
+			t.Fatalf("matching callee self ModifyMeetingParticipantNickName failed: %v", err)
+		}
+		if _, err := svc.EndMeeting(memberCtx, &dto.EndMeetingReq{MeetingID: mid, UserID: "member", EndType: normalEnd}); err != nil {
+			t.Fatalf("matching callee normal EndMeeting failed: %v", err)
+		}
+
+		// Closed direct_call room cannot be recreated via JoinMeeting and both peers' presence/session bindings are cleaned.
+		if _, err := svc.JoinMeeting(hostCtx, &dto.JoinMeetingReq{MeetingID: mid, UserID: "host"}); !errs.IsCode(err, errs.MeetingCompleteError) {
+			t.Fatalf("closed direct_call JoinMeeting err = %v, want MeetingCompleteError", err)
+		}
+		if v, _ := rdb.Get(ctx, "om:presence:meeting:host").Result(); v != "" {
+			t.Fatalf("expected host presence cleared after EndMeeting, got %q", v)
+		}
+		if v, _ := rdb.Get(ctx, "om:presence:meeting:member").Result(); v != "" {
+			t.Fatalf("expected member presence cleared after EndMeeting, got %q", v)
+		}
+		if v, _ := rdb.Get(ctx, rediskeys.MeetingParticipantSessionKey(mid, "host")).Result(); v != "" {
+			t.Fatalf("expected host session binding cleared, got %q", v)
+		}
+		if v, _ := rdb.Get(ctx, rediskeys.MeetingParticipantSessionKey(mid, "member")).Result(); v != "" {
+			t.Fatalf("expected member session binding cleared, got %q", v)
+		}
+	})
+}
+
+func TestStage2AdmissionKickReconnectAndSessionRevocation(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("reliable session binding fails closed and rolls back room creation", func(t *testing.T) {
+		svc, meetings, _, rtc, rdb, _, _ := newTestMeetingEnv(t)
+		rdb.setErr = errors.New("redis write failed") // force Redis Set failures on bindParticipantSessionRequired
+
+		if _, err := svc.CreateImmediateMeeting(ctxWithUserAndSession("host", "s_host"), &dto.CreateImmediateMeetingReq{
+			CreatorUserID: "host",
+			CreatorDefinedMeetingInfo: &dto.CreatorDefinedMeetingInfo{
+				Title: "FailBindRoom",
+			},
+			E2EERequired: boolPtr(false),
+		}); err == nil {
+			t.Fatal("expected CreateImmediateMeeting to fail when session binding fails")
+		}
+		if len(rtc.rooms) != 0 {
+			t.Fatalf("expected LiveKit room rolled back on bind failure, remaining=%d", len(rtc.rooms))
+		}
+		if len(meetings.items) != 0 {
+			t.Fatalf("expected Mongo meeting rolled back on bind failure, remaining=%d", len(meetings.items))
+		}
+	})
+
+	t.Run("locked same-session reconnect, kick strips personalData and blocks re-entry until reinvited", func(t *testing.T) {
+		svc, meetings, _, rtc, rdb, _, _ := newTestMeetingEnv(t)
+		// Run without RevocableAdmission to prove meeting-service kicked guard enforces block even without signal proxy.
+		svc.admission = nil
+
+		hostCtx := ctxWithUserAndSession("host", "s_host")
+		memberCtx := ctxWithUserAndSession("member", "s_member")
+		memberOtherCtx := ctxWithUserAndSession("member", "s_member_other")
+
+		created, err := svc.CreateImmediateMeeting(hostCtx, &dto.CreateImmediateMeetingReq{
+			CreatorUserID: "host",
+			CreatorDefinedMeetingInfo: &dto.CreatorDefinedMeetingInfo{
+				Title:    "Stage2 Lock Kick",
+				Password: "pw1234",
+			},
+			E2EERequired: boolPtr(false),
+		})
+		if err != nil {
+			t.Fatalf("CreateImmediateMeeting failed: %v", err)
+		}
+		mid := created.Detail.Info.SystemGenerated.MeetingID
+		_ = meetings.Update(ctx, mid, map[string]any{"invitee_user_ids": []string{"member"}})
+
+		// Member joins with valid password (not yet in LiveKit participants map, simulates pending connect).
+		if _, err := svc.JoinMeeting(memberCtx, &dto.JoinMeetingReq{
+			MeetingID: mid, UserID: "member", Password: "pw1234",
+		}); err != nil {
+			t.Fatalf("member JoinMeeting failed: %v", err)
+		}
+
+		// Lock the meeting while member is not yet connected (or briefly dropped) in LiveKit.
+		if _, err := svc.UpdateMeeting(hostCtx, &dto.UpdateMeetingReq{
+			MeetingID:      mid,
+			UpdatingUserID: "host",
+			LockMeeting:    dto.BoolPtr(true),
+		}); err != nil {
+			t.Fatalf("LockMeeting failed: %v", err)
+		}
+
+		// Same bound session can reconnect via GetMeetingToken AND JoinMeeting while locked.
+		if resp, err := svc.GetMeetingToken(memberCtx, &dto.GetMeetingTokenReq{MeetingID: mid, UserID: "member"}); err != nil || resp.LiveKit.Token == "" {
+			t.Fatalf("same-session reconnect GetMeetingToken while locked failed: (%+v, %v)", resp, err)
+		}
+		if _, err := svc.JoinMeeting(memberCtx, &dto.JoinMeetingReq{MeetingID: mid, UserID: "member", Password: "pw1234"}); err != nil {
+			t.Fatalf("same-session reconnect JoinMeeting while locked failed: %v", err)
+		}
+		// Sibling session of member is rejected on both GetMeetingToken and locked JoinMeeting.
+		if _, err := svc.GetMeetingToken(memberOtherCtx, &dto.GetMeetingTokenReq{MeetingID: mid, UserID: "member"}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+			t.Fatalf("expected sibling session GetMeetingToken rejected with 200003, got %v", err)
+		}
+		if _, err := svc.JoinMeeting(memberOtherCtx, &dto.JoinMeetingReq{MeetingID: mid, UserID: "member", Password: "pw1234"}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+			t.Fatalf("expected sibling session locked JoinMeeting rejected with 200003, got %v", err)
+		}
+
+		// Simulate member connected in LiveKit, then host kicks member.
+		rtc.rooms[mid].participants["member"] = &dto.ParticipantMetaData{UserInfo: &dto.UserInfo{UserID: "member", Nickname: "Member"}}
+		remResp, err := svc.RemoveMeetingParticipants(hostCtx, &dto.RemoveMeetingParticipantsReq{
+			MeetingID:          mid,
+			UserID:             "host",
+			ParticipantUserIDs: []string{"member"},
+		})
+		if err != nil || !slices.Contains(remResp.SuccessUserIDList, "member") {
+			t.Fatalf("RemoveMeetingParticipants failed: resp=%+v err=%v", remResp, err)
+		}
+
+		// Verify PersonalData entry for kicked member was stripped from room metadata.
+		metaAfterKick, err := rtc.GetRoomData(ctx, mid)
+		if err != nil {
+			t.Fatalf("GetRoomData failed: %v", err)
+		}
+		if findPersonalData(metaAfterKick, "member") != nil {
+			t.Fatalf("expected PersonalData for kicked member to be stripped, still present: %+v", metaAfterKick.PersonalData)
+		}
+
+		// Unlock meeting: kicked member STILL cannot re-enter via JoinMeeting or GetMeetingToken or inspect GetMeeting!
+		if _, err := svc.UpdateMeeting(hostCtx, &dto.UpdateMeetingReq{
+			MeetingID:      mid,
+			UpdatingUserID: "host",
+			LockMeeting:    dto.BoolPtr(false),
+		}); err != nil {
+			t.Fatalf("unlock UpdateMeeting failed: %v", err)
+		}
+		if _, err := svc.JoinMeeting(memberCtx, &dto.JoinMeetingReq{MeetingID: mid, UserID: "member", Password: "pw1234"}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+			t.Fatalf("expected kicked member JoinMeeting rejected even when unlocked, got %v", err)
+		}
+		if _, err := svc.GetMeetingToken(memberCtx, &dto.GetMeetingTokenReq{MeetingID: mid, UserID: "member"}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+			t.Fatalf("expected kicked member GetMeetingToken rejected, got %v", err)
+		}
+		if _, err := svc.GetMeeting(memberCtx, &dto.GetMeetingReq{MeetingID: mid, UserID: "member"}); !errs.IsCode(err, errs.RecordNotFoundError) {
+			t.Fatalf("expected kicked invitee GetMeeting masked with RecordNotFound, got %v", err)
+		}
+
+		// Re-attach RevocableAdmission and verify explicit creator re-invite via UpdateMeeting clears kick block & admission block.
+		svc.admission = rtc
+		if _, err := svc.UpdateMeeting(hostCtx, &dto.UpdateMeetingReq{
+			MeetingID:      mid,
+			UpdatingUserID: "host",
+			InviteeUserIDs: []string{"member"},
+		}); err != nil {
+			t.Fatalf("re-invite UpdateMeeting failed: %v", err)
+		}
+		if !slices.Contains(rtc.clearedBlocks, mid+":member") {
+			t.Fatalf("expected ClearParticipantBlock called on re-invite, got %v", rtc.clearedBlocks)
+		}
+		if _, err := svc.JoinMeeting(memberCtx, &dto.JoinMeetingReq{MeetingID: mid, UserID: "member", Password: "pw1234"}); err != nil {
+			t.Fatalf("expected re-invited member JoinMeeting allowed, got %v", err)
+		}
+		if _, err := meetings.TakeWithError(ctx, mid); err != nil {
+			t.Fatalf("meeting lookup failed: %v", err)
+		}
+		if v, _ := rdb.Get(ctx, rediskeys.MeetingKickedParticipantKey(mid, "member")).Result(); v != "" {
+			t.Fatalf("expected kicked marker cleared after re-invite, got %q", v)
+		}
+	})
+
+	t.Run("CleanPreviousMeetings evicts pending-connect bound sessions without marking host-kicked", func(t *testing.T) {
+		svc, _, _, rtc, rdb, _, _ := newTestMeetingEnv(t)
+		hostCtx := ctxWithUserAndSession("host", "s_host")
+		memberCtx := ctxWithUserAndSession("member", "s_pending")
+
+		created, err := svc.CreateImmediateMeeting(hostCtx, &dto.CreateImmediateMeetingReq{
+			CreatorUserID: "host",
+			CreatorDefinedMeetingInfo: &dto.CreatorDefinedMeetingInfo{
+				Title: "Pending Evict Room",
+			},
+			E2EERequired: boolPtr(false),
+		})
+		if err != nil {
+			t.Fatalf("CreateImmediateMeeting failed: %v", err)
+		}
+		mid := created.Detail.Info.SystemGenerated.MeetingID
+
+		// Member calls JoinMeeting (session bound + presence set), NOT yet connected to LiveKit participants map.
+		if _, err := svc.JoinMeeting(memberCtx, &dto.JoinMeetingReq{MeetingID: mid, UserID: "member"}); err != nil {
+			t.Fatalf("member JoinMeeting failed: %v", err)
+		}
+
+		// Revoke all sessions (e.g. password reset / logout) while member is still pending LiveKit connect.
+		if err := svc.CleanPreviousMeetings(ctx, &dto.CleanPreviousMeetingsReq{
+			UserID: "member",
+			Reason: "password_changed",
+		}); err != nil {
+			t.Fatalf("CleanPreviousMeetings failed: %v", err)
+		}
+		if !slices.Contains(rtc.evictedUsers, mid+":member") {
+			t.Fatalf("expected EvictParticipantSession called for pending-connect session, got evicted=%v kicked=%v", rtc.evictedUsers, rtc.kickedUsers)
+		}
+		if slices.Contains(rtc.kickedUsers, mid+":member") {
+			t.Fatalf("CleanPreviousMeetings must NOT call host KickParticipant, got kicked=%v", rtc.kickedUsers)
+		}
+		if v, _ := rdb.Get(ctx, rediskeys.MeetingParticipantSessionKey(mid, "member")).Result(); v != "" {
+			t.Fatalf("expected pending participant session binding cleared, got %q", v)
+		}
+		if _, err := svc.GetMeetingToken(memberCtx, &dto.GetMeetingTokenReq{MeetingID: mid, UserID: "member"}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+			t.Fatalf("expected revoked pending session GetMeetingToken rejected with 200003, got %v", err)
+		}
+		// Fresh session after re-login CAN legitimately JoinMeeting (not falsely marked host-kicked).
+		if _, err := svc.JoinMeeting(ctxWithUserAndSession("member", "s_new_login"), &dto.JoinMeetingReq{MeetingID: mid, UserID: "member"}); err != nil {
+			t.Fatalf("expected fresh login JoinMeeting allowed after logout/password reset, got %v", err)
+		}
+	})
+}
+
+func TestStage4RoleMatrixHostTransferValidationAndSFUPermissions(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("S4-01 host transfer and co-host target validation plus role matrix enforcement", func(t *testing.T) {
+		svc, meetings, _, rtc, rdb, _, _ := newTestMeetingEnv(t)
+		const mID = "000004010"
+		settingJSON, _ := json.Marshal(&dto.MeetingSetting{
+			CanParticipantsEnableCamera:     true,
+			CanParticipantsUnmuteMicrophone: true,
+			CanParticipantsShareScreen:      true,
+		})
+		_ = meetings.Create(ctx, []*model.MeetingInfo{{
+			MeetingID:     mID,
+			CreatorUserID: "creator",
+			Status:        model.MeetingStatusInProgress,
+			Setting:       string(settingJSON),
+		}})
+		meta := &dto.MeetingMetadata{
+			Detail: &dto.MeetingInfoSetting{
+				Info: &dto.MeetingInfo{
+					SystemGenerated: &dto.SystemGeneratedMeetingInfo{
+						MeetingID:     mID,
+						CreatorUserID: "creator",
+						Status:        model.MeetingStatusInProgress,
+					},
+					CreatorDefinedMeeting: &dto.CreatorDefinedMeetingInfo{
+						Title:        "Stage4 Role Matrix",
+						HostUserID:   "creator",
+						CoHostUserID: []string{"co1", "co2"},
+					},
+				},
+				Setting: &dto.MeetingSetting{
+					CanParticipantsEnableCamera:     true,
+					CanParticipantsUnmuteMicrophone: true,
+					CanParticipantsShareScreen:      true,
+				},
+			},
+		}
+		rtc.seedRoom(mID, meta, "creator", "co1", "co2", "att1", "disconnected_u", "lk-agent-translator-1")
+		rtc.rooms[mID].participantStates["disconnected_u"] = lklivekit.ParticipantInfo_DISCONNECTED
+		_ = rdb.Set(ctx, rediskeys.MeetingKickedParticipantKey(mID, "kicked_u"), "1", time.Hour)
+
+		hostCtx := ctxWithUserAndSession("creator", "s_creator")
+		co1Ctx := ctxWithUserAndSession("co1", "s_co1")
+		attCtx := ctxWithUserAndSession("att1", "s_att1")
+
+		// 1. SetMeetingHostInfo rejects empty, absent, disconnected, kicked, and agent targets.
+		if _, err := svc.SetMeetingHostInfo(hostCtx, &dto.SetMeetingHostInfoReq{
+			MeetingID: mID, UserID: "creator", HostUserID: dto.StringPtr("   "),
+		}); !errs.IsCode(err, errs.ArgsError) {
+			t.Fatalf("empty host transfer err = %v, want ArgsError", err)
+		}
+		for _, badTarget := range []string{"outsider", "disconnected_u", "kicked_u", "lk-agent-translator-1"} {
+			if _, err := svc.SetMeetingHostInfo(hostCtx, &dto.SetMeetingHostInfoReq{
+				MeetingID: mID, UserID: "creator", HostUserID: dto.StringPtr(badTarget),
+			}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+				t.Fatalf("transfer host to %q err = %v, want MeetingAuthCheckError", badTarget, err)
+			}
+			if _, err := svc.SetMeetingHostInfo(hostCtx, &dto.SetMeetingHostInfoReq{
+				MeetingID: mID, UserID: "creator", CoHostUserIDs: []string{badTarget},
+			}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+				t.Fatalf("assign co-host %q err = %v, want MeetingAuthCheckError", badTarget, err)
+			}
+		}
+
+		// 2. Co-host can moderate attendee, CANNOT moderate host or another co-host, CANNOT end meeting.
+		if _, err := svc.SetPersonalMeetingSettings(co1Ctx, &dto.SetPersonalMeetingSettingsReq{
+			MeetingID: mID, UserID: "att1", MicrophoneOnEntry: dto.BoolPtr(false),
+		}); err != nil {
+			t.Fatalf("co-host mute attendee failed: %v", err)
+		}
+		if _, err := svc.SetPersonalMeetingSettings(co1Ctx, &dto.SetPersonalMeetingSettingsReq{
+			MeetingID: mID, UserID: "co2", MicrophoneOnEntry: dto.BoolPtr(false),
+		}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+			t.Fatalf("co-host mute co-host err = %v, want MeetingAuthCheckError", err)
+		}
+		if _, err := svc.SetPersonalMeetingSettings(co1Ctx, &dto.SetPersonalMeetingSettingsReq{
+			MeetingID: mID, UserID: "creator", MicrophoneOnEntry: dto.BoolPtr(false),
+		}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+			t.Fatalf("co-host mute host err = %v, want MeetingAuthCheckError", err)
+		}
+		if _, err := svc.ModifyMeetingParticipantNickName(co1Ctx, &dto.ModifyMeetingParticipantNickNameReq{
+			MeetingID: mID, UserID: "co1", ParticipantUserID: "co2", Nickname: "BlockedRename",
+		}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+			t.Fatalf("co-host rename co-host err = %v, want MeetingAuthCheckError", err)
+		}
+		remCo, err := svc.RemoveMeetingParticipants(co1Ctx, &dto.RemoveMeetingParticipantsReq{
+			MeetingID: mID, UserID: "co1", ParticipantUserIDs: []string{"creator", "co2", "att1"},
+		})
+		if err != nil {
+			t.Fatalf("co-host RemoveMeetingParticipants failed: %v", err)
+		}
+		if !slices.Equal(remCo.SuccessUserIDList, []string{"att1"}) ||
+			!slices.Contains(remCo.FailedUserIDList, "creator") ||
+			!slices.Contains(remCo.FailedUserIDList, "co2") {
+			t.Fatalf("unexpected co-host remove result: %+v", remCo)
+		}
+		// Re-add att1 for OperateRoomAllStream test
+		rtc.rooms[mID].participants["att1"] = &dto.ParticipantMetaData{UserInfo: &dto.UserInfo{UserID: "att1"}}
+		rtc.rooms[mID].participantStates["att1"] = lklivekit.ParticipantInfo_ACTIVE
+		rtc.toggleCalls = nil
+		if _, err := svc.OperateRoomAllStream(co1Ctx, &dto.OperateRoomAllStreamReq{
+			MeetingID: mID, OperatorUserID: "co1", MicrophoneOnEntry: dto.BoolPtr(false),
+		}); err != nil {
+			t.Fatalf("co-host OperateRoomAllStream failed: %v", err)
+		}
+		for _, tc := range rtc.toggleCalls {
+			if tc.UserID == "creator" || tc.UserID == "co2" || tc.UserID == "co1" {
+				t.Fatalf("co-host OperateRoomAllStream must only target attendees, muted %q", tc.UserID)
+			}
+		}
+		if _, err := svc.EndMeeting(co1Ctx, &dto.EndMeetingReq{
+			MeetingID: mID, UserID: "co1", EndType: dto.Int32Ptr(dto.MeetingEndNormal),
+		}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+			t.Fatalf("co-host EndMeeting err = %v, want MeetingAuthCheckError", err)
+		}
+
+		// 3. After transferring host to co1, ex-host creator cannot mute/kick new host co1, while creator can still EndMeeting.
+		if _, err := svc.SetMeetingHostInfo(hostCtx, &dto.SetMeetingHostInfoReq{
+			MeetingID: mID, UserID: "creator", HostUserID: dto.StringPtr("co1"),
+		}); err != nil {
+			t.Fatalf("valid host transfer to active co1 failed: %v", err)
+		}
+		if _, err := svc.SetPersonalMeetingSettings(hostCtx, &dto.SetPersonalMeetingSettingsReq{
+			MeetingID: mID, UserID: "co1", MicrophoneOnEntry: dto.BoolPtr(false),
+		}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+			t.Fatalf("ex-host creator mute new host err = %v, want MeetingAuthCheckError", err)
+		}
+		if _, err := svc.RemoveMeetingParticipants(hostCtx, &dto.RemoveMeetingParticipantsReq{
+			MeetingID: mID, UserID: "creator", ParticipantUserIDs: []string{"co1"},
+		}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+			t.Fatalf("ex-host creator remove new host err = %v, want MeetingAuthCheckError", err)
+		}
+		// Attendee self-unmute rejected when room prohibits it
+		if _, err := svc.SetPersonalMeetingSettings(attCtx, &dto.SetPersonalMeetingSettingsReq{
+			MeetingID: mID, UserID: "att1", MicrophoneOnEntry: dto.BoolPtr(false),
+		}); err != nil {
+			t.Fatalf("attendee self mute failed: %v", err)
+		}
+	})
+
+	t.Run("S4-03 SFU media grants across join, early-join, reconnect, update, host transfer, and patrol", func(t *testing.T) {
+		svc, meetings, _, rtc, _, _, _ := newTestMeetingEnv(t)
+		const mID = "000004030"
+		// Early-join scheduled meeting with DisableCameraOnJoin=true (entry default) but CanParticipants*=true/false mix.
+		settingJSON, _ := json.Marshal(&dto.MeetingSetting{
+			CanParticipantsEnableCamera:     false,
+			CanParticipantsUnmuteMicrophone: true,
+			CanParticipantsShareScreen:      false,
+			DisableCameraOnJoin:             true,
+			DisableMicrophoneOnJoin:         true,
+			CanParticipantJoinMeetingEarly:  true,
+		})
+		_ = meetings.Create(ctx, []*model.MeetingInfo{{
+			MeetingID:     mID,
+			CreatorUserID: "host",
+			Status:        model.MeetingStatusScheduled,
+			Setting:       string(settingJSON),
+		}})
+
+		hostCtx := ctxWithUserAndSession("host", "s_host")
+		attCtx := ctxWithUserAndSession("member", "s_member")
+
+		// 1. Early-joining attendee triggers CreateRoomWithGrant -> MUST get attendee grant (MICROPHONE only), NOT full host grant!
+		if _, err := svc.JoinMeeting(attCtx, &dto.JoinMeetingReq{MeetingID: mID, UserID: "member"}); err != nil {
+			t.Fatalf("early-join attendee failed: %v", err)
+		}
+		if len(rtc.issuedGrants) != 1 || !rtc.issuedGrants[0].ViaCreate {
+			t.Fatalf("expected 1 CreateRoomWithGrant call, got %+v", rtc.issuedGrants)
+		}
+		canPub, canData, srcs := livekit.EffectiveMediaGrant(rtc.issuedGrants[0].Grant)
+		if !canPub || !canData || !slices.Equal(srcs, []lklivekit.TrackSource{lklivekit.TrackSource_MICROPHONE}) {
+			t.Fatalf("early-join attendee grant = (pub=%v, data=%v, srcs=%v), want (true, true, [MICROPHONE])", canPub, canData, srcs)
+		}
+
+		// 2. Host joins existing room -> gets full 4 sources.
+		if _, err := svc.JoinMeeting(hostCtx, &dto.JoinMeetingReq{MeetingID: mID, UserID: "host"}); err != nil {
+			t.Fatalf("host JoinMeeting failed: %v", err)
+		}
+		rtc.rooms[mID].participants["host"] = &dto.ParticipantMetaData{UserInfo: &dto.UserInfo{UserID: "host"}}
+		rtc.rooms[mID].participantStates["host"] = lklivekit.ParticipantInfo_ACTIVE
+		hostCanPub, _, hostSrcs := livekit.EffectiveMediaGrant(rtc.issuedGrants[len(rtc.issuedGrants)-1].Grant)
+		if !hostCanPub || len(hostSrcs) != 4 {
+			t.Fatalf("host grant = (pub=%v, srcs=%v), want 4 sources", hostCanPub, hostSrcs)
+		}
+
+		// 3. UpdateMeeting disables attendee mic too (0 sources) -> UpdateParticipantPermission(CanPublish=false) + MuteDisallowedParticipantTracks!
+		rtc.permUpdates = nil
+		rtc.mutedDisallowed = nil
+		if _, err := svc.UpdateMeeting(hostCtx, &dto.UpdateMeetingReq{
+			MeetingID:                       mID,
+			UpdatingUserID:                  "host",
+			CanParticipantsUnmuteMicrophone: dto.BoolPtr(false),
+		}); err != nil {
+			t.Fatalf("UpdateMeeting failed: %v", err)
+		}
+		var sawAttZero bool
+		for _, upd := range rtc.permUpdates {
+			if upd.UserID == "member" {
+				p, d, s := livekit.EffectiveMediaGrant(upd.Grant)
+				if !p && d && len(s) == 0 {
+					sawAttZero = true
+				}
+			}
+		}
+		if !sawAttZero {
+			t.Fatalf("expected UpdateParticipantPermission(CanPublish=false, Data=true) for member, got %+v", rtc.permUpdates)
+		}
+		if len(rtc.mutedDisallowed) == 0 || rtc.mutedDisallowed[0].UserID != "member" {
+			t.Fatalf("expected MuteDisallowedParticipantTracks for member, got %+v", rtc.mutedDisallowed)
+		}
+
+		// 4. Reconnect GetMeetingToken reflects current 0-source restriction.
+		if _, err := svc.GetMeetingToken(attCtx, &dto.GetMeetingTokenReq{MeetingID: mID, UserID: "member"}); err != nil {
+			t.Fatalf("member reconnect GetMeetingToken failed: %v", err)
+		}
+		reCanPub, reCanData, _ := livekit.EffectiveMediaGrant(rtc.issuedGrants[len(rtc.issuedGrants)-1].Grant)
+		if reCanPub || !reCanData {
+			t.Fatalf("reconnect token grant = (pub=%v, data=%v), want (false, true)", reCanPub, reCanData)
+		}
+
+		// 5. Promote member to co-host -> dynamic upgrade to 4 sources; then revoke co-host -> dynamic downgrade to 0 sources!
+		rtc.permUpdates = nil
+		if _, err := svc.SetMeetingHostInfo(hostCtx, &dto.SetMeetingHostInfoReq{
+			MeetingID: mID, UserID: "host", CoHostUserIDs: []string{"member"},
+		}); err != nil {
+			t.Fatalf("promote member to co-host failed: %v", err)
+		}
+		if len(rtc.permUpdates) == 0 {
+			t.Fatalf("expected dynamic permission upgrade on co-host promotion")
+		}
+		upPub, _, upSrcs := livekit.EffectiveMediaGrant(rtc.permUpdates[len(rtc.permUpdates)-1].Grant)
+		if !upPub || len(upSrcs) != 4 {
+			t.Fatalf("co-host promoted grant = (pub=%v, srcs=%v), want 4 sources", upPub, upSrcs)
+		}
+
+		// 6. Transient sync failure on co-host dismissal marks perm dirty, and PatrolOnce reconciles & clears dirty!
+		rtc.updatePermFails["member"] = 2 // exhaust both immediate retry attempts
+		rtc.permUpdates = nil
+		if _, err := svc.SetMeetingHostInfo(hostCtx, &dto.SetMeetingHostInfoReq{
+			MeetingID: mID, UserID: "host", CoHostUserIDs: []string{},
+		}); err != nil {
+			t.Fatalf("demote co-host failed: %v", err)
+		}
+		if !svc.isMeetingPermDirty(ctx, mID) {
+			t.Fatal("expected meeting perm dirty flag set after UpdateParticipantPermission failure")
+		}
+		if err := svc.PatrolOnce(ctx); err != nil {
+			t.Fatalf("PatrolOnce failed: %v", err)
+		}
+		if svc.isMeetingPermDirty(ctx, mID) {
+			t.Fatal("expected PatrolOnce to reconcile permissions and clear dirty flag")
+		}
+		if p := rtc.rooms[mID].participantPerms["member"]; p == nil || p.GetCanPublish() || !p.GetCanPublishData() {
+			t.Fatalf("expected reconciled member perm (CanPublish=false, Data=true), got %+v", p)
+		}
+	})
+}
+
+func TestMeetingPasswordPolicyValidation(t *testing.T) {
+	svc, _, _, _, _, _, _ := newTestMeetingEnv(t)
+	ctx := ctxWithUserAndSession("host", "sess_pw")
+
+	badPasswords := []string{
+		"123",
+		" 1234",
+		"1234 ",
+		"ab\x00cd",
+		"ab\ncd",
+		strings.Repeat("x", 65),
+	}
+	for _, bad := range badPasswords {
+		if _, err := svc.BookMeeting(ctx, &dto.BookMeetingReq{
+			CreatorUserID: "host",
+			CreatorDefinedMeetingInfo: &dto.CreatorDefinedMeetingInfo{
+				Title:           "Bad PW",
+				Password:        bad,
+				ScheduledTime:   time.Now().Add(time.Hour).Unix(),
+				MeetingDuration: 1800,
+			},
+		}); !errs.IsCode(err, errs.ArgsError) {
+			t.Fatalf("BookMeeting(%q) err=%v, want ArgsError", bad, err)
+		}
+		if _, err := svc.CreateImmediateMeeting(ctx, &dto.CreateImmediateMeetingReq{
+			CreatorUserID: "host",
+			CreatorDefinedMeetingInfo: &dto.CreatorDefinedMeetingInfo{
+				Title:    "Bad Immediate PW",
+				Password: bad,
+			},
+		}); !errs.IsCode(err, errs.ArgsError) {
+			t.Fatalf("CreateImmediateMeeting(%q) err=%v, want ArgsError", bad, err)
+		}
+	}
+
+	// Valid 4-char password succeeds on BookMeeting and UpdateMeeting.
+	created, err := svc.BookMeeting(ctx, &dto.BookMeetingReq{
+		CreatorUserID: "host",
+		CreatorDefinedMeetingInfo: &dto.CreatorDefinedMeetingInfo{
+			Title:           "Good PW",
+			Password:        "p123",
+			ScheduledTime:   time.Now().Add(time.Hour).Unix(),
+			MeetingDuration: 1800,
+		},
+	})
+	if err != nil {
+		t.Fatalf("BookMeeting valid 4-char password failed: %v", err)
+	}
+	if _, err := svc.UpdateMeeting(ctx, &dto.UpdateMeetingReq{
+		MeetingID:      created.Detail.Info.SystemGenerated.MeetingID,
+		UpdatingUserID: "host",
+		Password:       dto.StringPtr("12"),
+	}); !errs.IsCode(err, errs.ArgsError) {
+		t.Fatalf("UpdateMeeting short password err=%v, want ArgsError", err)
+	}
+	if _, err := svc.UpdateMeeting(ctx, &dto.UpdateMeetingReq{
+		MeetingID:      created.Detail.Info.SystemGenerated.MeetingID,
+		UpdatingUserID: "host",
+		Password:       dto.StringPtr(""),
+	}); err != nil {
+		t.Fatalf("UpdateMeeting clear password failed: %v", err)
+	}
 }

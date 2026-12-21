@@ -233,7 +233,7 @@ func TestWebSocketConnectHelloPingWatchCapAndKickClose(t *testing.T) {
 		t.Fatalf("watch caps mismatch: fixed=%d (want %d), view=%d (want %d)", fixedLen, maxFixedWatch, viewLen, maxViewportWatch)
 	}
 
-	// Fanout presence update for watched user arrives as presence.changed_batch.
+	// Fanout presence update for watched user arrives as presence.changed_batch with MeetingID redacted.
 	gw.fanoutPresence(events.PresenceRecord{UserID: "f_001", Status: events.PresenceInMeeting, MeetingID: "m_9"})
 	_, rawBatch, err := wsConn.ReadMessage()
 	if err != nil {
@@ -242,6 +242,15 @@ func TestWebSocketConnectHelloPingWatchCapAndKickClose(t *testing.T) {
 	var batchEnv events.Envelope
 	if err := json.Unmarshal(rawBatch, &batchEnv); err != nil || batchEnv.Type != events.TypePresenceChangedBatch {
 		t.Fatalf("expected presence.changed_batch, got err=%v raw=%s", err, rawBatch)
+	}
+	var batchPayload struct {
+		Items []events.PresenceRecord `json:"items"`
+	}
+	if err := json.Unmarshal(batchEnv.Payload, &batchPayload); err != nil || len(batchPayload.Items) != 1 {
+		t.Fatalf("unexpected presence batch payload: %s err=%v", string(batchEnv.Payload), err)
+	}
+	if batchPayload.Items[0].UserID != "f_001" || batchPayload.Items[0].Status != events.PresenceInMeeting || batchPayload.Items[0].MeetingID != "" {
+		t.Fatalf("expected non-self presence MeetingID redacted, got %+v", batchPayload.Items[0])
 	}
 
 	// 3. Ping #2 -> normal pong; Ping #3 triggers ValidateAccessToken -> revoked causes session.kicked + close 4001.
@@ -520,5 +529,216 @@ func TestGatewayHeartbeatSessionValidationAndOperationID(t *testing.T) {
 	gwContract.deliverToUser("u", []byte(`{"type":"session.kicked","major":2,"minor":0,"capabilities":["allSessions"],"requiredCapabilities":["allSessions"],"payload":{"reason":"logout"}}`))
 	if len(c.sendCh) != 0 {
 		t.Fatal("invalid session event reached client")
+	}
+}
+
+type fakePresenceAuthorizer struct {
+	mu      sync.Mutex
+	allowed map[string]bool
+	err     error
+}
+
+func (f *fakePresenceAuthorizer) FilterWatchablePresenceTargets(_ context.Context, viewerUserID string, targetUserIDs []string) (map[string]struct{}, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.err != nil {
+		return nil, f.err
+	}
+	out := make(map[string]struct{})
+	for _, id := range targetUserIDs {
+		if id == viewerUserID || f.allowed[id] {
+			out[id] = struct{}{}
+		}
+	}
+	return out, nil
+}
+
+type fakeRecoverableCallFinder struct {
+	mu      sync.Mutex
+	pending map[string]json.RawMessage
+}
+
+func (f *fakeRecoverableCallFinder) GetActiveIncomingCall(_ context.Context, _ *dto.GetActiveIncomingCallReq) (*dto.GetActiveIncomingCallResp, error) {
+	return &dto.GetActiveIncomingCallResp{}, nil
+}
+
+func (f *fakeRecoverableCallFinder) ConsumePendingAcceptedCall(_ context.Context, userID, sessionID string) (json.RawMessage, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := userID + ":" + sessionID
+	raw, ok := f.pending[key]
+	if !ok {
+		return nil, nil
+	}
+	delete(f.pending, key)
+	return raw, nil
+}
+
+func TestGatewayTargetedRoutingPendingCallRecoveryAndPresenceVisibility(t *testing.T) {
+	// 1. Targeted and excluded session routing on PubSub user shard events.
+	gw := NewGateway(Options{})
+	connA := &clientConn{id: "c_a", userID: "u_alice", sessionID: "sess_a", sendCh: make(chan []byte, 4), closeCh: make(chan struct{})}
+	connB := &clientConn{id: "c_b", userID: "u_alice", sessionID: "sess_b", sendCh: make(chan []byte, 4), closeCh: make(chan struct{})}
+	gw.conns["u_alice"] = map[string]*clientConn{connA.id: connA, connB.id: connB}
+
+	targetRaw, err := events.MarshalTargetedShardedUserEvent(
+		"u_alice",
+		[]string{"sess_a"},
+		nil,
+		[]byte(`{"type":"call.accepted","payload":{"liveKit":{"token":"secret_tok"}}}`),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw.handlePubSubMessage(&goredis.Message{
+		Channel: events.UserShardPubSubChannel(events.UserShardIndex("u_alice")),
+		Payload: string(targetRaw),
+	})
+
+	select {
+	case msg := <-connA.sendCh:
+		if !strings.Contains(string(msg), "secret_tok") {
+			t.Fatalf("connA missing targeted payload: %s", msg)
+		}
+	default:
+		t.Fatal("targeted session sess_a did not receive call.accepted")
+	}
+	select {
+	case msg := <-connB.sendCh:
+		t.Fatalf("non-targeted session sess_b must NOT receive call.accepted, got %s", msg)
+	default:
+	}
+
+	exclRaw, err := events.MarshalTargetedShardedUserEvent(
+		"u_alice",
+		nil,
+		[]string{"sess_a"},
+		[]byte(`{"type":"call.handled_elsewhere","payload":{"callID":"c1","action":"accepted"}}`),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gw.handlePubSubMessage(&goredis.Message{
+		Channel: events.UserShardPubSubChannel(events.UserShardIndex("u_alice")),
+		Payload: string(exclRaw),
+	})
+
+	select {
+	case msg := <-connB.sendCh:
+		if !strings.Contains(string(msg), "call.handled_elsewhere") {
+			t.Fatalf("connB missing handled_elsewhere payload: %s", msg)
+		}
+	default:
+		t.Fatal("non-excluded session sess_b did not receive call.handled_elsewhere")
+	}
+	select {
+	case msg := <-connA.sendCh:
+		t.Fatalf("excluded session sess_a must NOT receive handled_elsewhere, got %s", msg)
+	default:
+	}
+
+	// 2. queuePresence strips non-self MeetingID and preserves self MeetingID.
+	connA.queuePresence(events.PresenceRecord{UserID: "u_alice", Status: events.PresenceInMeeting, MeetingID: "m_self"})
+	connA.queuePresence(events.PresenceRecord{UserID: "u_other", Status: events.PresenceInMeeting, MeetingID: "m_secret"})
+	drained := connA.drainPresence()
+	gotSelf, gotOther := "", "unset"
+	for _, rec := range drained {
+		if rec.UserID == "u_alice" {
+			gotSelf = rec.MeetingID
+		} else if rec.UserID == "u_other" {
+			gotOther = rec.MeetingID
+		}
+	}
+	if gotSelf != "m_self" || gotOther != "" {
+		t.Fatalf("presence MeetingID redaction mismatch: self=%q other=%q", gotSelf, gotOther)
+	}
+
+	// 3. PresenceAuthorizer filters watch targets, fails closed on error, and prunes revoked watches.
+	authz := &fakePresenceAuthorizer{allowed: map[string]bool{"u_friend": true}}
+	gwAuth := NewGateway(Options{PresenceAuthorizer: authz})
+	cWatch := &clientConn{id: "c_w", userID: "u_me", sessionID: "s_me", sendCh: make(chan []byte, 4), closeCh: make(chan struct{})}
+	gwAuth.conns["u_me"] = map[string]*clientConn{cWatch.id: cWatch}
+	gwAuth.handlePresenceWatch(cWatch, clientFrame{
+		Type:         "presence.watch",
+		FixedUserIDs: []string{"u_me", "u_friend", "u_stranger"},
+		UserIDs:      []string{"u_stranger_2"},
+	})
+	if !cWatch.isWatching("u_friend") || cWatch.isWatching("u_stranger") || cWatch.isWatching("u_stranger_2") {
+		t.Fatalf("watch authorization failed: friend=%v stranger=%v stranger2=%v",
+			cWatch.isWatching("u_friend"), cWatch.isWatching("u_stranger"), cWatch.isWatching("u_stranger_2"))
+	}
+	// Revoke friend and run pruneUnauthorizedWatches.
+	authz.mu.Lock()
+	authz.allowed["u_friend"] = false
+	authz.mu.Unlock()
+	gwAuth.pruneUnauthorizedWatches(context.Background(), cWatch)
+	if cWatch.isWatching("u_friend") {
+		t.Fatal("expected revoked watch target u_friend pruned")
+	}
+	// Fail-closed to self-only when PresenceAuthorizer returns error.
+	authz.mu.Lock()
+	authz.err = errors.New("contact store unavailable")
+	authz.mu.Unlock()
+	gwAuth.handlePresenceWatch(cWatch, clientFrame{
+		Type:         "presence.watch",
+		FixedUserIDs: []string{"u_me", "u_friend"},
+	})
+	if cWatch.isWatching("u_friend") || !cWatch.isWatching("u_me") {
+		t.Fatalf("expected fail-closed watch to keep only self, friend=%v self=%v", cWatch.isWatching("u_friend"), cWatch.isWatching("u_me"))
+	}
+
+	// 4. WebSocket reconnect recovers pending call.accepted strictly for matching CallerSessionID.
+	gin.SetMode(gin.TestMode)
+	finder := &fakeRecoverableCallFinder{
+		pending: map[string]json.RawMessage{
+			"u_alice:sess_caller_1": json.RawMessage(`{"session":{"callID":"c_rec_1"},"liveKit":{"token":"tok_recovered"}}`),
+		},
+	}
+	gwRec := NewGateway(Options{CallFinder: finder})
+	r := gin.New()
+	r.GET("/ws/events", func(c *gin.Context) {
+		sid := c.Query("sid")
+		ctx := reqctx.WithContext(c.Request.Context(), reqctx.RequestContext{
+			UserID: "u_alice", SessionID: sid, Platform: "windows", PlatformGroup: "desktop",
+		})
+		c.Request = c.Request.WithContext(ctx)
+		gwRec.HandleEvents(c)
+	})
+	srv := httptest.NewServer(r)
+	defer srv.Close()
+
+	// Wrong session connects first: receives hello_ok only and does NOT consume pending call.accepted.
+	wsOther, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"/ws/events?sid=sess_caller_other", nil)
+	if err != nil {
+		t.Fatalf("dial other session failed: %v", err)
+	}
+	defer wsOther.Close()
+	_, _, err = wsOther.ReadMessage() // hello_ok
+	if err != nil {
+		t.Fatalf("read hello_ok other failed: %v", err)
+	}
+	_ = wsOther.SetReadDeadline(time.Now().Add(120 * time.Millisecond))
+	if _, msg, rErr := wsOther.ReadMessage(); rErr == nil {
+		t.Fatalf("wrong session must not receive recovered call.accepted, got %s", msg)
+	}
+
+	// Matching caller session reconnects: receives hello_ok then recovered call.accepted.
+	wsMatch, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(srv.URL, "http")+"/ws/events?sid=sess_caller_1", nil)
+	if err != nil {
+		t.Fatalf("dial matching session failed: %v", err)
+	}
+	defer wsMatch.Close()
+	_, _, err = wsMatch.ReadMessage() // hello_ok
+	if err != nil {
+		t.Fatalf("read hello_ok match failed: %v", err)
+	}
+	_ = wsMatch.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, recRaw, err := wsMatch.ReadMessage()
+	if err != nil {
+		t.Fatalf("expected recovered call.accepted frame, got err=%v", err)
+	}
+	var recEnv events.Envelope
+	if err := json.Unmarshal(recRaw, &recEnv); err != nil || recEnv.Type != events.TypeCallAccepted || !strings.Contains(string(recEnv.Payload), "tok_recovered") {
+		t.Fatalf("unexpected recovered frame: err=%v raw=%s", err, recRaw)
 	}
 }

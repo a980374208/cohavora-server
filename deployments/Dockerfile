@@ -19,7 +19,14 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath \
 
 FROM alpine:3.20
 
-RUN apk add --no-cache ca-certificates tzdata \
+ARG ALPINE_MIRROR=""
+RUN if [ -n "${ALPINE_MIRROR}" ]; then \
+        mirror="${ALPINE_MIRROR%/}"; \
+        sed -i -e "s#https://dl-cdn.alpinelinux.org#${mirror}#g" \
+               -e "s#http://dl-cdn.alpinelinux.org#${mirror}#g" \
+               /etc/apk/repositories; \
+    fi \
+    && apk add --no-cache ca-certificates tzdata \
     && addgroup -S cohavora \
     && adduser -S -G cohavora cohavora
 

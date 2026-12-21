@@ -214,6 +214,7 @@ func TestRequestAgentToken_SuccessConflictTakeoverAndStatus(t *testing.T) {
 		room:       &lklivekit.Room{Name: "100200300", Sid: "RM_1", Metadata: string(metaRaw)},
 		participants: []*lklivekit.ParticipantInfo{
 			{Identity: "host_1", Name: "Host"},
+			{Identity: "co_1", Name: "CoHost"},
 			{Identity: "guest_1", Name: "Guest"},
 		},
 	}
@@ -375,5 +376,164 @@ func TestRequestAgentToken_DistributedLockBusyAndFallback(t *testing.T) {
 	})
 	if err != nil || resp.LiveKit == nil || resp.LiveKit.Token == "" {
 		t.Fatalf("expected redis fallback success, got resp=%+v err=%v", resp, err)
+	}
+}
+
+func TestDirectCallAgentAuthorizationAndDisconnectedParticipantFilter(t *testing.T) {
+	ctx := context.Background()
+	meetings := &fakeAgentMeetings{
+		items: map[string]*model.MeetingInfo{
+			"dc_room_1": {
+				MeetingID:          "dc_room_1",
+				CreatorUserID:      "u_caller",
+				MeetingType:        model.MeetingTypeDirectCall,
+				DirectCallID:       "call_1",
+				DirectCallerUserID: "u_caller",
+				DirectCalleeUserID: "u_callee",
+				Status:             model.MeetingStatusInProgress,
+			},
+		},
+	}
+	users := &fakeAgentUsers{
+		users: map[string]*model.User{
+			"u_caller":   {UserID: "u_caller", Nickname: "Caller"},
+			"u_callee":   {UserID: "u_callee", Nickname: "Callee"},
+			"u_outsider": {UserID: "u_outsider", Nickname: "Outsider"},
+		},
+	}
+	rtc := &fakeAgentRTC{
+		roomExists: true,
+		room:       &lklivekit.Room{Name: "dc_room_1", Sid: "RM_dc_1"},
+		participants: []*lklivekit.ParticipantInfo{
+			{Identity: "u_caller", State: lklivekit.ParticipantInfo_DISCONNECTED},
+			{Identity: "u_callee", State: lklivekit.ParticipantInfo_ACTIVE},
+			{Identity: "u_outsider", State: lklivekit.ParticipantInfo_ACTIVE},
+		},
+	}
+	rdb := &stubAgentRedis{kv: make(map[string]string)}
+	svc := NewService(meetings, users, rtc, rdb, nil)
+
+	// 1. Outsider is rejected even if somehow listed in LiveKit participants.
+	if _, err := svc.RequestAgentToken(ctx, &dto.RequestAgentTokenReq{
+		MeetingID: "dc_room_1", UserID: "u_outsider", Role: "translator",
+	}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+		t.Fatalf("outsider RequestAgentToken err = %v, want MeetingAuthCheckError", err)
+	}
+	if _, err := svc.GetAgentStatus(ctx, &dto.GetAgentStatusReq{
+		MeetingID: "dc_room_1", UserID: "u_outsider",
+	}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+		t.Fatalf("outsider GetAgentStatus err = %v, want MeetingAuthCheckError", err)
+	}
+
+	// 2. Disconnected peer (even CreatorUserID) is rejected.
+	if _, err := svc.RequestAgentToken(ctx, &dto.RequestAgentTokenReq{
+		MeetingID: "dc_room_1", UserID: "u_caller", Role: "translator",
+	}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+		t.Fatalf("disconnected caller RequestAgentToken err = %v, want MeetingAuthCheckError", err)
+	}
+	if _, err := svc.GetAgentStatus(ctx, &dto.GetAgentStatusReq{
+		MeetingID: "dc_room_1", UserID: "u_caller",
+	}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+		t.Fatalf("disconnected caller GetAgentStatus err = %v, want MeetingAuthCheckError", err)
+	}
+
+	// 3. Connected direct-call callee succeeds.
+	tokResp, err := svc.RequestAgentToken(ctx, &dto.RequestAgentTokenReq{
+		MeetingID: "dc_room_1", UserID: "u_callee", Role: "translator",
+	})
+	if err != nil || tokResp.LiveKit == nil || tokResp.LiveKit.Token == "" {
+		t.Fatalf("active direct-call callee RequestAgentToken failed: resp=%+v err=%v", tokResp, err)
+	}
+	rtc.onlineAgents = []OnlineAgentInfo{
+		{Identity: tokResp.AgentIdentity, OwnerUserID: "u_callee", Role: "translator", State: "listening"},
+	}
+
+	// 4. Once caller is ACTIVE, caller can query status and ForceTakeover in direct_call.
+	rtc.participants[0].State = lklivekit.ParticipantInfo_ACTIVE
+	statusResp, err := svc.GetAgentStatus(ctx, &dto.GetAgentStatusReq{MeetingID: "dc_room_1", UserID: "u_caller"})
+	if err != nil || !statusResp.HasOnlineAgent {
+		t.Fatalf("active direct-call caller GetAgentStatus failed: resp=%+v err=%v", statusResp, err)
+	}
+	takeoverResp, err := svc.RequestAgentToken(ctx, &dto.RequestAgentTokenReq{
+		MeetingID: "dc_room_1", UserID: "u_caller", Role: "transcriber", ForceTakeover: true,
+	})
+	if err != nil || takeoverResp.ReplacedAgentIdentity != tokResp.AgentIdentity {
+		t.Fatalf("active direct-call caller ForceTakeover failed: resp=%+v err=%v", takeoverResp, err)
+	}
+
+	// 5. DB read failure fails closed (never bypasses direct_call check).
+	meetings.err = errors.New("mongo timeout")
+	if _, err := svc.RequestAgentToken(ctx, &dto.RequestAgentTokenReq{
+		MeetingID: "dc_room_1", UserID: "u_callee", Role: "translator",
+	}); err == nil {
+		t.Fatal("expected RequestAgentToken to fail closed on meeting DB error")
+	}
+	if _, err := svc.GetAgentStatus(ctx, &dto.GetAgentStatusReq{
+		MeetingID: "dc_room_1", UserID: "u_callee",
+	}); err == nil {
+		t.Fatal("expected GetAgentStatus to fail closed on meeting DB error")
+	}
+}
+
+func TestStage4AgentRequiresConnectedNonAgentMembershipEvenForHostOrCoHost(t *testing.T) {
+	ctx := context.Background()
+	meta := &dto.MeetingMetadata{
+		Detail: &dto.MeetingInfoSetting{
+			Info: &dto.MeetingInfo{
+				SystemGenerated: &dto.SystemGeneratedMeetingInfo{
+					MeetingID:     "m_s4_agent",
+					CreatorUserID: "creator_ex_host",
+				},
+				CreatorDefinedMeeting: &dto.CreatorDefinedMeetingInfo{
+					HostUserID:   "new_host",
+					CoHostUserID: []string{"co_offroom", "co_disconnected"},
+				},
+			},
+		},
+	}
+	metaRaw, _ := json.Marshal(meta)
+	meetings := &fakeAgentMeetings{
+		items: map[string]*model.MeetingInfo{
+			"m_s4_agent": {MeetingID: "m_s4_agent", CreatorUserID: "creator_ex_host", Status: model.MeetingStatusInProgress},
+		},
+	}
+	rtc := &fakeAgentRTC{
+		roomExists: true,
+		room:       &lklivekit.Room{Name: "m_s4_agent", Sid: "RM_s4", Metadata: string(metaRaw)},
+		participants: []*lklivekit.ParticipantInfo{
+			{Identity: "new_host", State: lklivekit.ParticipantInfo_ACTIVE},
+			{Identity: "creator_ex_host", State: lklivekit.ParticipantInfo_ACTIVE},
+			{Identity: "co_disconnected", State: lklivekit.ParticipantInfo_DISCONNECTED},
+		},
+		onlineAgents: []OnlineAgentInfo{
+			{Identity: "lk-agent-translator-old", OwnerUserID: "new_host", Role: "translator", State: "listening"},
+		},
+	}
+	svc := NewService(meetings, &fakeAgentUsers{}, rtc, &stubAgentRedis{kv: make(map[string]string)}, nil)
+
+	// 1. Off-room co-host & disconnected co-host are rejected for both RequestAgentToken and GetAgentStatus.
+	for _, uid := range []string{"co_offroom", "co_disconnected"} {
+		if _, err := svc.RequestAgentToken(ctx, &dto.RequestAgentTokenReq{
+			MeetingID: "m_s4_agent", UserID: uid, Role: "translator", ForceTakeover: true,
+		}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+			t.Fatalf("off-room/disconnected %s RequestAgentToken err = %v, want MeetingAuthCheckError", uid, err)
+		}
+		if _, err := svc.GetAgentStatus(ctx, &dto.GetAgentStatusReq{
+			MeetingID: "m_s4_agent", UserID: uid,
+		}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+			t.Fatalf("off-room/disconnected %s GetAgentStatus err = %v, want MeetingAuthCheckError", uid, err)
+		}
+	}
+
+	// 2. Connected ex-host creator (after host transfer) can query status but CANNOT ForceTakeover!
+	if resp, err := svc.GetAgentStatus(ctx, &dto.GetAgentStatusReq{
+		MeetingID: "m_s4_agent", UserID: "creator_ex_host",
+	}); err != nil || !resp.HasOnlineAgent {
+		t.Fatalf("connected ex-host creator GetAgentStatus failed: resp=%+v err=%v", resp, err)
+	}
+	if _, err := svc.RequestAgentToken(ctx, &dto.RequestAgentTokenReq{
+		MeetingID: "m_s4_agent", UserID: "creator_ex_host", Role: "transcriber", ForceTakeover: true,
+	}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+		t.Fatalf("ex-host creator ForceTakeover err = %v, want MeetingAuthCheckError", err)
 	}
 }

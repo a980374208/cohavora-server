@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/a980374208/cohavora-server/internal/config"
 )
@@ -30,12 +29,12 @@ func NewWebhookProvider(cfg config.WebhookPushConfig, client *http.Client) (*Web
 	if cfg.URL == "" {
 		return nil, fmt.Errorf("webhook push url is required")
 	}
-	if client == nil {
-		client = &http.Client{Timeout: 5 * time.Second}
+	if err := validatePushEndpointURL(cfg.URL); err != nil {
+		return nil, fmt.Errorf("invalid webhook push url: %w", err)
 	}
 	return &WebhookProvider{
 		cfg:        cfg,
-		httpClient: client,
+		httpClient: hardenPushHTTPClient(client),
 	}, nil
 }
 

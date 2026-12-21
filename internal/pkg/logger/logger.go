@@ -158,9 +158,10 @@ func newRotatingFileSink(location string, interval time.Duration, remainCount in
 			ext = ".log"
 		}
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
+	_ = os.Chmod(dir, 0o700)
 	return &rotatingFileSink{
 		dir:         dir,
 		prefix:      prefix,
@@ -182,10 +183,11 @@ func (s *rotatingFileSink) Write(p []byte) (int, error) {
 			s.file = nil
 			s.currentPath = ""
 		}
-		f, err := os.OpenFile(fullPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		f, err := os.OpenFile(fullPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 		if err != nil {
 			return 0, err
 		}
+		_ = os.Chmod(fullPath, 0o600)
 		s.file = f
 		s.currentPath = fullPath
 	}

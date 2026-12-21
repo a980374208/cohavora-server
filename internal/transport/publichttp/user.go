@@ -6,6 +6,7 @@ package publichttp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -36,9 +37,11 @@ type UserAccountService interface {
 
 // UserHandler exposes HTTP handlers for /user/login, session lifecycle, password update, and user info queries.
 type UserHandler struct {
-	auth           AuthService
-	users          UserAccountService
-	refreshLimiter *mw.DualBucketLimiter
+	auth                AuthService
+	users               UserAccountService
+	refreshLimiter      *mw.DualBucketLimiter
+	loginAccountLimiter *mw.DualBucketLimiter
+	passwordLimiter     *mw.DualBucketLimiter
 }
 
 // NewUserHandler constructs a UserHandler delegating to auth and users.
@@ -50,6 +53,16 @@ func NewUserHandler(auth AuthService, users UserAccountService, refreshLimiter *
 	}
 }
 
+// WithRateLimiters attaches optional per-account login and per-user password-update limiters.
+func (h *UserHandler) WithRateLimiters(loginAccountLimiter, passwordLimiter *mw.DualBucketLimiter) *UserHandler {
+	if h == nil {
+		return nil
+	}
+	h.loginAccountLimiter = loginAccountLimiter
+	h.passwordLimiter = passwordLimiter
+	return h
+}
+
 func readLimitedJSON(c *gin.Context, maxBytes int64, dst any) error {
 	if c == nil || c.Request == nil || c.Request.Body == nil {
 		return errs.ErrArgs.WrapMsg("request body is empty")
@@ -57,10 +70,14 @@ func readLimitedJSON(c *gin.Context, maxBytes int64, dst any) error {
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBytes)
 	rawBody, err := io.ReadAll(c.Request.Body)
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return errs.ErrArgs.WrapMsg("request body exceeds size limit")
+		}
 		return errs.ErrArgs.WrapMsg("read body failed")
 	}
 	if err := json.Unmarshal(rawBody, dst); err != nil {
-		return errs.ErrArgs.WrapMsg(err.Error())
+		return errs.ErrArgs.WrapMsg("invalid json request payload")
 	}
 	return nil
 }
@@ -75,6 +92,17 @@ func (h *UserHandler) Login(c *gin.Context) {
 	if err := readLimitedJSON(c, maxAuthRequestBodyBytes, &req); err != nil {
 		apiresp.GinError(c, err)
 		return
+	}
+	if h.loginAccountLimiter != nil {
+		if acctKey := strings.ToLower(strings.TrimSpace(req.Account)); acctKey != "" {
+			if !h.loginAccountLimiter.Allow(RequestContext(c), acctKey, c.ClientIP()) {
+				c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
+					"errCode": http.StatusTooManyRequests,
+					"errMsg":  "too many login attempts for this account, please try again later",
+				})
+				return
+			}
+		}
 	}
 	if strings.TrimSpace(req.DeviceID) == "" {
 		apiresp.GinError(c, errs.ErrArgs.WrapMsg("deviceID required"))
@@ -160,7 +188,12 @@ func (h *UserHandler) RevokeSession(c *gin.Context) {
 		SessionID string `json:"sessionID"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil {
-		apiresp.GinError(c, errs.ErrArgs.WrapMsg(err.Error()))
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			apiresp.GinError(c, errs.ErrArgs.WrapMsg("request body exceeds size limit"))
+		} else {
+			apiresp.GinError(c, errs.ErrArgs.WrapMsg("invalid request payload"))
+		}
 		return
 	}
 	rc := CallerContext(c)
@@ -176,15 +209,15 @@ func (h *UserHandler) RevokeSession(c *gin.Context) {
 	apiresp.GinSuccess(c, resp)
 }
 
-// GetUsersInfo handles POST /user/get_users_info.
+// GetUsersInfo handles POST /user/get_users_info with a 64 KiB body cap.
 func (h *UserHandler) GetUsersInfo(c *gin.Context) {
 	if h == nil || h.users == nil {
 		apiresp.GinError(c, errs.ErrInternalServer.WrapMsg("user service unavailable"))
 		return
 	}
 	var req dto.GetUsersInfoReq
-	if err := c.ShouldBindJSON(&req); err != nil {
-		apiresp.GinError(c, errs.ErrArgs.WrapMsg(err.Error()))
+	if err := readLimitedJSON(c, maxAuthRequestBodyBytes, &req); err != nil {
+		apiresp.GinError(c, err)
 		return
 	}
 	resp, err := h.users.GetUsersInfo(RequestContext(c), &req)
@@ -208,6 +241,19 @@ func (h *UserHandler) UpdateUserPassword(c *gin.Context) {
 	}
 	if strings.TrimSpace(req.UserID) == "" {
 		req.UserID = OpUserID(c)
+	}
+	if h.passwordLimiter != nil {
+		fineKey := strings.TrimSpace(OpUserID(c))
+		if fineKey == "" {
+			fineKey = strings.TrimSpace(req.UserID)
+		}
+		if !h.passwordLimiter.Allow(RequestContext(c), fineKey, c.ClientIP()) {
+			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
+				"errCode": http.StatusTooManyRequests,
+				"errMsg":  "too many password update attempts, please try again later",
+			})
+			return
+		}
 	}
 	resp, err := h.auth.ChangePassword(RequestContext(c), &req)
 	if err != nil {

@@ -1,5 +1,11 @@
 # Copyright 2026 Cohavora Authors.
 # SPDX-License-Identifier: Apache-2.0
+#
+# ISOLATED LOCAL DEVELOPMENT ONLY:
+# This stack publishes DB/admin/metrics ports on host interfaces, enables public
+# registration, and supplies convenience fallback secrets.
+# For staging or production, use deployments/docker-compose.prod.yml with
+# deployments/.env.prod.example and config/server.prod.example.yml.
 
 services:
   mongo:

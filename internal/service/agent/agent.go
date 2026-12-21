@@ -257,31 +257,49 @@ func (s *Service) loadRoomMetadata(ctx context.Context, meetingID string) *dto.M
 }
 
 func isMeetingHostOrCoHost(meta *dto.MeetingMetadata, dbCreatorUserID, userID string) bool {
+	userID = strings.TrimSpace(userID)
 	if userID == "" {
 		return false
 	}
-	if dbCreatorUserID != "" && userID == dbCreatorUserID {
-		return true
-	}
+	effectiveHost := strings.TrimSpace(dbCreatorUserID)
+	var coHosts []string
 	if meta != nil && meta.Detail != nil && meta.Detail.Info != nil {
-		if meta.Detail.Info.SystemGenerated != nil && meta.Detail.Info.SystemGenerated.CreatorUserID == userID {
-			return true
+		if meta.Detail.Info.SystemGenerated != nil && effectiveHost == "" {
+			effectiveHost = strings.TrimSpace(meta.Detail.Info.SystemGenerated.CreatorUserID)
 		}
 		if meta.Detail.Info.CreatorDefinedMeeting != nil {
-			if meta.Detail.Info.CreatorDefinedMeeting.HostUserID == userID {
-				return true
+			if h := strings.TrimSpace(meta.Detail.Info.CreatorDefinedMeeting.HostUserID); h != "" {
+				effectiveHost = h
 			}
-			if slices.Contains(meta.Detail.Info.CreatorDefinedMeeting.CoHostUserID, userID) {
-				return true
-			}
+			coHosts = meta.Detail.Info.CreatorDefinedMeeting.CoHostUserID
 		}
 	}
-	return false
+	return (effectiveHost != "" && userID == effectiveHost) || slices.Contains(coHosts, userID)
 }
 
-func (s *Service) isActiveMeetingMember(ctx context.Context, meetingID string, meta *dto.MeetingMetadata, dbCreatorUserID, userID string) (bool, error) {
-	if isMeetingHostOrCoHost(meta, dbCreatorUserID, userID) {
-		return true, nil
+func isNotFoundError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errs.ErrRecordNotFound.Is(err) || errs.IsCode(err, errs.RecordNotFoundError)
+}
+
+func isDirectCallPeer(info *model.MeetingInfo, userID string) bool {
+	userID = strings.TrimSpace(userID)
+	if info == nil || info.MeetingType != model.MeetingTypeDirectCall || userID == "" {
+		return false
+	}
+	if info.DirectCallerUserID != "" || info.DirectCalleeUserID != "" {
+		return userID == strings.TrimSpace(info.DirectCallerUserID) ||
+			userID == strings.TrimSpace(info.DirectCalleeUserID)
+	}
+	return userID == strings.TrimSpace(info.CreatorUserID) || slices.Contains(info.InviteeUserIDs, userID)
+}
+
+func (s *Service) isConnectedNonAgentParticipant(ctx context.Context, meetingID, userID string) (bool, error) {
+	userID = strings.TrimSpace(userID)
+	if userID == "" || strings.HasPrefix(userID, AgentIdentityPrefix) {
+		return false, nil
 	}
 	if s.rtc == nil {
 		return false, errs.ErrInternalServer.WrapMsg("rtc client unavailable")
@@ -291,11 +309,15 @@ func (s *Service) isActiveMeetingMember(ctx context.Context, meetingID string, m
 		return false, err
 	}
 	for _, p := range participants {
-		if p != nil && p.GetIdentity() == userID {
+		if p != nil && p.GetIdentity() == userID && p.GetState() != lklivekit.ParticipantInfo_DISCONNECTED {
 			return true, nil
 		}
 	}
 	return false, nil
+}
+
+func (s *Service) isActiveMeetingMember(ctx context.Context, meetingID string, _ *dto.MeetingMetadata, _, userID string) (bool, error) {
+	return s.isConnectedNonAgentParticipant(ctx, meetingID, userID)
 }
 
 // RequestAgentToken claims the single AI agent slot for an active meeting room and signs a LiveKit agent JWT.
@@ -322,12 +344,21 @@ func (s *Service) RequestAgentToken(ctx context.Context, req *dto.RequestAgentTo
 		return resp, errs.ErrArgs.WrapMsg("invalid agent role; expected transcriber or translator")
 	}
 
+	var dbInfo *model.MeetingInfo
 	dbCreatorUserID := ""
 	if s.meetings != nil {
-		if dbInfo, dErr := s.meetings.TakeWithError(ctx, meetingID); dErr == nil && dbInfo != nil {
+		var dErr error
+		dbInfo, dErr = s.meetings.TakeWithError(ctx, meetingID)
+		if dErr != nil && !isNotFoundError(dErr) {
+			return resp, errs.WrapMsg(dErr, "read meeting record failed")
+		}
+		if dbInfo != nil {
 			dbCreatorUserID = dbInfo.CreatorUserID
 			if dbInfo.Status == model.MeetingStatusCompleted {
 				return resp, errs.ErrMeetingAlreadyCompleted.WrapMsg("meeting has already completed")
+			}
+			if dbInfo.MeetingType == model.MeetingTypeDirectCall && !isDirectCallPeer(dbInfo, userID) {
+				return resp, errs.ErrMeetingAuthCheck.WrapMsg("not authorized to access direct call agent")
 			}
 		}
 	}
@@ -341,17 +372,27 @@ func (s *Service) RequestAgentToken(ctx context.Context, req *dto.RequestAgentTo
 
 	metaData := s.loadRoomMetadata(ctx, meetingID)
 
-	isHost := isMeetingHostOrCoHost(metaData, dbCreatorUserID, userID)
-	if req.ForceTakeover && !isHost {
-		return resp, errs.ErrMeetingAuthCheck.WrapMsg("only host or co-host can force takeover the room agent")
-	}
+	if dbInfo != nil && dbInfo.MeetingType == model.MeetingTypeDirectCall {
+		connected, err := s.isConnectedNonAgentParticipant(ctx, meetingID, userID)
+		if err != nil {
+			return resp, errs.WrapMsg(err, "verify room membership failed")
+		}
+		if !connected {
+			return resp, errs.ErrMeetingAuthCheck.WrapMsg("only active direct call participants can request an agent token")
+		}
+	} else {
+		isHost := isMeetingHostOrCoHost(metaData, dbCreatorUserID, userID)
+		if req.ForceTakeover && !isHost {
+			return resp, errs.ErrMeetingAuthCheck.WrapMsg("only host or co-host can force takeover the room agent")
+		}
 
-	member, err := s.isActiveMeetingMember(ctx, meetingID, metaData, dbCreatorUserID, userID)
-	if err != nil {
-		return resp, errs.WrapMsg(err, "verify room membership failed")
-	}
-	if !member {
-		return resp, errs.ErrMeetingAuthCheck.WrapMsg("only active meeting participants can request an agent token")
+		member, err := s.isActiveMeetingMember(ctx, meetingID, metaData, dbCreatorUserID, userID)
+		if err != nil {
+			return resp, errs.WrapMsg(err, "verify room membership failed")
+		}
+		if !member {
+			return resp, errs.ErrMeetingAuthCheck.WrapMsg("only active meeting participants can request an agent token")
+		}
 	}
 
 	unlockRoom := s.lockRoomAgent(meetingID)
@@ -474,14 +515,28 @@ func (s *Service) GetAgentStatus(ctx context.Context, req *dto.GetAgentStatusReq
 		return resp, errs.ErrMeetingAuthCheck.WrapMsg("authenticated user is required to query agent status")
 	}
 
+	var dbInfo *model.MeetingInfo
 	dbCreatorUserID := ""
 	if s.meetings != nil {
-		if dbInfo, dErr := s.meetings.TakeWithError(ctx, meetingID); dErr == nil && dbInfo != nil {
+		var dErr error
+		dbInfo, dErr = s.meetings.TakeWithError(ctx, meetingID)
+		if dErr != nil && !isNotFoundError(dErr) {
+			return resp, errs.WrapMsg(dErr, "read meeting record failed")
+		}
+		if dbInfo != nil {
 			dbCreatorUserID = dbInfo.CreatorUserID
+			if dbInfo.MeetingType == model.MeetingTypeDirectCall && !isDirectCallPeer(dbInfo, userID) {
+				return resp, errs.ErrMeetingAuthCheck.WrapMsg("not authorized to access direct call agent")
+			}
 		}
 	}
 	metaData := s.loadRoomMetadata(ctx, meetingID)
-	member, err := s.isActiveMeetingMember(ctx, meetingID, metaData, dbCreatorUserID, userID)
+	var member bool
+	if dbInfo != nil && dbInfo.MeetingType == model.MeetingTypeDirectCall {
+		member, err = s.isConnectedNonAgentParticipant(ctx, meetingID, userID)
+	} else {
+		member, err = s.isActiveMeetingMember(ctx, meetingID, metaData, dbCreatorUserID, userID)
+	}
 	if err != nil {
 		return resp, errs.WrapMsg(err, "verify room membership failed")
 	}

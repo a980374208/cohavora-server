@@ -1,0 +1,157 @@
+# Copyright 2026 Cohavora Authors.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Production Docker Compose stack for Cohavora Server.
+# Copy deployments/.env.prod.example to deployments/.env.prod, fill all mandatory
+# secrets, and launch with:
+#   docker compose --env-file deployments/.env.prod -f deployments/docker-compose.prod.yml up -d --build
+#
+# Security design:
+# - MongoDB and Redis run with authentication enabled on an internal-only Docker
+#   network and publish NO host ports.
+# - LiveKit does NOT publish raw signaling port 7880 to the host; clients connect
+#   exclusively through cohavora-server's signaling admission proxy (:17880).
+# - Admin (:11022) and Prometheus metrics (:21100) bind strictly to host 127.0.0.1,
+#   while container internal listeners remain on 0.0.0.0 so bridge networking works.
+
+services:
+  mongo:
+    image: mongo:7.0
+    container_name: cohavora-mongo-prod
+    restart: unless-stopped
+    expose:
+      - "27017"
+    command:
+      - mongod
+      - --auth
+      - --bind_ip_all
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: "${COHAVORA_MONGO_ROOT_USERNAME:?COHAVORA_MONGO_ROOT_USERNAME is required}"
+      MONGO_INITDB_ROOT_PASSWORD: "${COHAVORA_MONGO_ROOT_PASSWORD:?COHAVORA_MONGO_ROOT_PASSWORD is required}"
+      MONGO_INITDB_DATABASE: "${COHAVORA_MONGO_DATABASE:-openmeeting_v1}"
+      TZ: UTC
+    volumes:
+      - cohavora-mongo-prod-data:/data/db
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - 'mongosh --quiet -u "$$MONGO_INITDB_ROOT_USERNAME" -p "$$MONGO_INITDB_ROOT_PASSWORD" --authenticationDatabase admin --eval "db.adminCommand(\"ping\").ok" | grep -q 1'
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - cohavora_internal
+
+  redis:
+    image: redis:7.2-alpine
+    container_name: cohavora-redis-prod
+    restart: unless-stopped
+    expose:
+      - "6379"
+    command:
+      - sh
+      - -c
+      - 'exec redis-server --appendonly yes --requirepass "$$REDIS_PASSWORD"'
+    environment:
+      REDIS_PASSWORD: "${COHAVORA_REDIS_PASSWORD:?COHAVORA_REDIS_PASSWORD is required}"
+      TZ: UTC
+    volumes:
+      - cohavora-redis-prod-data:/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - 'REDISCLI_AUTH="$$REDIS_PASSWORD" redis-cli ping | grep -q PONG'
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    networks:
+      - cohavora_internal
+
+  livekit:
+    image: "${COHAVORA_LIVEKIT_IMAGE:-livekit/livekit-server:v1.14.1@sha256:d5156d09b1053fd51a11d4cb568031185813044ea6a93a19363705fa270b1b3c}"
+    container_name: cohavora-livekit-prod
+    restart: unless-stopped
+    expose:
+      - "7880"
+    ports:
+      - "7881:7881/tcp"
+      - "${COHAVORA_LIVEKIT_UDP_PORT_RANGE:-50000-50100}:50000-50100/udp"
+    command:
+      - --config
+      - /etc/livekit.yaml
+      - --bind
+      - "0.0.0.0"
+      - --redis-host
+      - redis:6379
+      - --redis-password
+      - "${COHAVORA_REDIS_PASSWORD:?COHAVORA_REDIS_PASSWORD is required}"
+    environment:
+      TZ: UTC
+      LIVEKIT_KEYS: "${COHAVORA_LIVEKIT_API_KEY:?COHAVORA_LIVEKIT_API_KEY is required}: ${COHAVORA_LIVEKIT_API_SECRET:?COHAVORA_LIVEKIT_API_SECRET is required}"
+    volumes:
+      - ./livekit.prod.yaml:/etc/livekit.yaml:ro
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - cohavora_internal
+      - cohavora_edge
+
+  cohavora-server:
+    build:
+      context: ..
+      dockerfile: deployments/Dockerfile
+    container_name: cohavora-server-prod
+    restart: unless-stopped
+    ports:
+      - "${COHAVORA_PUBLIC_BIND_IP:-127.0.0.1}:11102:11102"
+      - "${COHAVORA_SIGNAL_BIND_IP:-127.0.0.1}:17880:17880"
+      - "127.0.0.1:11022:11022"
+      - "127.0.0.1:21100:21100"
+    environment:
+      TZ: UTC
+      COHAVORA_ENV: "production"
+      COHAVORA_PUBLIC_TOKEN_SECRET: "${COHAVORA_PUBLIC_TOKEN_SECRET:?COHAVORA_PUBLIC_TOKEN_SECRET is required (>=32 bytes, distinct from admin secret)}"
+      COHAVORA_ADMIN_TOKEN_SECRET: "${COHAVORA_ADMIN_TOKEN_SECRET:?COHAVORA_ADMIN_TOKEN_SECRET is required (>=32 bytes, distinct from public secret)}"
+      COHAVORA_MONGO_URI: "${COHAVORA_MONGO_URI:?COHAVORA_MONGO_URI is required (authenticated mongodb:// URI)}"
+      COHAVORA_REDIS_ADDR: "redis:6379"
+      COHAVORA_REDIS_PASSWORD: "${COHAVORA_REDIS_PASSWORD:?COHAVORA_REDIS_PASSWORD is required}"
+      COHAVORA_LIVEKIT_URL: "${COHAVORA_LIVEKIT_URL:?COHAVORA_LIVEKIT_URL is required (public wss:// signaling proxy URL)}"
+      COHAVORA_LIVEKIT_INNER_URL: "http://livekit:7880"
+      COHAVORA_LIVEKIT_API_KEY: "${COHAVORA_LIVEKIT_API_KEY:?COHAVORA_LIVEKIT_API_KEY is required}"
+      COHAVORA_LIVEKIT_API_SECRET: "${COHAVORA_LIVEKIT_API_SECRET:?COHAVORA_LIVEKIT_API_SECRET is required (>=32 bytes)}"
+      COHAVORA_ALLOW_PUBLIC_REGISTER: "${COHAVORA_ALLOW_PUBLIC_REGISTER:-false}"
+      OPENMEETING_ORG_FOUNDERS: "${OPENMEETING_ORG_FOUNDERS:?OPENMEETING_ORG_FOUNDERS is required}"
+    volumes:
+      - "${COHAVORA_CONFIG_FILE:-../config/server.prod.example.yml}:/app/config/server.yml:ro"
+      - cohavora-logs-prod:/app/logs
+    depends_on:
+      mongo:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      livekit:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:11102/readyz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - cohavora_internal
+      - cohavora_edge
+
+volumes:
+  cohavora-mongo-prod-data:
+  cohavora-redis-prod-data:
+  cohavora-logs-prod:
+
+networks:
+  cohavora_internal:
+    driver: bridge
+    internal: true
+  cohavora_edge:
+    driver: bridge

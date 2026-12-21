@@ -114,10 +114,42 @@ func (c *Client) IsNotFound(err error) bool {
 
 // GetJoinToken issues a signed LiveKit participant JWT and returns (token, liveURL, err).
 func (c *Client) GetJoinToken(ctx context.Context, roomID, identity string, metadata *dto.ParticipantMetaData, isListener bool) (string, string, error) {
-	return c.getJoinToken(ctx, roomID, identity, metadata, isListener, nil)
+	if isListener {
+		return c.getJoinToken(ctx, roomID, identity, metadata, MediaPublishGrant{
+			Restricted:     true,
+			CanPublish:     false,
+			CanPublishData: false,
+		}, nil)
+	}
+	return c.getJoinToken(ctx, roomID, identity, metadata, MediaPublishGrant{
+		Restricted:     false,
+		CanPublish:     true,
+		CanPublishData: true,
+	}, nil)
 }
 
-func (c *Client) getJoinToken(ctx context.Context, roomID, identity string, metadata *dto.ParticipantMetaData, isListener bool, invitedVersion *string) (string, string, error) {
+// GetJoinTokenWithGrant issues a signed LiveKit participant JWT with explicit SFU media source permissions.
+func (c *Client) GetJoinTokenWithGrant(ctx context.Context, roomID, identity string, metadata *dto.ParticipantMetaData, grant MediaPublishGrant) (string, string, error) {
+	return c.getJoinToken(ctx, roomID, identity, metadata, grant, nil)
+}
+
+func buildParticipantVideoGrant(roomID string, mediaGrant MediaPublishGrant) *auth.VideoGrant {
+	grant := &auth.VideoGrant{
+		RoomJoin: true,
+		Room:     roomID,
+	}
+	grant.SetCanSubscribe(true)
+	grant.SetCanUpdateOwnMetadata(false)
+	canPublish, canPublishData, sources := EffectiveMediaGrant(mediaGrant)
+	grant.SetCanPublish(canPublish)
+	grant.SetCanPublishData(canPublishData)
+	if canPublish && len(sources) > 0 {
+		grant.SetCanPublishSources(sources)
+	}
+	return grant
+}
+
+func (c *Client) getJoinToken(ctx context.Context, roomID, identity string, metadata *dto.ParticipantMetaData, mediaGrant MediaPublishGrant, invitedVersion *string) (string, string, error) {
 	if c == nil || strings.TrimSpace(c.cfg.APIKey) == "" || strings.TrimSpace(c.cfg.APISecret) == "" {
 		return "", "", errs.ErrInternalServer.WrapMsg("livekit credentials are not configured")
 	}
@@ -135,19 +167,7 @@ func (c *Client) getJoinToken(ctx context.Context, roomID, identity string, meta
 	now := time.Now().UTC()
 	expiresAt := now.Add(ttl)
 
-	grant := &auth.VideoGrant{
-		RoomJoin: true,
-		Room:     roomID,
-	}
-	if isListener {
-		grant.SetCanPublish(false)
-		grant.SetCanSubscribe(true)
-		grant.SetCanPublishData(false)
-	} else {
-		grant.SetCanPublish(true)
-		grant.SetCanSubscribe(true)
-		grant.SetCanPublishData(true)
-	}
+	grant := buildParticipantVideoGrant(roomID, mediaGrant)
 
 	var name string
 	var metaJSON string
@@ -193,13 +213,23 @@ func (c *Client) getJoinToken(ctx context.Context, roomID, identity string, meta
 	logger.FromContext(ctx, c.logger).Debug("issued livekit join token",
 		zap.String("roomID", roomID),
 		zap.String("identity", identity),
-		zap.Bool("isListener", isListener),
+		zap.Bool("canPublish", grant.GetCanPublish()),
+		zap.Strings("canPublishSources", grant.CanPublishSources),
 	)
 	return signed, c.JoinURL(), nil
 }
 
 // CreateRoom provisions a LiveKit room with roomMeta and issues a join token for identity.
 func (c *Client) CreateRoom(ctx context.Context, roomID, identity string, roomMeta *dto.MeetingMetadata, participantMeta *dto.ParticipantMetaData) (string, string, string, error) {
+	return c.CreateRoomWithGrant(ctx, roomID, identity, roomMeta, participantMeta, MediaPublishGrant{
+		Restricted:     false,
+		CanPublish:     true,
+		CanPublishData: true,
+	})
+}
+
+// CreateRoomWithGrant provisions a LiveKit room with roomMeta and issues a grant-scoped join token for identity.
+func (c *Client) CreateRoomWithGrant(ctx context.Context, roomID, identity string, roomMeta *dto.MeetingMetadata, participantMeta *dto.ParticipantMetaData, grant MediaPublishGrant) (string, string, string, error) {
 	if err := c.ensureRoomClient(); err != nil {
 		return "", "", "", err
 	}
@@ -233,7 +263,7 @@ func (c *Client) CreateRoom(ctx context.Context, roomID, identity string, roomMe
 		return "", "", "", c.mapRPCError(err, "create livekit room")
 	}
 
-	token, liveURL, err := c.GetJoinToken(ctx, roomID, identity, participantMeta, false)
+	token, liveURL, err := c.GetJoinTokenWithGrant(ctx, roomID, identity, participantMeta, grant)
 	if err != nil {
 		return "", "", "", err
 	}
@@ -420,6 +450,90 @@ func isTrackMatchedForMediaToggle(targetType lkproto.TrackType, track *lkproto.T
 	default:
 		return false
 	}
+}
+
+// UpdateParticipantPermission dynamically synchronizes a connected participant's SFU publish permissions.
+func (c *Client) UpdateParticipantPermission(ctx context.Context, roomID, userID string, grant MediaPublishGrant) error {
+	if err := c.ensureRoomClient(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(roomID) == "" {
+		return errs.ErrArgs.WrapMsg("roomID is required")
+	}
+	if strings.TrimSpace(userID) == "" {
+		return errs.ErrArgs.WrapMsg("userID is required")
+	}
+	canPublish, canPublishData, sources := EffectiveMediaGrant(grant)
+	perm := &lkproto.ParticipantPermission{
+		CanSubscribe:      true,
+		CanPublish:        canPublish,
+		CanPublishData:    canPublishData,
+		CanPublishSources: sources,
+		CanUpdateMetadata: false,
+	}
+	if _, err := c.roomClient.UpdateParticipant(ctx, &lkproto.UpdateParticipantRequest{
+		Room:       roomID,
+		Identity:   userID,
+		Permission: perm,
+	}); err != nil {
+		return c.mapRPCError(err, "update participant permission")
+	}
+	return nil
+}
+
+// MuteDisallowedParticipantTracks mutes any active published tracks belonging to revoked sources.
+func (c *Client) MuteDisallowedParticipantTracks(ctx context.Context, roomID, userID string, allowedSources []lkproto.TrackSource) error {
+	if err := c.ensureRoomClient(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(roomID) == "" || strings.TrimSpace(userID) == "" {
+		return errs.ErrArgs.WrapMsg("roomID and userID are required")
+	}
+	participant, err := c.roomClient.GetParticipant(ctx, &lkproto.RoomParticipantIdentity{
+		Room:     roomID,
+		Identity: userID,
+	})
+	if err != nil {
+		mapped := c.mapRPCError(err, "get participant for permission track mute")
+		if isNotFoundError(mapped) {
+			return nil
+		}
+		return mapped
+	}
+	allowed := make(map[lkproto.TrackSource]struct{}, len(allowedSources))
+	for _, s := range NormalizeTrackSources(allowedSources) {
+		allowed[s] = struct{}{}
+	}
+	for _, track := range participant.GetTracks() {
+		if track == nil || track.GetSid() == "" || track.GetMuted() {
+			continue
+		}
+		src := track.GetSource()
+		if src == lkproto.TrackSource_UNKNOWN {
+			switch track.GetType() {
+			case lkproto.TrackType_AUDIO:
+				src = lkproto.TrackSource_MICROPHONE
+			case lkproto.TrackType_VIDEO:
+				src = lkproto.TrackSource_CAMERA
+			}
+		}
+		if _, ok := allowed[src]; ok {
+			continue
+		}
+		if _, mErr := c.roomClient.MutePublishedTrack(ctx, &lkproto.MuteRoomTrackRequest{
+			Room:     roomID,
+			Identity: userID,
+			TrackSid: track.GetSid(),
+			Muted:    true,
+		}); mErr != nil {
+			mapped := c.mapRPCError(mErr, "mute disallowed published track")
+			if isNotFoundError(mapped) {
+				continue
+			}
+			return mapped
+		}
+	}
+	return nil
 }
 
 // SendRoomData deterministically marshals notify and sends it as a reliable data

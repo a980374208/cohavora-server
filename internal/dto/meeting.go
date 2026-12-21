@@ -40,6 +40,7 @@ type CreatorDefinedMeetingInfo struct {
 	ScheduledTime   int64    `json:"scheduledTime,omitempty"`
 	MeetingDuration int64    `json:"meetingDuration,omitempty"`
 	Password        string   `json:"password,omitempty"`
+	HasPassword     bool     `json:"hasPassword,omitempty"`
 	TimeZone        string   `json:"timeZone,omitempty"`
 	HostUserID      string   `json:"hostUserID,omitempty"`
 	CoHostUserID    []string `json:"coHostUSerID,omitempty"`
@@ -146,6 +147,29 @@ type CreateImmediateMeetingResp struct {
 	Detail       *MeetingInfoSetting `json:"detail,omitempty"`
 	LiveKit      *LiveKit            `json:"liveKit,omitempty"`
 	E2EERequired *bool               `json:"e2eeRequired,omitempty"`
+}
+
+// CreateDirectCallMeetingReq describes an internal atomic 1v1 direct-call room creation request.
+type CreateDirectCallMeetingReq struct {
+	CallID          string
+	CallerUserID    string
+	CallerSessionID string
+	CalleeUserID    string
+	CalleeSessionID string
+	Title           string
+	ScheduledTime   int64
+	MeetingDuration int64
+	Setting         *MeetingSetting
+	E2EERequired    *bool
+}
+
+// CreateDirectCallMeetingResp returns dual caller/callee LiveKit credentials for an initialized direct call.
+type CreateDirectCallMeetingResp struct {
+	MeetingID     string
+	Detail        *MeetingInfoSetting
+	CallerLiveKit *LiveKit
+	CalleeLiveKit *LiveKit
+	E2EERequired  *bool
 }
 
 // JoinMeetingReq represents POST /meeting/join_meeting input.

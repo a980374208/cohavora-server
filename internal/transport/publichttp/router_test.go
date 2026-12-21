@@ -541,3 +541,87 @@ func TestPublicRouter_MeetingE2EEEndTypeAndAgentConflict(t *testing.T) {
 		t.Fatalf("unexpected 200005 conflict payload: %s", wAgent.Body.String())
 	}
 }
+
+func TestPublicRouter_Stage2RateLimiting(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	jwtMgr := jwt.NewManager(jwt.Options{Secret: "stage2-rl-secret-0123456789abcdef", Expires: time.Hour})
+	tok, _, _, err := jwtMgr.CreateAccessToken(jwt.AccessClaims{
+		UserID:        "10001",
+		SessionID:     "sess_rl_1",
+		DeviceID:      "dev_rl_1",
+		Platform:      "windows",
+		PlatformGroup: "desktop",
+		TokenVersion:  1,
+		AuthEpoch:     1,
+	}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authSvc := &fakeAuthAndValidator{}
+	meetingSvc := &fakeMeetingAndAgentService{}
+	authMW := mw.NewAuthMiddleware(mw.AuthOptions{JWT: jwtMgr, Validator: authSvc})
+
+	engine := gin.New()
+	RegisterRoutes(engine, RouterDeps{
+		Auth:                authMW,
+		AuthService:         authSvc,
+		UserService:         &fakeUserAccountService{},
+		ContactService:      &fakeContactService{},
+		CallService:         &fakeCallService{},
+		MeetingService:      meetingSvc,
+		AgentService:        meetingSvc,
+		WSGateway:           &fakeWSGateway{},
+		LoginLimiter:        mw.NewIPRateLimiter(120, time.Minute),
+		LoginAccountLimiter: mw.NewDualBucketLimiter(nil, "login_account", 2, 10, time.Minute),
+		RefreshLimiter:      mw.NewDualBucketLimiter(nil, "refresh", 10, 60, time.Minute),
+		PasswordLimiter:     mw.NewDualBucketLimiter(nil, "password_update", 2, 10, time.Minute),
+		MeetingJoinLimiter:  mw.NewDualBucketLimiter(nil, "meeting_join", 2, 10, time.Minute),
+		MeetingTokenLimiter: mw.NewDualBucketLimiter(nil, "meeting_token", 2, 10, time.Minute),
+	})
+
+	doPost := func(path, body, tokenHeader, remoteAddr string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("operationID", "op-stage2-rl")
+		if tokenHeader != "" {
+			req.Header.Set("token", tokenHeader)
+		}
+		req.RemoteAddr = remoteAddr
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, req)
+		return w
+	}
+
+	// 1. Login per-account limit caps Alice (case-insensitive) at 2 without blocking Bob on the same shared NAT IP.
+	for i := 0; i < 2; i++ {
+		if w := doPost("/user/login", `{"account":"Alice","password":"pw","deviceID":"d1"}`, "", "10.0.0.5:1234"); w.Code != http.StatusOK {
+			t.Fatalf("alice login %d status = %d, want 200", i+1, w.Code)
+		}
+	}
+	if w := doPost("/user/login", `{"account":"ALICE","password":"pw","deviceID":"d1"}`, "", "10.0.0.5:1234"); w.Code != http.StatusTooManyRequests {
+		t.Fatalf("alice 3rd login status = %d, want 429 (body=%s)", w.Code, w.Body.String())
+	}
+	if w := doPost("/user/login", `{"account":"bob","password":"pw","deviceID":"d2"}`, "", "10.0.0.5:1234"); w.Code != http.StatusOK {
+		t.Fatalf("bob login on same IP must not be blocked by alice account bucket, status = %d", w.Code)
+	}
+
+	// 2. Password update, meeting join, and meeting token endpoints enforce 429 after 2 requests per user.
+	for _, tc := range []struct {
+		path string
+		body string
+	}{
+		{"/user/update_user_password", `{"currentPassword":"old","newPassword":"new"}`},
+		{"/meeting/join_meeting", `{"meetingID":"123456789"}`},
+		{"/meeting/get_meeting_token", `{"meetingID":"123456789"}`},
+	} {
+		for i := 0; i < 2; i++ {
+			if w := doPost(tc.path, tc.body, tok, "10.0.0.9:4321"); w.Code != http.StatusOK {
+				t.Fatalf("%s attempt %d status = %d, want 200 (body=%s)", tc.path, i+1, w.Code, w.Body.String())
+			}
+		}
+		w := doPost(tc.path, tc.body, tok, "10.0.0.9:4321")
+		if w.Code != http.StatusTooManyRequests {
+			t.Fatalf("%s 3rd attempt status = %d, want 429 (body=%s)", tc.path, w.Code, w.Body.String())
+		}
+	}
+}

@@ -254,6 +254,34 @@ func TestParseXLSXErrors(t *testing.T) {
 	}
 }
 
+func TestParseXLSXUnzipSizeLimitRejected(t *testing.T) {
+	reader := buildXLSXBytes(t, func(f *excelize.File) error {
+		if err := setRowValues(f, "Sheet1", 1, []any{"account", "nickname", "password", "signature"}); err != nil {
+			return err
+		}
+		large := strings.Repeat("A", 4096)
+		for row := 2; row <= 25; row++ {
+			if err := setRowValues(f, "Sheet1", row, []any{
+				fmt.Sprintf("user_%d", row),
+				fmt.Sprintf("User %d", row),
+				"Pass1234",
+				large,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+
+	_, err := ParseXLSXWithLimit(reader, 100, 1024)
+	if !errs.IsCode(err, errs.ArgsError) {
+		t.Fatalf("expected ArgsError when uncompressed XLSX exceeds budget, got: %v", err)
+	}
+	if !strings.Contains(strings.ToLower(err.Error()), "uncompressed size exceeds limit") {
+		t.Fatalf("expected sanitized unzip limit error message, got: %v", err)
+	}
+}
+
 func TestParseJSON(t *testing.T) {
 	payload := `[
 		{

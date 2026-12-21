@@ -21,7 +21,7 @@ type GetUsersInfoReq struct {
 type UserPublicInfo struct {
 	UserID     string `json:"userID"`
 	Nickname   string `json:"nickname"`
-	Account    string `json:"account"`
+	Account    string `json:"account,omitempty"`
 	FaceURL    string `json:"faceURL,omitempty"`
 	AvatarURL  string `json:"avatarURL,omitempty"`
 	Email      string `json:"email,omitempty"`
@@ -29,7 +29,7 @@ type UserPublicInfo struct {
 	EmployeeNo string `json:"employeeNo,omitempty"`
 	JobTitle   string `json:"jobTitle,omitempty"`
 	Signature  string `json:"signature,omitempty"`
-	Status     int32  `json:"status"`
+	Status     int32  `json:"status,omitempty"`
 }
 
 // GetUsersInfoResp represents POST /user/get_users_info output.

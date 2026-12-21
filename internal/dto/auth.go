@@ -136,9 +136,10 @@ type RevokeAllUserSessionsResp struct {
 
 // SetUserAccountStatusReq updates an account's active/disabled status.
 type SetUserAccountStatusReq struct {
-	UserID string `json:"userID"`
-	Status int32  `json:"status"`
-	Reason string `json:"reason,omitempty"`
+	UserID         string `json:"userID"`
+	Status         int32  `json:"status"`
+	Reason         string `json:"reason,omitempty"`
+	OperatorUserID string `json:"-"`
 }
 
 // SetUserAccountStatusResp reports account status update and kicked session counts.

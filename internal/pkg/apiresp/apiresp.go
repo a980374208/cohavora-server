@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"reflect"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 
@@ -31,7 +32,49 @@ func Success(data any) Response {
 	}
 }
 
-// FromError converts an error into a Response envelope preserving CodeError fields when present.
+var internalErrorDetailMarkers = []string{
+	"mongo:",
+	"mongodb",
+	"redis:",
+	"dial tcp",
+	"dial unix",
+	"connection refused",
+	"i/o timeout",
+	"e11000",
+	"bson",
+	"socket",
+	"panic",
+	"goroutine ",
+	"runtime error:",
+	"sql:",
+	"x509:",
+}
+
+func isInternalErrorCode(code int) bool {
+	switch code {
+	case errs.ServerInternalError, errs.DatabaseError, errs.NetworkError, errs.UnknownCode:
+		return true
+	default:
+		return false
+	}
+}
+
+func sanitizeClientErrorDetail(detail string) string {
+	trimmed := strings.TrimSpace(detail)
+	if trimmed == "" {
+		return ""
+	}
+	lower := strings.ToLower(trimmed)
+	for _, marker := range internalErrorDetailMarkers {
+		if strings.Contains(lower, marker) {
+			return ""
+		}
+	}
+	return trimmed
+}
+
+// FromError converts an error into a Response envelope preserving safe business CodeError fields
+// while redacting raw internal/driver error details from external HTTP clients.
 func FromError(err error) Response {
 	if err == nil {
 		return Success(nil)
@@ -42,6 +85,13 @@ func FromError(err error) Response {
 		if code == 0 {
 			code = errs.UnknownCode
 		}
+		if isInternalErrorCode(code) {
+			return Response{
+				ErrCode: code,
+				ErrMsg:  ce.Msg(),
+				ErrDlt:  "",
+			}
+		}
 		detail := ce.Detail()
 		if detail == "" && err.Error() != ce.Error() {
 			detail = err.Error()
@@ -49,13 +99,13 @@ func FromError(err error) Response {
 		return Response{
 			ErrCode: code,
 			ErrMsg:  ce.Msg(),
-			ErrDlt:  detail,
+			ErrDlt:  sanitizeClientErrorDetail(detail),
 		}
 	}
 	return Response{
 		ErrCode: errs.ServerInternalError,
 		ErrMsg:  "ServerInternalError",
-		ErrDlt:  err.Error(),
+		ErrDlt:  "",
 	}
 }
 

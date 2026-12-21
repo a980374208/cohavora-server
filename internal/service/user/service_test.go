@@ -18,6 +18,7 @@ import (
 	"github.com/a980374208/cohavora-server/internal/pkg/errs"
 	"github.com/a980374208/cohavora-server/internal/pkg/metrics"
 	"github.com/a980374208/cohavora-server/internal/pkg/password"
+	"github.com/a980374208/cohavora-server/internal/pkg/reqctx"
 	"github.com/a980374208/cohavora-server/internal/repo/model"
 	"github.com/a980374208/cohavora-server/internal/service/auth"
 )
@@ -190,7 +191,7 @@ func TestGetUsersPublicInfoScrubsSecretsAndHandlesEmpty(t *testing.T) {
 	}
 	store.findErr = nil
 
-	resp, err := svc.GetUsersPublicInfo(context.Background(), &dto.GetUsersInfoReq{UserIDs: []string{"00000001", "missing"}})
+	resp, err := svc.GetUsersPublicInfo(context.Background(), &dto.GetUsersInfoReq{UserIDs: []string{"00000001", "00000001", "missing"}})
 	if err != nil {
 		t.Fatalf("GetUsersPublicInfo failed: %v", err)
 	}
@@ -198,10 +199,11 @@ func TestGetUsersPublicInfoScrubsSecretsAndHandlesEmpty(t *testing.T) {
 		t.Fatalf("len(UsersInfo) = %d, want 1", len(resp.UsersInfo))
 	}
 	info := resp.UsersInfo[0]
-	if info.UserID != "00000001" || info.Account != "alice" || info.Nickname != "Alice" ||
+	if info.UserID != "00000001" || info.Nickname != "Alice" ||
 		info.FaceURL != "https://cdn.example.com/alice.png" || info.AvatarURL != "https://cdn.example.com/alice.png" ||
-		info.EmployeeNo != "E00001" || info.JobTitle != "Architect" || info.Signature != "RTC" {
-		t.Fatalf("unexpected public info: %+v", info)
+		info.Account != "" || info.Email != "" || info.Phone != "" ||
+		info.EmployeeNo != "" || info.JobTitle != "" || info.Signature != "" || info.Status != 0 {
+		t.Fatalf("expected minimized stranger public info, got %+v", info)
 	}
 
 	raw, err := json.Marshal(resp)
@@ -209,10 +211,37 @@ func TestGetUsersPublicInfoScrubsSecretsAndHandlesEmpty(t *testing.T) {
 		t.Fatalf("marshal failed: %v", err)
 	}
 	text := string(raw)
-	for _, forbidden := range []string{"supersecrethash", "legacy-salt", "secret-token", "password", "saltValue", "searchTokens"} {
+	for _, forbidden := range []string{"supersecrethash", "legacy-salt", "secret-token", "password", "saltValue", "searchTokens", "alice@example.com", "13800138000", "E00001", "Architect", `"account"`, `"status"`} {
 		if strings.Contains(text, forbidden) {
-			t.Fatalf("serialized response leaked %q: %s", forbidden, text)
+			t.Fatalf("serialized stranger response leaked %q: %s", forbidden, text)
 		}
+	}
+
+	// Self lookup via RequestContext retains non-PII profile fields while still omitting Email/Phone.
+	selfCtx := reqctx.WithContext(context.Background(), reqctx.RequestContext{UserID: "00000001"})
+	selfResp, err := svc.GetUsersPublicInfo(selfCtx, &dto.GetUsersInfoReq{UserIDs: []string{"00000001"}})
+	if err != nil || len(selfResp.UsersInfo) != 1 {
+		t.Fatalf("self GetUsersPublicInfo failed: %+v err=%v", selfResp, err)
+	}
+	selfInfo := selfResp.UsersInfo[0]
+	if selfInfo.Account != "alice" || selfInfo.EmployeeNo != "E00001" || selfInfo.JobTitle != "Architect" || selfInfo.Signature != "RTC" || selfInfo.Email != "" || selfInfo.Phone != "" {
+		t.Fatalf("unexpected self public info: %+v", selfInfo)
+	}
+
+	// Batch size limits reject oversized requests (>100 unique IDs or >200 raw IDs).
+	tooManyUnique := make([]string, 101)
+	for i := range tooManyUnique {
+		tooManyUnique[i] = fmt.Sprintf("u_%03d", i)
+	}
+	if _, err := svc.GetUsersPublicInfo(selfCtx, &dto.GetUsersInfoReq{UserIDs: tooManyUnique}); !errs.IsCode(err, errs.ArgsError) {
+		t.Fatalf("expected ArgsError for >100 unique IDs, got %v", err)
+	}
+	tooManyRaw := make([]string, 201)
+	for i := range tooManyRaw {
+		tooManyRaw[i] = "00000001"
+	}
+	if _, err := svc.GetUsersPublicInfo(selfCtx, &dto.GetUsersInfoReq{UserIDs: tooManyRaw}); !errs.IsCode(err, errs.ArgsError) {
+		t.Fatalf("expected ArgsError for >200 raw IDs, got %v", err)
 	}
 }
 

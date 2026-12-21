@@ -46,7 +46,8 @@ func TestBSONTagsMatchStorageContract(t *testing.T) {
 
 	wantMeeting := []string{
 		"invite_key_confirmation_required", "e2ee_required", "meeting_id",
-		"meeting_type", "title", "scheduled_time", "meeting_duration",
+		"meeting_type", "direct_call_id", "direct_caller_user_id", "direct_callee_user_id",
+		"title", "scheduled_time", "meeting_duration",
 		"password", "creator_user_id", "status", "start_time", "time_zone",
 		"end_date", "repeat_times", "repeat_type", "uint_type", "interval",
 		"repeat_day_of_week", "setting", "invitee_user_ids",

@@ -500,6 +500,34 @@ func (r *stubAdminRedis) Set(_ context.Context, key string, val any, expiration 
 	return goredis.NewStatusResult("OK", nil)
 }
 
+func (r *stubAdminRedis) SetNX(_ context.Context, key string, val any, expiration time.Duration) *goredis.BoolCmd {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, exists := r.kv[key]; exists {
+		return goredis.NewBoolResult(false, nil)
+	}
+	r.kv[key] = fmt.Sprint(val)
+	r.ttls[key] = expiration
+	return goredis.NewBoolResult(true, nil)
+}
+
+func (r *stubAdminRedis) Eval(_ context.Context, _ string, keys []string, args ...any) *goredis.Cmd {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(keys) == 1 && len(args) == 1 {
+		if cur, ok := r.kv[keys[0]]; ok && cur == fmt.Sprint(args[0]) {
+			delete(r.kv, keys[0])
+			delete(r.ttls, keys[0])
+			return goredis.NewCmdResult(int64(1), nil)
+		}
+	}
+	return goredis.NewCmdResult(int64(0), nil)
+}
+
+func (r *stubAdminRedis) EvalSha(ctx context.Context, _ string, keys []string, args ...any) *goredis.Cmd {
+	return r.Eval(ctx, "", keys, args...)
+}
+
 func (r *stubAdminRedis) Del(_ context.Context, keys ...string) *goredis.IntCmd {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -535,6 +563,7 @@ func (r *stubAdminRedis) Publish(_ context.Context, channel string, msg any) *go
 
 type stubAuthAdminOps struct {
 	mu          sync.Mutex
+	users       *stubAdminUserStore
 	statusReqs  []*dto.SetUserAccountStatusReq
 	revokeReqs  []*dto.RevokeAllUserSessionsReq
 	kickedCount int
@@ -553,6 +582,13 @@ func (a *stubAuthAdminOps) SetUserAccountStatus(_ context.Context, req *dto.SetU
 	defer a.mu.Unlock()
 	cp := *req
 	a.statusReqs = append(a.statusReqs, &cp)
+	if a.users != nil {
+		a.users.mu.Lock()
+		if u, ok := a.users.byID[req.UserID]; ok {
+			u.Status = req.Status
+		}
+		a.users.mu.Unlock()
+	}
 	kicked := 0
 	if req.Status == model.UserStatusDisabled {
 		kicked = a.kickedCount
@@ -953,9 +989,13 @@ func TestImportUsersCreateUpdateDepartmentsSearchTokensAndEvents(t *testing.T) {
 		Status:     model.OrgEmployeeStatusActive,
 	})
 
+	authOps := &stubAuthAdminOps{kickedCount: 2}
+	_ = rdb.Set(context.Background(), redisrepo.AdminTokenKey("00000099"), "founder-admin-jwt", time.Hour).Err()
+
 	svc := NewService(Options{
 		Users:    users,
 		Contacts: contacts,
+		Auth:     authOps,
 		Redis:    rdb,
 		EventHub: hub,
 		Metrics:  reg,
@@ -1046,6 +1086,12 @@ func TestImportUsersCreateUpdateDepartmentsSearchTokensAndEvents(t *testing.T) {
 	if bob.AuthEpoch != 3 || users.updatePwHits != 0 || !password.Verify(bob.Password, "ExistingPass1") {
 		t.Fatalf("bob password/epoch unexpectedly modified: epoch=%d hits=%d", bob.AuthEpoch, users.updatePwHits)
 	}
+	if len(authOps.revokeReqs) != 0 {
+		t.Fatalf("profile-only import must not revoke sessions, got %+v", authOps.revokeReqs)
+	}
+	if tok, err := rdb.Get(context.Background(), redisrepo.AdminTokenKey("00000099")).Result(); err != nil || tok != "founder-admin-jwt" {
+		t.Fatalf("profile-only import must not clear admin token, got (%q, %v)", tok, err)
+	}
 	if !slices.Contains(bob.SearchTokens, "测试组") {
 		t.Fatalf("bob SearchTokens missing updated department name: %+v", bob.SearchTokens)
 	}
@@ -1064,6 +1110,15 @@ func TestImportUsersCreateUpdateDepartmentsSearchTokensAndEvents(t *testing.T) {
 	bobAfter, _ := users.GetByAccount(context.Background(), "bob")
 	if bobAfter.AuthEpoch != 4 || users.updatePwHits != 1 || !password.Verify(bobAfter.Password, "NewBobPass2") {
 		t.Fatalf("expected bob password & epoch update, got epoch=%d hits=%d", bobAfter.AuthEpoch, users.updatePwHits)
+	}
+	if len(authOps.revokeReqs) != 1 ||
+		authOps.revokeReqs[0].UserID != "00000099" ||
+		authOps.revokeReqs[0].Reason != model.RevokeReasonPasswordChanged ||
+		authOps.revokeReqs[0].BumpEpoch {
+		t.Fatalf("expected single RevokeAllUserSessions(password_changed, BumpEpoch=false), got %+v", authOps.revokeReqs)
+	}
+	if _, err := rdb.Get(context.Background(), redisrepo.AdminTokenKey("00000099")).Result(); err != goredis.Nil {
+		t.Fatalf("expected admin token deleted after batch import password update, err=%v", err)
 	}
 	if !slices.Contains(bobAfter.SearchTokens, "测试组") {
 		t.Fatalf("expected bob SearchTokens to retain department name when Department omitted: %+v", bobAfter.SearchTokens)
@@ -1126,5 +1181,213 @@ func TestImportUsersValidationErrors(t *testing.T) {
 				t.Fatalf("ImportUsers err=%v, want ArgsError (%d)", err, errs.ArgsError)
 			}
 		})
+	}
+}
+
+func TestAdminSelfLockoutLastFounderAndConcurrentDisable(t *testing.T) {
+	users := newStubAdminUserStore()
+	pwHash := mustHash(t, "FounderPass#1")
+	users.seed(&model.User{UserID: "f1", Account: "founder1", Nickname: "F1", Password: pwHash, Status: model.UserStatusActive})
+	users.seed(&model.User{UserID: "f2", Account: "founder2", Nickname: "F2", Password: pwHash, Status: model.UserStatusActive})
+	users.seed(&model.User{UserID: "u1", Account: "member1", Nickname: "M1", Password: pwHash, Status: model.UserStatusActive})
+
+	authOps := &stubAuthAdminOps{users: users, kickedCount: 1}
+	rdb := newStubAdminRedis()
+	svc := NewService(Options{
+		Users:       users,
+		Contacts:    &stubAdminContactDB{},
+		Redis:       rdb,
+		Auth:        authOps,
+		OrgFounders: []string{"f1", "f2"},
+	})
+
+	// 1. Self-disable and self-force-logout must be rejected.
+	if _, err := svc.SetUserStatus(context.Background(), &dto.SetUserAccountStatusReq{
+		UserID: "f1", Status: model.UserStatusDisabled, OperatorUserID: "f1",
+	}); !errs.IsCode(err, errs.NoPermissionError) {
+		t.Fatalf("expected NoPermissionError on self-disable, got %v", err)
+	}
+	if _, err := svc.ForceLogoutUser(context.Background(), &dto.ForceLogoutUserReq{
+		UserID: "f1", OperatorUserID: "f1",
+	}); !errs.IsCode(err, errs.NoPermissionError) {
+		t.Fatalf("expected NoPermissionError on self-force-logout, got %v", err)
+	}
+
+	// 2. Concurrent cross-disable between the last 2 active founders must allow at most 1 to succeed.
+	start := make(chan struct{})
+	var okCount atomic.Int32
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		if _, err := svc.SetUserStatus(context.Background(), &dto.SetUserAccountStatusReq{
+			UserID: "f2", Status: model.UserStatusDisabled, OperatorUserID: "f1",
+		}); err == nil {
+			okCount.Add(1)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		if _, err := svc.SetUserStatus(context.Background(), &dto.SetUserAccountStatusReq{
+			UserID: "f1", Status: model.UserStatusDisabled, OperatorUserID: "f2",
+		}); err == nil {
+			okCount.Add(1)
+		}
+	}()
+	close(start)
+	wg.Wait()
+
+	if okCount.Load() != 1 {
+		t.Fatalf("expected exactly 1 founder disable to succeed and 1 rejected, got okCount=%d", okCount.Load())
+	}
+
+	// 3. Disabling the remaining active founder (even with no OperatorUserID) is rejected.
+	activeFounder := "f1"
+	if users.byID["f1"].Status == model.UserStatusDisabled {
+		activeFounder = "f2"
+	}
+	if _, err := svc.SetUserStatus(context.Background(), &dto.SetUserAccountStatusReq{
+		UserID: activeFounder, Status: model.UserStatusDisabled,
+	}); !errs.IsCode(err, errs.NoPermissionError) {
+		t.Fatalf("expected NoPermissionError when disabling last active founder %s, got %v", activeFounder, err)
+	}
+
+	// 4. Disabling a normal user still succeeds.
+	if _, err := svc.SetUserStatus(context.Background(), &dto.SetUserAccountStatusReq{
+		UserID: "u1", Status: model.UserStatusDisabled, OperatorUserID: activeFounder,
+	}); err != nil {
+		t.Fatalf("expected disabling normal user to succeed, got %v", err)
+	}
+}
+
+func TestImportUsersAvatarValidationAndConcurrencyBudget(t *testing.T) {
+	users := newStubAdminUserStore()
+	svc := NewService(Options{
+		Users:                users,
+		Contacts:             &stubAdminContactDB{},
+		Redis:                newStubAdminRedis(),
+		MaxConcurrentImports: 1,
+	})
+
+	// Unsafe avatar URL in batch import must be rejected with ArgsError.
+	if _, err := svc.ImportUsers(context.Background(), []xlsx.ImportUserRow{
+		{Account: "xss_user", Password: "Password1", AvatarURL: "javascript:alert(1)"},
+	}); !errs.IsCode(err, errs.ArgsError) {
+		t.Fatalf("expected ArgsError for unsafe avatarURL, got %v", err)
+	}
+
+	// Exhaust the 1-slot import semaphore and verify a second import honors ctx cancellation.
+	svc.importSem <- struct{}{}
+	defer func() { <-svc.importSem }()
+
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if _, err := svc.ImportUsers(cancelCtx, []xlsx.ImportUserRow{
+		{Account: "queued_user", Password: "Password1"},
+	}); !errs.IsCode(err, errs.ArgsError) {
+		t.Fatalf("expected semaphore wait to fail with ArgsError when context expires, got %v", err)
+	}
+}
+
+func TestImportUsersAcquiresOrgWriteLock(t *testing.T) {
+	lockKey := redisrepo.OrgWriteLockKey()
+	rows := []xlsx.ImportUserRow{
+		{Account: "lock_alice", Password: "Password1", Department: "Engineering/Platform"},
+	}
+
+	// 1. Pre-held om:org:write_lock causes timeout to fail closed with zero DB writes and intact external owner.
+	users := newStubAdminUserStore()
+	contacts := &stubAdminContactDB{}
+	rdb := newStubAdminRedis()
+	_ = rdb.SetNX(context.Background(), lockKey, "external-owner", 10*time.Second)
+
+	svc := NewService(Options{
+		Users:    users,
+		Contacts: contacts,
+		Redis:    rdb,
+		HashFunc: func(plain string) (string, error) {
+			rdb.mu.Lock()
+			owner := rdb.kv[lockKey]
+			rdb.mu.Unlock()
+			if owner != "external-owner" {
+				return "", fmt.Errorf("expected hash phase to run before acquiring org write lock, got owner=%q", owner)
+			}
+			return "hashed:" + plain, nil
+		},
+	})
+
+	shortCtx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+	if _, err := svc.ImportUsers(shortCtx, rows); err == nil {
+		t.Fatal("expected ImportUsers to fail closed while external owner holds om:org:write_lock")
+	}
+	if _, err := users.GetByAccount(context.Background(), "lock_alice"); err == nil {
+		t.Fatal("expected no user written when om:org:write_lock acquisition timed out")
+	}
+	if contacts.treeVersion != 0 || len(contacts.depts) != 0 {
+		t.Fatalf("expected no org mutations on lock timeout, got treeVersion=%d depts=%d", contacts.treeVersion, len(contacts.depts))
+	}
+	if owner, err := rdb.Get(context.Background(), lockKey).Result(); err != nil || owner != "external-owner" {
+		t.Fatalf("external lock owner was disturbed: owner=%q err=%v", owner, err)
+	}
+
+	// 2. Import waits while om:org:write_lock is held, hashes outside the lock, proceeds on release, and releases the lock.
+	hashDone := make(chan struct{}, 1)
+	svc.hashFunc = func(plain string) (string, error) {
+		rdb.mu.Lock()
+		owner := rdb.kv[lockKey]
+		rdb.mu.Unlock()
+		if owner != "external-owner" {
+			return "", fmt.Errorf("expected hashFunc to execute outside om:org:write_lock, got owner=%q", owner)
+		}
+		select {
+		case hashDone <- struct{}{}:
+		default:
+		}
+		return "hashed:" + plain, nil
+	}
+
+	resultCh := make(chan error, 1)
+	go func() {
+		_, err := svc.ImportUsers(context.Background(), rows)
+		resultCh <- err
+	}()
+
+	select {
+	case <-hashDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected password hashing to proceed outside om:org:write_lock")
+	}
+	select {
+	case err := <-resultCh:
+		t.Fatalf("expected ImportUsers to block until external om:org:write_lock released, returned early: %v", err)
+	case <-time.After(60 * time.Millisecond):
+	}
+	if _, err := users.GetByAccount(context.Background(), "lock_alice"); err == nil {
+		t.Fatal("expected no user persisted while external om:org:write_lock is still held")
+	}
+
+	rdb.mu.Lock()
+	delete(rdb.kv, lockKey)
+	rdb.mu.Unlock()
+
+	select {
+	case err := <-resultCh:
+		if err != nil {
+			t.Fatalf("ImportUsers failed after releasing lock: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("ImportUsers did not complete after om:org:write_lock was released")
+	}
+	if _, err := users.GetByAccount(context.Background(), "lock_alice"); err != nil {
+		t.Fatalf("expected lock_alice persisted after lock release: %v", err)
+	}
+	if contacts.treeVersion == 0 || len(contacts.depts) == 0 {
+		t.Fatalf("expected dept and tree version updated after lock release, got treeVersion=%d depts=%d", contacts.treeVersion, len(contacts.depts))
+	}
+	if _, err := rdb.Get(context.Background(), lockKey).Result(); err != goredis.Nil {
+		t.Fatalf("expected om:org:write_lock released after ImportUsers finished, err=%v", err)
 	}
 }

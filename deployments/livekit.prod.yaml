@@ -1,0 +1,16 @@
+# Copyright 2026 Cohavora Authors.
+# SPDX-License-Identifier: Apache-2.0
+# Production LiveKit configuration template.
+# API keys and Redis credentials are injected at runtime via LIVEKIT_KEYS and CLI/env flags.
+
+port: 7880
+rtc:
+  tcp_port: 7881
+  port_range_start: 50000
+  port_range_end: 50100
+  use_external_ip: true
+logging:
+  level: info
+webhook:
+  urls:
+    - "http://cohavora-server:11102/webhook/livekit"

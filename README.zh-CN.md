@@ -49,6 +49,21 @@ docker compose -f deployments/docker-compose.yml up -d cohavora-server
 
 后续执行 Compose 时也要保留这两个环境变量。运行 `docker compose -f deployments/docker-compose.yml down` 可以停止服务并保留命名数据卷。
 
+### 生产环境部署
+
+预发布或生产环境请使用拆分后的生产编排 [docker-compose.prod.yml](deployments/docker-compose.prod.yml)，并配合 [server.prod.example.yml](config/server.prod.example.yml) 与 [.env.prod.example](deployments/.env.prod.example)：
+
+- 启用 `COHAVORA_ENV=production`（`server.environment: "production"`），启动阶段强制校验公开与管理 JWT 密钥互相独立、拒绝内置开发默认密钥、要求 LiveKit API Secret 至少 32 字节，并要求 MongoDB 与 Redis 均启用认证。
+- MongoDB（`--auth`）与 Redis（`--requirepass`）仅挂载在 `internal: true` 内部网络，**不向宿主机暴露端口**。
+- 容器内部仍监听 `0.0.0.0` 以保证 Docker 网桥间通信与健康检查正常；宿主机侧将管理端口（`11022`）与指标端口（`21100`）严格绑定到 `127.0.0.1`，且默认关闭公开注册（`COHAVORA_ALLOW_PUBLIC_REGISTER=false`）。
+- LiveKit 原始信令端口 `7880` 不暴露到宿主机，客户端统一经过受保护的信令准入代理（`17880`）。
+
+```bash
+cp deployments/.env.prod.example deployments/.env.prod
+# 按模板填写 deployments/.env.prod 中的全部必填生产凭据
+docker compose --env-file deployments/.env.prod -f deployments/docker-compose.prod.yml up -d --build
+```
+
 ## 源码运行
 
 已有 MongoDB、Redis 和 LiveKit 时，可以直接运行 Go 服务端。需要 [Go 1.22.7 或更高版本](go.mod)。以下命令使用 Bash。如果已经启动完整的 Compose 环境，请先停止它，或为本地进程配置不同的监听端口。
@@ -102,9 +117,12 @@ flowchart LR
 
 | 环境变量 | YAML 字段 | 用途 |
 | --- | --- | --- |
+| `COHAVORA_ENV` | `server.environment` | 设为 `production` 时启用生产级密钥与数据库认证启动校验 |
 | `COHAVORA_PUBLIC_TOKEN_SECRET` | `auth.publicToken.secret` | 公开 API 的 JWT 签名密钥 |
 | `COHAVORA_ADMIN_TOKEN_SECRET` | `auth.adminToken.secret` | 管理 API 的 JWT 签名密钥 |
 | `COHAVORA_MONGO_URI` | `mongo.uri` | MongoDB 连接串。模板中的 `mongo.database` 为 `openmeeting_v1` |
+| `COHAVORA_MONGO_USERNAME` | `mongo.username` | 可选，覆盖 MongoDB 用户名 |
+| `COHAVORA_MONGO_PASSWORD` | `mongo.password` | 可选，覆盖 MongoDB 密码 |
 | `COHAVORA_REDIS_ADDR` | `redis.address` | 多个 `host:port` 地址用逗号分隔 |
 | `COHAVORA_REDIS_PASSWORD` | `redis.password` | Redis 密码 |
 | `COHAVORA_LIVEKIT_URL` | `livekit.url` | 返回给客户端的信令地址，多个地址用逗号分隔 |

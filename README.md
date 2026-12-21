@@ -49,6 +49,21 @@ docker compose -f deployments/docker-compose.yml up -d cohavora-server
 
 Keep these settings in the environment used for future Compose runs. To stop the stack and keep its named data volumes, run `docker compose -f deployments/docker-compose.yml down`.
 
+### Production deployment
+
+For staging or production environments, use the split production stack [docker-compose.prod.yml](deployments/docker-compose.prod.yml) together with [server.prod.example.yml](config/server.prod.example.yml) and [.env.prod.example](deployments/.env.prod.example):
+
+- Sets `COHAVORA_ENV=production` (`server.environment: "production"`), which enforces distinct public/admin JWT secrets, rejects known development placeholder secrets, requires a `>= 32`-byte LiveKit API secret, and requires MongoDB and Redis authentication at startup.
+- Runs MongoDB (`--auth`) and Redis (`--requirepass`) on an internal-only Docker network with **no host ports published**.
+- Keeps container internal listeners on `0.0.0.0` for container-to-container bridge networking while binding Admin (`11022`) and Prometheus metrics (`21100`) strictly to host `127.0.0.1` and disabling public self-registration (`COHAVORA_ALLOW_PUBLIC_REGISTER=false`).
+- Keeps LiveKit raw port `7880` internal so clients connect exclusively through the protected signaling proxy (`17880`).
+
+```bash
+cp deployments/.env.prod.example deployments/.env.prod
+# Fill all mandatory secrets in deployments/.env.prod
+docker compose --env-file deployments/.env.prod -f deployments/docker-compose.prod.yml up -d --build
+```
+
 ## Run from source
 
 Choose this path when you already have MongoDB, Redis and LiveKit. You need [Go 1.22.7 or later](go.mod). The commands below use Bash. If you ran the full Compose stack, stop it first or assign separate ports to the local process.
@@ -102,9 +117,12 @@ The [loader](internal/config/config.go) reads YAML, applies non-empty environmen
 
 | Environment variable | YAML field | Purpose |
 | --- | --- | --- |
+| `COHAVORA_ENV` | `server.environment` | Set to `production` to enforce strict secret/database startup guardrails |
 | `COHAVORA_PUBLIC_TOKEN_SECRET` | `auth.publicToken.secret` | Public JWT signing key |
 | `COHAVORA_ADMIN_TOKEN_SECRET` | `auth.adminToken.secret` | Admin JWT signing key |
 | `COHAVORA_MONGO_URI` | `mongo.uri` | MongoDB connection URI. The template sets `mongo.database` to `openmeeting_v1` |
+| `COHAVORA_MONGO_USERNAME` | `mongo.username` | Optional MongoDB username override |
+| `COHAVORA_MONGO_PASSWORD` | `mongo.password` | Optional MongoDB password override |
 | `COHAVORA_REDIS_ADDR` | `redis.address` | Comma-separated `host:port` entries |
 | `COHAVORA_REDIS_PASSWORD` | `redis.password` | Redis password |
 | `COHAVORA_LIVEKIT_URL` | `livekit.url` | Comma-separated signaling URLs returned to clients |

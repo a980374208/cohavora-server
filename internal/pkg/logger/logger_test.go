@@ -5,8 +5,10 @@ package logger
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -64,6 +66,59 @@ func TestNewFileJSONLoggerAndSync(t *testing.T) {
 	}
 	if line["msg"] != "debug event" || line["component"] != "test" {
 		t.Fatalf("unexpected log JSON payload: %+v", line)
+	}
+	if runtime.GOOS != "windows" {
+		dirInfo, err := os.Stat(logDir)
+		if err != nil {
+			t.Fatalf("stat logDir: %v", err)
+		}
+		if perm := dirInfo.Mode().Perm(); perm&0o077 != 0 {
+			t.Fatalf("expected logDir private mode (0700), got %o", perm)
+		}
+		fileInfo, err := os.Stat(filepath.Join(logDir, entries[0].Name()))
+		if err != nil {
+			t.Fatalf("stat log file: %v", err)
+		}
+		if perm := fileInfo.Mode().Perm(); perm&0o077 != 0 {
+			t.Fatalf("expected log file private mode (0600), got %o", perm)
+		}
+	}
+}
+
+func TestRedactTextAndSafeError(t *testing.T) {
+	in := `Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NSJ9.signature123456; ` +
+		`Authorization: Basic dXNlcjpzZWNyZXRwYXNz; ` +
+		`https://alice:topsecret@example.com/ws?token=tok_abc123&password%3DmyPass99&e2ee_key=deadbeef ` +
+		`{"shared_key":"k_secret","api_key":"sk-proj1234567890abcdef","x-cohavora-push-secret":"wh_sec_9"} ` +
+		`a=ice-pwd:supersecreticepwd a=ice-ufrag:ufrag1234 pin=9876 spinning=ok`
+	out := RedactText(in)
+	for _, leaked := range []string{
+		"eyJhbGciOiJIUzI1NiJ9",
+		"dXNlcjpzZWNyZXRwYXNz",
+		"alice:topsecret",
+		"tok_abc123",
+		"myPass99",
+		"deadbeef",
+		"k_secret",
+		"sk-proj1234567890abcdef",
+		"wh_sec_9",
+		"supersecreticepwd",
+		"ufrag1234",
+		"9876",
+	} {
+		if strings.Contains(out, leaked) {
+			t.Fatalf("expected %q to be redacted, got: %s", leaked, out)
+		}
+	}
+	if !strings.Contains(out, "spinning=ok") {
+		t.Fatalf("expected non-sensitive key spinning=ok preserved, got: %s", out)
+	}
+	if SafeError(nil).Type != zap.Skip().Type {
+		t.Fatal("expected SafeError(nil) to return zap.Skip()")
+	}
+	field := SafeError(errors.New("dial failed with token=secret_tok_value"))
+	if strings.Contains(field.String, "secret_tok_value") || !strings.Contains(field.String, "[REDACTED]") {
+		t.Fatalf("expected SafeError to redact token, got %q", field.String)
 	}
 }
 

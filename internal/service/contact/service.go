@@ -14,6 +14,7 @@ import (
 	"github.com/a980374208/cohavora-server/internal/events"
 	"github.com/a980374208/cohavora-server/internal/pkg/errs"
 	"github.com/a980374208/cohavora-server/internal/repo"
+	"github.com/a980374208/cohavora-server/internal/repo/model"
 )
 
 // Service defines the contact, profile, and organization directory service API.
@@ -31,6 +32,8 @@ type Service interface {
 	HandleContactRequest(ctx context.Context, req *dto.HandleContactRequestReq) (*dto.HandleContactRequestResp, error)
 	ListContactRequests(ctx context.Context, req *dto.ListContactRequestsReq) (*dto.ListContactRequestsResp, error)
 	CheckBlocked(ctx context.Context, req *dto.CheckBlockedReq) (*dto.CheckBlockedResp, error)
+	FilterWatchablePresenceTargets(ctx context.Context, viewerUserID string, targetUserIDs []string) (map[string]struct{}, error)
+	ProjectPublicUsersInfo(ctx context.Context, viewerUserID string, users []*model.User) (map[string]*dto.UserPublicInfo, error)
 }
 
 // Dependencies configures a contact Service instance.

@@ -98,13 +98,16 @@ func NewFCMProvider(cfg config.FCMConfig, client *http.Client) (*FCMProvider, er
 	if tokenURI == "" {
 		tokenURI = defaultFCMTokenURI
 	}
+	if err := validatePushEndpointURL(tokenURI); err != nil {
+		return nil, fmt.Errorf("invalid fcm token uri: %w", err)
+	}
 
 	endpointBase := strings.TrimRight(strings.TrimSpace(cfg.EndpointBase), "/")
 	if endpointBase == "" {
 		endpointBase = defaultFCMEndpointBase
 	}
-	if client == nil {
-		client = &http.Client{Timeout: 5 * time.Second}
+	if err := validatePushEndpointURL(endpointBase); err != nil {
+		return nil, fmt.Errorf("invalid fcm endpoint base: %w", err)
 	}
 
 	return &FCMProvider{
@@ -113,7 +116,7 @@ func NewFCMProvider(cfg config.FCMConfig, client *http.Client) (*FCMProvider, er
 		privateKey:   rsaKey,
 		tokenURI:     tokenURI,
 		endpointBase: endpointBase,
-		httpClient:   client,
+		httpClient:   hardenPushHTTPClient(client),
 	}, nil
 }
 

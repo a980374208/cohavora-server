@@ -184,6 +184,7 @@ func (s *stubUserStore) UpdateStatusAndBumpEpoch(_ context.Context, _, _ string,
 func (s *stubUserStore) NextUserID(_ context.Context) (string, error) { return "00000001", nil }
 
 type stubContactDB struct {
+	mu                            sync.Mutex
 	orgTreeMemberCounts           bool
 	crossDepartmentProfileDetails *bool
 	depts                         []*model.OrgDepartment
@@ -202,31 +203,73 @@ type stubContactDB struct {
 	readFullOrg                   bool
 }
 
+func cloneOrgDept(d *model.OrgDepartment) *model.OrgDepartment {
+	if d == nil {
+		return nil
+	}
+	cp := *d
+	return &cp
+}
+
+func cloneDeptMember(m *model.UserDepartmentMember) *model.UserDepartmentMember {
+	if m == nil {
+		return nil
+	}
+	cp := *m
+	return &cp
+}
+
+func cloneEmployeeRecord(rec *model.OrgEmployeeRecord) *model.OrgEmployeeRecord {
+	if rec == nil {
+		return nil
+	}
+	cp := *rec
+	cp.DeptNames = append([]string(nil), rec.DeptNames...)
+	return &cp
+}
+
 func (s *stubContactDB) ListDepartments(_ context.Context) ([]*model.OrgDepartment, int64, error) {
-	return s.depts, s.version, nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]*model.OrgDepartment, len(s.depts))
+	for i, d := range s.depts {
+		out[i] = cloneOrgDept(d)
+	}
+	return out, s.version, nil
 }
 
 func (s *stubContactDB) GetDepartment(_ context.Context, deptID string) (*model.OrgDepartment, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for _, d := range s.depts {
 		if d.DeptID == deptID {
-			return d, nil
+			return cloneOrgDept(d), nil
 		}
 	}
 	return nil, errs.ErrRecordNotFound
 }
 
-func (s *stubContactDB) UpsertDepartment(_ context.Context, dept *model.OrgDepartment) error {
+func (s *stubContactDB) upsertDepartmentLocked(dept *model.OrgDepartment) {
+	cp := cloneOrgDept(dept)
 	for i, d := range s.depts {
-		if d.DeptID == dept.DeptID {
-			s.depts[i] = dept
-			return nil
+		if d.DeptID == cp.DeptID {
+			s.depts[i] = cp
+			return
 		}
 	}
-	s.depts = append(s.depts, dept)
+	s.depts = append(s.depts, cp)
+}
+
+func (s *stubContactDB) UpsertDepartment(_ context.Context, dept *model.OrgDepartment) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.upsertDepartmentLocked(dept)
 	return nil
 }
 
-func (s *stubContactDB) EnsureDepartmentPath(ctx context.Context, slashPath string) ([]*model.OrgDepartment, error) {
+func (s *stubContactDB) EnsureDepartmentPath(_ context.Context, slashPath string) ([]*model.OrgDepartment, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	rawSegments := strings.Split(strings.TrimSpace(slashPath), "/")
 	var segments []string
 	for _, seg := range rawSegments {
@@ -237,9 +280,7 @@ func (s *stubContactDB) EnsureDepartmentPath(ctx context.Context, slashPath stri
 	if len(segments) == 0 {
 		return nil, nil
 	}
-	if _, err := s.EnsureOrgCode(ctx); err != nil {
-		return nil, err
-	}
+	s.ensureOrgCodeLocked()
 	parentID := ""
 	ancestorPath := "/"
 	out := make([]*model.OrgDepartment, 0, len(segments))
@@ -252,15 +293,12 @@ func (s *stubContactDB) EnsureDepartmentPath(ctx context.Context, slashPath stri
 			}
 		}
 		if existing != nil {
-			out = append(out, existing)
+			out = append(out, cloneOrgDept(existing))
 			parentID = existing.DeptID
 			ancestorPath = ancestorPath + existing.DeptID + "/"
 			continue
 		}
-		code, err := s.AllocateDeptCode(ctx)
-		if err != nil {
-			return nil, err
-		}
+		code := s.allocateDeptCodeLocked()
 		deptID := fmt.Sprintf("dept_%s_%s", code, name)
 		dept := &model.OrgDepartment{
 			DeptID:       deptID,
@@ -271,10 +309,8 @@ func (s *stubContactDB) EnsureDepartmentPath(ctx context.Context, slashPath stri
 			Version:      s.version + 1,
 			UpdatedAt:    1,
 		}
-		if err := s.UpsertDepartment(ctx, dept); err != nil {
-			return nil, err
-		}
-		out = append(out, dept)
+		s.upsertDepartmentLocked(dept)
+		out = append(out, cloneOrgDept(dept))
 		parentID = deptID
 		ancestorPath = ancestorPath + deptID + "/"
 	}
@@ -286,31 +322,43 @@ func (s *stubContactDB) SetUserDepartments(_ context.Context, _ string, _ []stri
 }
 
 func (s *stubContactDB) ListDepartmentMembers(_ context.Context, deptID string, _, _ int64) ([]*model.UserDepartmentMember, int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	var out []*model.UserDepartmentMember
 	for _, m := range s.members {
 		if m.DeptID == deptID {
-			out = append(out, m)
+			out = append(out, cloneDeptMember(m))
 		}
 	}
 	return out, int64(len(out)), nil
 }
 
 func (s *stubContactDB) ListAllDepartmentMembers(_ context.Context) ([]*model.UserDepartmentMember, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.readFullOrg = true
-	return s.members, nil
+	out := make([]*model.UserDepartmentMember, len(s.members))
+	for i, m := range s.members {
+		out[i] = cloneDeptMember(m)
+	}
+	return out, nil
 }
 
 func (s *stubContactDB) ListUserDepartments(_ context.Context, userID string) ([]*model.UserDepartmentMember, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	var out []*model.UserDepartmentMember
 	for _, m := range s.members {
 		if m.UserID == userID {
-			out = append(out, m)
+			out = append(out, cloneDeptMember(m))
 		}
 	}
 	return out, nil
 }
 
 func (s *stubContactDB) ListUsersDepartments(_ context.Context, userIDs []string) (map[string][]*model.UserDepartmentMember, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	set := make(map[string]struct{}, len(userIDs))
 	for _, id := range userIDs {
 		set[id] = struct{}{}
@@ -318,13 +366,15 @@ func (s *stubContactDB) ListUsersDepartments(_ context.Context, userIDs []string
 	out := make(map[string][]*model.UserDepartmentMember, len(userIDs))
 	for _, m := range s.members {
 		if _, ok := set[m.UserID]; ok {
-			out[m.UserID] = append(out[m.UserID], m)
+			out[m.UserID] = append(out[m.UserID], cloneDeptMember(m))
 		}
 	}
 	return out, nil
 }
 
 func (s *stubContactDB) ReplaceOrgSnapshot(_ context.Context, depts []*model.OrgDepartment, members []*model.UserDepartmentMember, minVersion int64) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.replaceCalls++
 	if s.version == minVersion {
 		return minVersion, nil
@@ -332,17 +382,28 @@ func (s *stubContactDB) ReplaceOrgSnapshot(_ context.Context, depts []*model.Org
 	if s.version > minVersion {
 		return 0, fmt.Errorf("replace org snapshot: %w", repo.ErrOrgWriteSuperseded)
 	}
-	for _, d := range depts {
-		d.Version = minVersion
-		d.UpdatedAt = minVersion
+	clonedDepts := make([]*model.OrgDepartment, len(depts))
+	for i, d := range depts {
+		cp := cloneOrgDept(d)
+		if cp != nil {
+			cp.Version = minVersion
+			cp.UpdatedAt = minVersion
+		}
+		clonedDepts[i] = cp
 	}
-	s.depts = depts
-	s.members = members
+	clonedMembers := make([]*model.UserDepartmentMember, len(members))
+	for i, m := range members {
+		clonedMembers[i] = cloneDeptMember(m)
+	}
+	s.depts = clonedDepts
+	s.members = clonedMembers
 	s.version = minVersion
 	return minVersion, nil
 }
 
 func (s *stubContactDB) BumpOrgTreeVersion(_ context.Context, minVersion int64) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.bumpCalls++
 	if minVersion > s.version {
 		s.version = minVersion
@@ -353,68 +414,104 @@ func (s *stubContactDB) BumpOrgTreeVersion(_ context.Context, minVersion int64) 
 }
 
 func (s *stubContactDB) GetOrgTreeMemberCounts(_ context.Context) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.orgTreeMemberCounts, nil
 }
 
 func (s *stubContactDB) SetOrgTreeMemberCounts(_ context.Context, show bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.orgTreeMemberCounts = show
 	return nil
 }
 
 func (s *stubContactDB) GetCrossDepartmentProfileDetails(_ context.Context) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.crossDepartmentProfileDetails == nil || *s.crossDepartmentProfileDetails, nil
 }
 
 func (s *stubContactDB) SetCrossDepartmentProfileDetails(_ context.Context, show bool) error {
-	s.crossDepartmentProfileDetails = &show
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v := show
+	s.crossDepartmentProfileDetails = &v
 	return nil
 }
 
 func (s *stubContactDB) GetOrgMemberVisibility(_ context.Context) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return model.NormalizeOrgMemberVisibility(s.memberVisibility), nil
 }
 
 func (s *stubContactDB) SetOrgMemberVisibility(_ context.Context, visibility string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.memberVisibility = model.NormalizeOrgMemberVisibility(visibility)
 	return nil
 }
 
-func (s *stubContactDB) GetOrgCode(context.Context) (string, error) { return s.orgCode, nil }
-func (s *stubContactDB) EnsureOrgCode(_ context.Context) (string, error) {
+func (s *stubContactDB) GetOrgCode(context.Context) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.orgCode, nil
+}
+
+func (s *stubContactDB) ensureOrgCodeLocked() string {
 	s.ensureOrgCodeCalls++
 	if s.orgCode == "" {
 		s.orgCode = "O00001"
 	}
-	return s.orgCode, nil
+	return s.orgCode
+}
+
+func (s *stubContactDB) EnsureOrgCode(_ context.Context) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ensureOrgCodeLocked(), nil
+}
+
+func (s *stubContactDB) allocateDeptCodeLocked() string {
+	s.allocateDeptCodeCalls++
+	s.deptSeq++
+	return fmt.Sprintf("D%05d", s.deptSeq)
 }
 
 func (s *stubContactDB) AllocateDeptCode(_ context.Context) (string, error) {
-	s.allocateDeptCodeCalls++
-	s.deptSeq++
-	return fmt.Sprintf("D%05d", s.deptSeq), nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.allocateDeptCodeLocked(), nil
 }
 
 func (s *stubContactDB) AllocateEmployeeNo(_ context.Context) (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.allocateEmpNoCalls++
 	s.empSeq++
 	return fmt.Sprintf("E%05d", s.empSeq), nil
 }
 
 func (s *stubContactDB) CreateEmployeeRecord(_ context.Context, rec *model.OrgEmployeeRecord) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for _, old := range s.empRecords {
 		if rec.RecordID != "" && rec.RecordID == old.RecordID {
 			return nil
 		}
 	}
-	if rec.RecordID == "" {
-		rec.RecordID = fmt.Sprintf("rec_%d", len(s.empRecords)+1)
+	cp := cloneEmployeeRecord(rec)
+	if cp.RecordID == "" {
+		cp.RecordID = fmt.Sprintf("rec_%d", len(s.empRecords)+1)
 	}
-	cp := *rec
-	s.empRecords = append(s.empRecords, &cp)
+	s.empRecords = append(s.empRecords, cp)
 	return nil
 }
 
 func (s *stubContactDB) UpdateActiveEmployeeRecord(_ context.Context, userID, nickname, jobTitle string, deptNames []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	for _, rec := range s.empRecords {
 		if rec.UserID == userID && rec.Status == model.OrgEmployeeStatusActive {
 			if nickname != "" {
@@ -428,6 +525,8 @@ func (s *stubContactDB) UpdateActiveEmployeeRecord(_ context.Context, userID, ni
 }
 
 func (s *stubContactDB) MarkEmployeeRecordRemoved(_ context.Context, userID string, removedAt int64, reason, removedByUserID, removedByAccount string, lastDeptNames []string) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	var count int64
 	for _, rec := range s.empRecords {
 		if rec.UserID == userID && rec.Status == model.OrgEmployeeStatusActive {
@@ -446,20 +545,24 @@ func (s *stubContactDB) MarkEmployeeRecordRemoved(_ context.Context, userID stri
 }
 
 func (s *stubContactDB) ListUserEmployeeRecords(_ context.Context, userID string) ([]*model.OrgEmployeeRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	var out []*model.OrgEmployeeRecord
 	for i := len(s.empRecords) - 1; i >= 0; i-- {
 		if s.empRecords[i].UserID == userID {
-			out = append(out, s.empRecords[i])
+			out = append(out, cloneEmployeeRecord(s.empRecords[i]))
 		}
 	}
 	return out, nil
 }
 
 func (s *stubContactDB) ListAllEmployeeRecords(_ context.Context) ([]*model.OrgEmployeeRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.readFullOrg = true
 	out := make([]*model.OrgEmployeeRecord, 0, len(s.empRecords))
 	for i := len(s.empRecords) - 1; i >= 0; i-- {
-		out = append(out, s.empRecords[i])
+		out = append(out, cloneEmployeeRecord(s.empRecords[i]))
 	}
 	return out, nil
 }

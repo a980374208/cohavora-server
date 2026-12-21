@@ -241,6 +241,16 @@ func (r *Runtime) Listen() error {
 				ReadHeaderTimeout: 10 * time.Second,
 				IdleTimeout:       120 * time.Second,
 			}
+			switch name {
+			case "public", "admin":
+				srv.ReadTimeout = 30 * time.Second
+				srv.WriteTimeout = 30 * time.Second
+			case "metrics":
+				srv.ReadHeaderTimeout = 5 * time.Second
+				srv.ReadTimeout = 10 * time.Second
+				srv.WriteTimeout = 15 * time.Second
+				srv.IdleTimeout = 60 * time.Second
+			}
 			opened = append(opened, managedListener{
 				name:     name,
 				listener: ln,

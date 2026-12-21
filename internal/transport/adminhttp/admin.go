@@ -5,9 +5,11 @@ package adminhttp
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -18,7 +20,18 @@ import (
 	"github.com/a980374208/cohavora-server/internal/repo/model"
 )
 
-const maxImportBodyBytes int64 = 16 << 20 // 16 MiB
+const (
+	maxImportBodyBytes     int64         = 16 << 20 // 16 MiB
+	adminBulkImportTimeout time.Duration = 120 * time.Second
+)
+
+func sanitizeAdminBindError(err error) errs.CodeError {
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		return errs.ErrArgs.WrapMsg("request body exceeds size limit")
+	}
+	return errs.ErrArgs.WrapMsg("invalid request payload")
+}
 
 // FounderVerifier validates admin JWTs against the server-host founder allowlist.
 type FounderVerifier interface {
@@ -182,7 +195,7 @@ func (h *AdminHandler) Login(c *gin.Context) {
 	}
 	var req dto.AdminLoginReq
 	if err := c.ShouldBindJSON(&req); err != nil {
-		apiresp.GinError(c, errs.ErrArgs.WrapMsg(err.Error()))
+		apiresp.GinError(c, sanitizeAdminBindError(err))
 		return
 	}
 	resp, err := h.admin.Login(requestContext(c), &req)
@@ -208,7 +221,7 @@ func (h *AdminHandler) RegisterUser(c *gin.Context) {
 	}
 	var req dto.RegisterUserReq
 	if err := c.ShouldBindJSON(&req); err != nil {
-		apiresp.GinError(c, errs.ErrArgs.WrapMsg(err.Error()))
+		apiresp.GinError(c, sanitizeAdminBindError(err))
 		return
 	}
 	if strings.TrimSpace(req.Account) == "" {
@@ -280,12 +293,21 @@ func (h *AdminHandler) handleImport(c *gin.Context, isXLSX bool) {
 		apiresp.GinError(c, errs.ErrInternalServer.WrapMsg("user import service unavailable"))
 		return
 	}
+	respCtrl := http.NewResponseController(c.Writer)
+	deadline := time.Now().Add(adminBulkImportTimeout)
+	_ = respCtrl.SetReadDeadline(deadline)
+	_ = respCtrl.SetWriteDeadline(deadline)
 	if c.Request != nil && c.Request.Body != nil {
 		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxImportBodyBytes)
 	}
 	file, _, err := c.Request.FormFile("data")
 	if err != nil {
-		apiresp.GinError(c, errs.ErrArgs.WrapMsg("get form file failed: "+err.Error()))
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			apiresp.GinError(c, errs.ErrArgs.WrapMsg("import file exceeds size limit"))
+		} else {
+			apiresp.GinError(c, errs.ErrArgs.WrapMsg("missing or invalid multipart form file"))
+		}
 		return
 	}
 	defer func() {
@@ -314,11 +336,12 @@ func (h *AdminHandler) SetUserStatus(c *gin.Context) {
 	}
 	var req dto.SetUserAccountStatusReq
 	if err := c.ShouldBindJSON(&req); err != nil {
-		apiresp.GinError(c, errs.ErrArgs.WrapMsg(err.Error()))
+		apiresp.GinError(c, sanitizeAdminBindError(err))
 		return
 	}
 	req.UserID = strings.TrimSpace(req.UserID)
 	req.Reason = strings.TrimSpace(req.Reason)
+	req.OperatorUserID, _ = currentFounder(c)
 	if req.UserID == "" || (req.Status != model.UserStatusActive && req.Status != model.UserStatusDisabled) {
 		apiresp.GinError(c, errs.ErrArgs.WrapMsg("valid userID and status (0 or 1) are required"))
 		return
@@ -339,11 +362,12 @@ func (h *AdminHandler) ForceLogout(c *gin.Context) {
 	}
 	var req dto.ForceLogoutUserReq
 	if err := c.ShouldBindJSON(&req); err != nil {
-		apiresp.GinError(c, errs.ErrArgs.WrapMsg(err.Error()))
+		apiresp.GinError(c, sanitizeAdminBindError(err))
 		return
 	}
 	req.UserID = strings.TrimSpace(req.UserID)
 	req.Reason = strings.TrimSpace(req.Reason)
+	req.OperatorUserID, _ = currentFounder(c)
 	if req.UserID == "" {
 		apiresp.GinError(c, errs.ErrArgs.WrapMsg("userID is required"))
 		return

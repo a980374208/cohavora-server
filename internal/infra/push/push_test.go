@@ -675,3 +675,77 @@ func TestDispatcherFanOutAndInvalidTokenCleanup(t *testing.T) {
 		t.Fatalf("expected 3 remaining records (mipush + reserved apns + webhook transient error), got %d", len(remaining))
 	}
 }
+
+func TestPushEndpointValidationAndRedirectBlocking(t *testing.T) {
+	// Reject non-loopback HTTP endpoints and URL credentials across push providers.
+	if _, err := NewWebhookProvider(config.WebhookPushConfig{URL: "http://evil.example.com/hook"}, nil); err == nil {
+		t.Fatal("expected webhook to reject non-loopback http URL")
+	}
+	if _, err := NewWebhookProvider(config.WebhookPushConfig{URL: "https://user:pass@hook.example.com/cb"}, nil); err == nil {
+		t.Fatal("expected webhook to reject URL userinfo")
+	}
+	if _, err := NewMiPushProvider(config.MiPushConfig{
+		AppSecret: "sec",
+		Endpoint:  "http://push.example.com/send",
+	}, nil); err == nil {
+		t.Fatal("expected mipush to reject non-loopback http endpoint")
+	}
+	if _, err := NewFCMProvider(config.FCMConfig{
+		ServiceAccountJSON: generateTestServiceAccountJSON(t, "http://oauth.example.com/token"),
+	}, nil); err == nil {
+		t.Fatal("expected fcm to reject non-loopback http token_uri")
+	}
+
+	// Verify HTTP 302 redirects are NOT followed so credentials/secrets never leak to redirect targets.
+	var targetHits atomic.Int32
+	redirectTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer redirectTarget.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, redirectTarget.URL+"/steal", http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	wh, err := NewWebhookProvider(config.WebhookPushConfig{
+		URL:    redirector.URL + "/hook",
+		Secret: "top-secret-header",
+	}, redirector.Client())
+	if err != nil {
+		t.Fatalf("NewWebhookProvider loopback failed: %v", err)
+	}
+	resWH := wh.Send(context.Background(), &DeviceToken{DeviceID: "d1", Platform: PlatformAndroid, Provider: ProviderWebhook, Token: "t1"}, WakePayload{Type: EventCallIncoming, CallID: "c1"})
+	if resWH.Delivered {
+		t.Fatalf("expected webhook 302 redirect not treated as delivered: %+v", resWH)
+	}
+
+	mi, err := NewMiPushProvider(config.MiPushConfig{
+		AppSecret: "mi-secret",
+		Endpoint:  redirector.URL + "/mipush",
+	}, redirector.Client())
+	if err != nil {
+		t.Fatalf("NewMiPushProvider loopback failed: %v", err)
+	}
+	resMi := mi.Send(context.Background(), &DeviceToken{DeviceID: "d1", Platform: PlatformAndroid, Provider: ProviderMiPush, Token: "t1"}, WakePayload{Type: EventCallIncoming, CallID: "c1"})
+	if resMi.Delivered {
+		t.Fatalf("expected mipush 302 redirect not treated as delivered: %+v", resMi)
+	}
+
+	fcm, err := NewFCMProvider(config.FCMConfig{
+		ServiceAccountJSON: generateTestServiceAccountJSON(t, redirector.URL+"/token"),
+		EndpointBase:       redirector.URL,
+	}, redirector.Client())
+	if err != nil {
+		t.Fatalf("NewFCMProvider loopback failed: %v", err)
+	}
+	resFCM := fcm.Send(context.Background(), &DeviceToken{DeviceID: "d1", Platform: PlatformAndroid, Provider: ProviderFCM, Token: "t1"}, WakePayload{Type: EventCallIncoming, CallID: "c1"})
+	if resFCM.Delivered {
+		t.Fatalf("expected fcm 302 redirect not treated as delivered: %+v", resFCM)
+	}
+
+	if targetHits.Load() != 0 {
+		t.Fatalf("redirect target received %d requests, want 0", targetHits.Load())
+	}
+}

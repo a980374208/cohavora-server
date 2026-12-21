@@ -12,7 +12,6 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/a980374208/cohavora-server/internal/config"
 )
@@ -43,15 +42,15 @@ func NewMiPushProvider(cfg config.MiPushConfig, client *http.Client) (*MiPushPro
 	if cfg.Endpoint == "" {
 		cfg.Endpoint = defaultMiPushEndpoint
 	}
+	if err := validatePushEndpointURL(cfg.Endpoint); err != nil {
+		return nil, fmt.Errorf("invalid mipush endpoint: %w", err)
+	}
 	if cfg.PackageName == "" {
 		cfg.PackageName = defaultAndroidPackage
 	}
-	if client == nil {
-		client = &http.Client{Timeout: 5 * time.Second}
-	}
 	return &MiPushProvider{
 		cfg:        cfg,
-		httpClient: client,
+		httpClient: hardenPushHTTPClient(client),
 	}, nil
 }
 

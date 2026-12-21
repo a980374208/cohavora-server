@@ -28,23 +28,34 @@ type LiveKitCredentials struct {
 
 // CallSessionDTO describes a 1v1 call or in-meeting invitation signaling session.
 type CallSessionDTO struct {
-	AdmissionVersion string `json:"admissionVersion,omitempty"`
-	KeyOffer         string `json:"keyOffer,omitempty"`
-	KeyRoomSID       string `json:"keyRoomSID,omitempty"`
-	CallID           string `json:"callID"`
-	Mode             string `json:"mode"`      // "direct" | "meeting_invite"
-	MediaType        string `json:"mediaType"` // "audio" | "video"
-	CallerUserID     string `json:"callerUserID"`
-	CallerNickname   string `json:"callerNickname"`
-	CalleeUserID     string `json:"calleeUserID"`
-	CalleeNickname   string `json:"calleeNickname,omitempty"`
-	MeetingID        string `json:"meetingID,omitempty"`
-	MeetingTitle     string `json:"meetingTitle,omitempty"`
-	ParticipantCount int    `json:"participantCount,omitempty"`
-	E2EERequired     bool   `json:"e2eeRequired"`
-	State            string `json:"state"`
-	CreatedAtMs      int64  `json:"createdAtMs"`
-	ExpiresAtMs      int64  `json:"expiresAtMs"`
+	AdmissionVersion  string `json:"admissionVersion,omitempty"`
+	CallerSessionID   string `json:"callerSessionID,omitempty"`
+	AcceptedSessionID string `json:"acceptedSessionID,omitempty"`
+	KeyOffer          string `json:"keyOffer,omitempty"`
+	KeyRoomSID        string `json:"keyRoomSID,omitempty"`
+	CallID            string `json:"callID"`
+	Mode              string `json:"mode"`      // "direct" | "meeting_invite"
+	MediaType         string `json:"mediaType"` // "audio" | "video"
+	CallerUserID      string `json:"callerUserID"`
+	CallerNickname    string `json:"callerNickname"`
+	CalleeUserID      string `json:"calleeUserID"`
+	CalleeNickname    string `json:"calleeNickname,omitempty"`
+	MeetingID         string `json:"meetingID,omitempty"`
+	MeetingTitle      string `json:"meetingTitle,omitempty"`
+	ParticipantCount  int    `json:"participantCount,omitempty"`
+	E2EERequired      bool   `json:"e2eeRequired"`
+	State             string `json:"state"`
+	CreatedAtMs       int64  `json:"createdAtMs"`
+	ExpiresAtMs       int64  `json:"expiresAtMs"`
+}
+
+// Public returns a shallow copy with internal session-binding and admission fields stripped for wire responses.
+func (c CallSessionDTO) Public() CallSessionDTO {
+	out := c
+	out.CallerSessionID = ""
+	out.AcceptedSessionID = ""
+	out.AdmissionVersion = ""
+	return out
 }
 
 // StartCallReq represents POST /call/start input.

@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 func TestDefaultAndNormalized(t *testing.T) {
@@ -184,5 +186,163 @@ func TestExampleTemplateLoadsCleanly(t *testing.T) {
 	}
 	if cfg.LiveKit.APIKey != "" || cfg.LiveKit.APISecret != "" {
 		t.Fatal("example template must not commit livekit secrets")
+	}
+}
+
+func TestProductionValidationGuardrails(t *testing.T) {
+	baseProd := func() *Config {
+		cfg := Default()
+		cfg.Server.Environment = "production"
+		cfg.Auth.PublicToken.Secret = strings.Repeat("p", 40)
+		cfg.Auth.AdminToken.Secret = strings.Repeat("a", 40)
+		cfg.Mongo.URI = "mongodb://appuser:strongpass@mongo:27017/openmeeting_v1?authSource=admin"
+		cfg.Redis.Password = "strong-redis-password-2026"
+		cfg.LiveKit.APIKey = "APILiveProdKey2026"
+		cfg.LiveKit.APISecret = strings.Repeat("l", 40)
+		return cfg
+	}
+
+	if err := baseProd().Validate("all"); err != nil {
+		t.Fatalf("valid production config failed validation: %v", err)
+	}
+
+	// Shared public & admin JWT signing secret must fail in production.
+	shared := baseProd()
+	shared.Auth.AdminToken.Secret = shared.Auth.PublicToken.Secret
+	if err := shared.Validate("all"); err == nil {
+		t.Fatal("expected shared public/admin JWT secret to fail production validation")
+	}
+
+	// Dev placeholder secrets must fail in production.
+	devPub := baseProd()
+	devPub.Auth.PublicToken.Secret = "cohavora-dev-public-jwt-secret-change-in-production-32b"
+	if err := devPub.Validate("all"); err == nil {
+		t.Fatal("expected dev placeholder public token secret to fail production validation")
+	}
+	devRedis := baseProd()
+	devRedis.Redis.Password = "cohavora_dev_redis"
+	if err := devRedis.Validate("all"); err == nil {
+		t.Fatal("expected dev placeholder redis password to fail production validation")
+	}
+	devLKKey := baseProd()
+	devLKKey.LiveKit.APIKey = "APICohavoraDevKey"
+	if err := devLKKey.Validate("all"); err == nil {
+		t.Fatal("expected dev livekit apiKey to fail production validation")
+	}
+	shortLKSecret := baseProd()
+	shortLKSecret.LiveKit.APISecret = "short-lk-secret"
+	if err := shortLKSecret.Validate("all"); err == nil {
+		t.Fatal("expected short livekit apiSecret to fail production validation")
+	}
+
+	// Missing Redis password must fail in production.
+	noRedisAuth := baseProd()
+	noRedisAuth.Redis.Password = ""
+	if err := noRedisAuth.Validate("all"); err == nil {
+		t.Fatal("expected empty redis password to fail production validation")
+	}
+
+	// Unauthenticated Mongo must fail in production.
+	noMongoAuth := baseProd()
+	noMongoAuth.Mongo.URI = "mongodb://mongo:27017/openmeeting_v1"
+	if err := noMongoAuth.Validate("all"); err == nil {
+		t.Fatal("expected unauthenticated mongo URI to fail production validation")
+	}
+
+	// Username/password fields or authMechanism URI satisfy Mongo authentication.
+	fieldMongoAuth := baseProd()
+	fieldMongoAuth.Mongo.URI = ""
+	fieldMongoAuth.Mongo.Username = "cohavora"
+	fieldMongoAuth.Mongo.Password = "strong-mongo-pass"
+	if err := fieldMongoAuth.Validate("all"); err != nil {
+		t.Fatalf("expected mongo username/password auth to pass production validation: %v", err)
+	}
+	x509MongoAuth := baseProd()
+	x509MongoAuth.Mongo.URI = "mongodb://mongo:27017/openmeeting_v1?authMechanism=MONGODB-X509"
+	if err := x509MongoAuth.Validate("all"); err != nil {
+		t.Fatalf("expected mongo authMechanism URI to pass production validation: %v", err)
+	}
+}
+
+func TestProdExampleAndComposeManifestSecurity(t *testing.T) {
+	prodCfgPath := filepath.Join("..", "..", "config", "server.prod.example.yml")
+	cfg, err := Load(prodCfgPath)
+	if err != nil {
+		t.Fatalf("Load(%s) failed: %v", prodCfgPath, err)
+	}
+	if !cfg.Server.IsProduction() {
+		t.Fatal("server.prod.example.yml must set server.environment=production")
+	}
+	if cfg.Server.Admin.IsPublicRegisterAllowed() {
+		t.Fatal("server.prod.example.yml must disable allowPublicRegister")
+	}
+	if cfg.Server.Public.ListenIP != "0.0.0.0" || cfg.Server.Admin.ListenIP != "0.0.0.0" || cfg.Server.Metrics.ListenIP != "0.0.0.0" {
+		t.Fatalf("server.prod.example.yml should keep internal container listenIP 0.0.0.0, got %+v", cfg.Server)
+	}
+	if cfg.Auth.PublicToken.Secret != "" || cfg.Auth.AdminToken.Secret != "" || cfg.Redis.Password != "" || cfg.LiveKit.APIKey != "" || cfg.LiveKit.APISecret != "" {
+		t.Fatal("server.prod.example.yml must not commit secrets")
+	}
+
+	composePath := filepath.Join("..", "..", "deployments", "docker-compose.prod.yml")
+	rawCompose, err := os.ReadFile(composePath)
+	if err != nil {
+		t.Fatalf("read %s failed: %v", composePath, err)
+	}
+	text := string(rawCompose)
+	for _, forbidden := range []string{"cohavora_dev_redis", "APICohavoraDevKey", "CohavoraDevLiveKitSecret", "cohavora-dev-", "devkey"} {
+		if strings.Contains(text, forbidden) {
+			t.Fatalf("docker-compose.prod.yml contains dev placeholder %q", forbidden)
+		}
+	}
+
+	var compose struct {
+		Services map[string]struct {
+			Ports []string `yaml:"ports"`
+		} `yaml:"services"`
+		Networks map[string]struct {
+			Internal bool `yaml:"internal"`
+		} `yaml:"networks"`
+	}
+	if err := yaml.Unmarshal(rawCompose, &compose); err != nil {
+		t.Fatalf("unmarshal docker-compose.prod.yml failed: %v", err)
+	}
+	if len(compose.Services["mongo"].Ports) != 0 {
+		t.Fatalf("prod mongo must not publish host ports: %v", compose.Services["mongo"].Ports)
+	}
+	if len(compose.Services["redis"].Ports) != 0 {
+		t.Fatalf("prod redis must not publish host ports: %v", compose.Services["redis"].Ports)
+	}
+	if !compose.Networks["cohavora_internal"].Internal {
+		t.Fatal("prod cohavora_internal network must set internal: true")
+	}
+	for _, p := range compose.Services["livekit"].Ports {
+		if strings.Contains(p, "7880") {
+			t.Fatalf("prod livekit must not publish raw signaling port 7880: %q", p)
+		}
+	}
+	var sawAdminLoopback, sawMetricsLoopback bool
+	for _, p := range compose.Services["cohavora-server"].Ports {
+		if p == "127.0.0.1:11022:11022" {
+			sawAdminLoopback = true
+		}
+		if p == "127.0.0.1:21100:21100" {
+			sawMetricsLoopback = true
+		}
+	}
+	if !sawAdminLoopback || !sawMetricsLoopback {
+		t.Fatalf("prod cohavora-server must bind admin/metrics to 127.0.0.1, got %v", compose.Services["cohavora-server"].Ports)
+	}
+
+	lkPath := filepath.Join("..", "..", "deployments", "livekit.prod.yaml")
+	rawLK, err := os.ReadFile(lkPath)
+	if err != nil {
+		t.Fatalf("read %s failed: %v", lkPath, err)
+	}
+	var lkDoc map[string]any
+	if err := yaml.Unmarshal(rawLK, &lkDoc); err != nil {
+		t.Fatalf("unmarshal livekit.prod.yaml failed: %v", err)
+	}
+	if _, hasKeys := lkDoc["keys"]; hasKeys {
+		t.Fatal("livekit.prod.yaml must not embed static keys")
 	}
 }
