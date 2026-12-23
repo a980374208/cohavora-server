@@ -18,9 +18,23 @@ import (
 	"github.com/a980374208/cohavora-server/internal/pkg/password"
 	"github.com/a980374208/cohavora-server/internal/pkg/urlguard"
 	"github.com/a980374208/cohavora-server/internal/pkg/xlsx"
+	"github.com/a980374208/cohavora-server/internal/repo"
 	"github.com/a980374208/cohavora-server/internal/repo/model"
 	redisrepo "github.com/a980374208/cohavora-server/internal/repo/redis"
 )
+
+type passwordChangeEffect struct {
+	userID  string
+	account string
+	epoch   int64
+}
+
+type importTxEffects struct {
+	invalidateIDs   []string
+	invalidateAccts []string
+	passwordChanged []passwordChangeEffect
+	registeredCount int
+}
 
 const (
 	maxJobTitleRunes          = 64
@@ -82,35 +96,37 @@ func (s *Service) ImportUsers(ctx context.Context, rows []xlsx.ImportUserRow) (*
 		createdUserIDs   []string
 		updatedUserIDs   []string
 		createdDeptPaths []string
+		effects          *importTxEffects
 	)
+	strictTx, _ := s.txRunner.(repo.StrictTxRunner)
 	markDirty := func() { dirtyOrg = true }
-	runWithOrgLock := func(fn func() error) error {
+	runWithOrgLock := func(fn func(context.Context) error) error {
 		if s.orgWrite != nil {
-			return s.orgWrite.WithOrgWriteLockAndResume(ctx, func(context.Context) error {
-				return fn()
-			})
+			return s.orgWrite.WithOrgWriteLockAndResume(ctx, fn)
 		}
 		return s.withOrgWriteLock(ctx, fn)
 	}
-	lockErr := runWithOrgLock(func() (fnErr error) {
-		defer func() {
-			if !dirtyOrg {
-				return
-			}
-			bumpCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			defer cancel()
-			bumpedVer, bumpErr := s.contacts.BumpOrgTreeVersion(bumpCtx, time.Now().UnixMilli())
-			if bumpErr != nil {
-				s.log.Warn("bump org tree version failed after org mutation", zap.Error(bumpErr))
-				if fnErr == nil {
-					fnErr = bumpErr
+	runImportBatch := func(opCtx context.Context, txEffects *importTxEffects) (fnErr error) {
+		if txEffects == nil {
+			defer func() {
+				if !dirtyOrg {
+					return
 				}
-				return
-			}
-			newVer = bumpedVer
-		}()
+				bumpCtx, cancel := context.WithTimeout(context.WithoutCancel(opCtx), 5*time.Second)
+				defer cancel()
+				bumpedVer, bumpErr := s.contacts.BumpOrgTreeVersion(bumpCtx, time.Now().UnixMilli())
+				if bumpErr != nil {
+					s.log.Warn("bump org tree version failed after org mutation", zap.Error(bumpErr))
+					if fnErr == nil {
+						fnErr = bumpErr
+					}
+					return
+				}
+				newVer = bumpedVer
+			}()
+		}
 
-		existingDeptIDs, deptNameByID, loadErr := s.loadDepartmentCatalog(ctx)
+		existingDeptIDs, deptNameByID, loadErr := s.loadDepartmentCatalog(opCtx)
 		if loadErr != nil {
 			return loadErr
 		}
@@ -121,7 +137,7 @@ func (s *Service) ImportUsers(ctx context.Context, rows []xlsx.ImportUserRow) (*
 			if orgCode != "" {
 				return orgCode, nil
 			}
-			code, codeErr := s.contacts.EnsureOrgCode(ctx)
+			code, codeErr := s.contacts.EnsureOrgCode(opCtx)
 			if codeErr != nil {
 				return "", codeErr
 			}
@@ -130,12 +146,12 @@ func (s *Service) ImportUsers(ctx context.Context, rows []xlsx.ImportUserRow) (*
 		}
 
 		for i := range items {
-			if err := ctx.Err(); err != nil {
+			if err := opCtx.Err(); err != nil {
 				return err
 			}
 			item := &items[i]
 			// Re-read the user snapshot under the org write lock so concurrent writes are not overwritten.
-			fresh, getErr := s.users.GetByAccount(ctx, item.account)
+			fresh, getErr := s.users.GetByAccount(opCtx, item.account)
 			if getErr != nil {
 				if !errs.IsCode(getErr, errs.RecordNotFoundError) && !errs.IsCode(getErr, errs.NotFoundAccountErr) {
 					return getErr
@@ -152,7 +168,7 @@ func (s *Service) ImportUsers(ctx context.Context, rows []xlsx.ImportUserRow) (*
 				deptNames []string
 			)
 			if item.deptPath != "" {
-				resolved, created, deptErr := s.resolveImportDepartment(ctx, item.deptPath, existingDeptIDs, deptNameByID, deptCache, markDirty)
+				resolved, created, deptErr := s.resolveImportDepartment(opCtx, item.deptPath, existingDeptIDs, deptNameByID, deptCache, markDirty)
 				if deptErr != nil {
 					return deptErr
 				}
@@ -168,13 +184,13 @@ func (s *Service) ImportUsers(ctx context.Context, rows []xlsx.ImportUserRow) (*
 			}
 
 			if item.existing == nil {
-				uid, createErr := s.createImportedUser(ctx, item, deptIDs, deptNames, ensureOrgCode, markDirty)
+				uid, createErr := s.createImportedUser(opCtx, item, deptIDs, deptNames, ensureOrgCode, markDirty, txEffects)
 				if createErr != nil {
 					return createErr
 				}
 				createdUserIDs = append(createdUserIDs, uid)
 			} else {
-				uid, updateErr := s.updateImportedUser(ctx, item, deptIDs, deptNames, deptNameByID, ensureOrgCode, markDirty)
+				uid, updateErr := s.updateImportedUser(opCtx, item, deptIDs, deptNames, deptNameByID, ensureOrgCode, markDirty, txEffects)
 				if updateErr != nil {
 					return updateErr
 				}
@@ -182,8 +198,74 @@ func (s *Service) ImportUsers(ctx context.Context, rows []xlsx.ImportUserRow) (*
 			}
 		}
 
+		if txEffects != nil && dirtyOrg {
+			if fenceDB, ok := s.contacts.(repo.OrgFenceDB); ok {
+				fencedVer, fErr := fenceDB.ClaimOrgWriteFence(opCtx, 0, false, time.Now().UnixMilli())
+				if fErr != nil {
+					return fErr
+				}
+				newVer = fencedVer
+			} else {
+				bumpedVer, bErr := s.contacts.BumpOrgTreeVersion(opCtx, time.Now().UnixMilli())
+				if bErr != nil {
+					return bErr
+				}
+				newVer = bumpedVer
+			}
+		}
 		return nil
+	}
+
+	lockErr := runWithOrgLock(func(lockCtx context.Context) error {
+		if strictTx != nil {
+			return strictTx.TransactionStrict(lockCtx, func(txCtx context.Context) error {
+				dirtyOrg = false
+				newVer = 0
+				createdUserIDs = nil
+				updatedUserIDs = nil
+				createdDeptPaths = nil
+				effects = &importTxEffects{}
+				return runImportBatch(txCtx, effects)
+			})
+		}
+		return runImportBatch(lockCtx, nil)
 	})
+
+	if lockErr == nil && effects != nil {
+		postCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		if inv, ok := s.users.(repo.UserCacheInvalidator); ok && len(effects.invalidateIDs) > 0 {
+			inv.InvalidateUsers(postCtx, effects.invalidateIDs, effects.invalidateAccts)
+		}
+		for _, pw := range effects.passwordChanged {
+			if inv, ok := s.users.(repo.UserCacheInvalidator); ok {
+				inv.SyncUserEpochAfterTx(postCtx, pw.userID, pw.account, pw.epoch)
+			}
+			if s.rdb != nil {
+				if delErr := s.rdb.Del(postCtx, redisrepo.AdminTokenKey(pw.userID)).Err(); delErr != nil {
+					s.log.Warn("delete admin token on imported user password update failed",
+						zap.String("userID", pw.userID),
+						zap.Error(delErr),
+					)
+				}
+			}
+			if s.auth != nil {
+				if _, rErr := s.auth.RevokeAllUserSessions(postCtx, &dto.RevokeAllUserSessionsReq{
+					UserID:    pw.userID,
+					Reason:    model.RevokeReasonPasswordChanged,
+					BumpEpoch: false,
+				}); rErr != nil {
+					s.log.Warn("revoke sessions on imported user password update failed",
+						zap.String("userID", pw.userID),
+						zap.Error(rErr),
+					)
+				}
+			}
+		}
+		cancel()
+		for i := 0; i < effects.registeredCount; i++ {
+			s.metrics.IncUserRegistered()
+		}
+	}
 
 	var notifiedTo int64
 	if newVer > 0 && s.eventHub != nil {
@@ -211,16 +293,17 @@ func (s *Service) ImportUsers(ctx context.Context, rows []xlsx.ImportUserRow) (*
 	}, nil
 }
 
-func (s *Service) withOrgWriteLock(ctx context.Context, fn func() error) error {
+func (s *Service) withOrgWriteLock(ctx context.Context, fn func(context.Context) error) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	workCtx := ctx
 	if s.rdb != nil {
 		lockCtx, cancel := context.WithTimeout(ctx, orgWriteLockWaitTimeout)
-		release, err := redisrepo.AcquireDistributedLock(
+		leaseCtx, release, err := redisrepo.AcquireDistributedLockContext(
 			lockCtx,
 			s.rdb,
 			redisrepo.OrgWriteLockKey(),
@@ -232,8 +315,17 @@ func (s *Service) withOrgWriteLock(ctx context.Context, fn func() error) error {
 			return errs.WrapMsg(err, "acquire organization write lock failed")
 		}
 		defer release()
+		derived, cancelWork := context.WithCancelCause(ctx)
+		stopWatch := context.AfterFunc(leaseCtx, func() {
+			cancelWork(context.Cause(leaseCtx))
+		})
+		defer func() {
+			stopWatch()
+			cancelWork(nil)
+		}()
+		workCtx = derived
 	}
-	return fn()
+	return fn(workCtx)
 }
 
 func (s *Service) prepareImportItems(ctx context.Context, rows []xlsx.ImportUserRow) ([]preparedImportItem, []int, error) {
@@ -411,6 +503,7 @@ func (s *Service) createImportedUser(
 	deptNames []string,
 	ensureOrgCode func() (string, error),
 	markDirty func(),
+	txEffects *importTxEffects,
 ) (string, error) {
 	userID, err := s.users.NextUserID(ctx)
 	if err != nil {
@@ -486,7 +579,13 @@ func (s *Service) createImportedUser(
 		return "", err
 	}
 
-	s.metrics.IncUserRegistered()
+	if txEffects != nil {
+		txEffects.invalidateIDs = append(txEffects.invalidateIDs, userID)
+		txEffects.invalidateAccts = append(txEffects.invalidateAccts, u.Account)
+		txEffects.registeredCount++
+	} else {
+		s.metrics.IncUserRegistered()
+	}
 	return userID, nil
 }
 
@@ -498,6 +597,7 @@ func (s *Service) updateImportedUser(
 	deptNameByID map[string]string,
 	ensureOrgCode func() (string, error),
 	markDirty func(),
+	txEffects *importTxEffects,
 ) (string, error) {
 	u := *item.existing
 	updateFields := make(map[string]any, 10)
@@ -565,25 +665,38 @@ func (s *Service) updateImportedUser(
 	if err := s.users.UpdateProfile(ctx, u.UserID, u.Account, updateFields); err != nil {
 		return "", err
 	}
+	if txEffects != nil {
+		txEffects.invalidateIDs = append(txEffects.invalidateIDs, u.UserID)
+		txEffects.invalidateAccts = append(txEffects.invalidateAccts, u.Account)
+	}
 	if item.hashedPassword != "" {
-		if _, err := s.users.UpdatePassword(ctx, u.UserID, u.Account, item.hashedPassword); err != nil {
+		epoch, err := s.users.UpdatePassword(ctx, u.UserID, u.Account, item.hashedPassword)
+		if err != nil {
 			return "", err
 		}
-		if s.rdb != nil {
-			if delErr := s.rdb.Del(ctx, redisrepo.AdminTokenKey(u.UserID)).Err(); delErr != nil {
-				s.log.Warn("delete admin token on imported user password update failed",
-					zap.String("userID", u.UserID),
-					zap.Error(delErr),
-				)
+		if txEffects != nil {
+			txEffects.passwordChanged = append(txEffects.passwordChanged, passwordChangeEffect{
+				userID:  u.UserID,
+				account: u.Account,
+				epoch:   epoch,
+			})
+		} else {
+			if s.rdb != nil {
+				if delErr := s.rdb.Del(ctx, redisrepo.AdminTokenKey(u.UserID)).Err(); delErr != nil {
+					s.log.Warn("delete admin token on imported user password update failed",
+						zap.String("userID", u.UserID),
+						zap.Error(delErr),
+					)
+				}
 			}
-		}
-		if s.auth != nil {
-			if _, rErr := s.auth.RevokeAllUserSessions(ctx, &dto.RevokeAllUserSessionsReq{
-				UserID:    u.UserID,
-				Reason:    model.RevokeReasonPasswordChanged,
-				BumpEpoch: false,
-			}); rErr != nil {
-				return "", rErr
+			if s.auth != nil {
+				if _, rErr := s.auth.RevokeAllUserSessions(ctx, &dto.RevokeAllUserSessionsReq{
+					UserID:    u.UserID,
+					Reason:    model.RevokeReasonPasswordChanged,
+					BumpEpoch: false,
+				}); rErr != nil {
+					return "", rErr
+				}
 			}
 		}
 	}

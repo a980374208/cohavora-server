@@ -61,6 +61,7 @@ type Options struct {
 	Users         repo.UserStore
 	Contacts      repo.ContactDB
 	OrgWrite      OrgWriteCoordinator
+	TxRunner      repo.TxRunner
 	Auth          AuthAdminOps
 	Redis         goredis.UniversalClient
 	AdminJWT      *jwt.Manager
@@ -80,6 +81,7 @@ type Service struct {
 	users           repo.UserStore
 	contacts        repo.ContactDB
 	orgWrite        OrgWriteCoordinator
+	txRunner        repo.TxRunner
 	auth            AuthAdminOps
 	rdb             goredis.UniversalClient
 	adminJWT        *jwt.Manager
@@ -122,6 +124,7 @@ func NewService(opts Options) *Service {
 		users:         opts.Users,
 		contacts:      opts.Contacts,
 		orgWrite:      opts.OrgWrite,
+		txRunner:      opts.TxRunner,
 		auth:          opts.Auth,
 		rdb:           opts.Redis,
 		adminJWT:      opts.AdminJWT,

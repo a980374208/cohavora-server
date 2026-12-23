@@ -321,7 +321,8 @@ func (h *Hub) PublishOrgTreeUpdated(ctx context.Context, version int64) error {
 }
 
 // ListSince returns missed durable events with seq > sinceSeq.
-// If sinceSeq == 0 or falls behind the retained ZSet window, syncResetRequired is true.
+// If sinceSeq == 0, the server sequence expired/rewound (latestSeq == 0 or sinceSeq > latestSeq),
+// or sinceSeq falls behind the retained ZSet window, syncResetRequired is true.
 func (h *Hub) ListSince(ctx context.Context, userID string, sinceSeq int64) (events []Envelope, latestSeq int64, syncResetRequired bool, err error) {
 	if h == nil || h.rdb == nil || userID == "" {
 		return nil, 0, sinceSeq <= 0, nil
@@ -336,7 +337,10 @@ func (h *Hub) ListSince(ctx context.Context, userID string, sinceSeq int64) (eve
 	if sinceSeq <= 0 {
 		return nil, latestSeq, true, nil
 	}
-	if latestSeq == 0 || sinceSeq >= latestSeq {
+	if latestSeq == 0 || sinceSeq > latestSeq {
+		return nil, latestSeq, true, nil
+	}
+	if sinceSeq == latestSeq {
 		return []Envelope{}, latestSeq, false, nil
 	}
 	inbox := h.userEventKey("inbox", userID)

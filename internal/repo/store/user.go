@@ -36,11 +36,24 @@ func NewUserStore(db repo.UserDB, cache *redis.UserCache, seqGen func(context.Co
 	}
 }
 
+var _ repo.UserCacheInvalidator = (*userStore)(nil)
+
 func (s *userStore) runTx(ctx context.Context, fn func(context.Context) error) error {
 	if s.tx != nil {
 		return s.tx.Transaction(ctx, fn)
 	}
 	return fn(ctx)
+}
+
+func (s *userStore) InvalidateUsers(ctx context.Context, userIDs, accounts []string) {
+	if s.cache == nil || (len(userIDs) == 0 && len(accounts) == 0) {
+		return
+	}
+	_ = s.cache.DeleteUsers(ctx, deduplicateNonEmpty(userIDs), deduplicateNonEmpty(accounts))
+}
+
+func (s *userStore) SyncUserEpochAfterTx(ctx context.Context, userID, account string, epoch int64) {
+	s.invalidateAndSyncEpoch(ctx, userID, account, epoch)
 }
 
 func (s *userStore) Create(ctx context.Context, users []*model.User) error {
@@ -50,7 +63,7 @@ func (s *userStore) Create(ctx context.Context, users []*model.User) error {
 	if err := s.db.Create(ctx, users); err != nil {
 		return err
 	}
-	if s.cache != nil {
+	if s.cache != nil && !repo.IsInTransaction(ctx) {
 		ids := make([]string, 0, len(users))
 		accts := make([]string, 0, len(users))
 		for _, u := range users {
@@ -73,6 +86,17 @@ func (s *userStore) FindByUserIDs(ctx context.Context, userIDs []string) ([]*mod
 	cleanIDs := deduplicateNonEmpty(userIDs)
 	if len(cleanIDs) == 0 {
 		return []*model.User{}, nil
+	}
+
+	if repo.IsInTransaction(ctx) {
+		loaded, err := s.db.Find(ctx, cleanIDs)
+		if err != nil {
+			return nil, err
+		}
+		if loaded == nil {
+			return []*model.User{}, nil
+		}
+		return loaded, nil
 	}
 
 	var hits map[string]*model.User
@@ -141,6 +165,9 @@ func (s *userStore) GetByAccount(ctx context.Context, account string) (*model.Us
 	if account == "" {
 		return nil, errs.ErrRecordNotFound.WrapMsg("user not found")
 	}
+	if repo.IsInTransaction(ctx) {
+		return s.db.TakeByAccount(ctx, account)
+	}
 	if s.cache != nil {
 		if u, err := s.cache.GetUserByAccount(ctx, account); err == nil && u != nil {
 			return u, nil
@@ -162,6 +189,17 @@ func (s *userStore) FindByAccounts(ctx context.Context, accounts []string) ([]*m
 	cleanAccts := deduplicateNonEmpty(accounts)
 	if len(cleanAccts) == 0 {
 		return []*model.User{}, nil
+	}
+
+	if repo.IsInTransaction(ctx) {
+		loaded, err := s.db.FindByAccounts(ctx, cleanAccts)
+		if err != nil {
+			return nil, err
+		}
+		if loaded == nil {
+			return []*model.User{}, nil
+		}
+		return loaded, nil
 	}
 
 	var hits map[string]*model.User
@@ -222,7 +260,8 @@ func (s *userStore) UpdateProfile(ctx context.Context, userID, account string, f
 	if len(fields) == 0 {
 		return nil
 	}
-	if strings.TrimSpace(account) == "" && s.cache != nil {
+	inTx := repo.IsInTransaction(ctx)
+	if !inTx && strings.TrimSpace(account) == "" && s.cache != nil {
 		if existing, err := s.db.TakeByUserID(ctx, userID); err == nil && existing != nil {
 			account = existing.Account
 		}
@@ -230,7 +269,7 @@ func (s *userStore) UpdateProfile(ctx context.Context, userID, account string, f
 	if err := s.db.UpdateByMap(ctx, userID, fields); err != nil {
 		return err
 	}
-	if s.cache != nil {
+	if !inTx && s.cache != nil {
 		accts := []string{account}
 		if nextAcct, ok := fields["account"].(string); ok && nextAcct != "" && nextAcct != account {
 			accts = append(accts, nextAcct)
@@ -256,7 +295,9 @@ func (s *userStore) UpdatePassword(ctx context.Context, userID, account, passwor
 	if err != nil {
 		return 0, err
 	}
-	s.invalidateAndSyncEpoch(ctx, userID, account, epoch)
+	if !repo.IsInTransaction(ctx) {
+		s.invalidateAndSyncEpoch(ctx, userID, account, epoch)
+	}
 	return epoch, nil
 }
 
@@ -265,7 +306,9 @@ func (s *userStore) IncrementAuthEpoch(ctx context.Context, userID, account stri
 	if err != nil {
 		return 0, err
 	}
-	s.invalidateAndSyncEpoch(ctx, userID, account, epoch)
+	if !repo.IsInTransaction(ctx) {
+		s.invalidateAndSyncEpoch(ctx, userID, account, epoch)
+	}
 	return epoch, nil
 }
 
@@ -274,7 +317,7 @@ func (s *userStore) UpdateStatusAndBumpEpoch(ctx context.Context, userID, accoun
 	if err != nil {
 		return 0, err
 	}
-	if s.cache != nil {
+	if !repo.IsInTransaction(ctx) && s.cache != nil {
 		if strings.TrimSpace(account) == "" {
 			if cur, lookupErr := s.db.TakeByUserID(ctx, userID); lookupErr == nil && cur != nil {
 				account = cur.Account
@@ -321,14 +364,14 @@ func (s *userStore) NextUserID(ctx context.Context) (string, error) {
 		if err == nil {
 			return id, nil
 		}
-		if s.cache != nil {
+		if s.cache != nil && !repo.IsInTransaction(ctx) {
 			if fbID, fbErr := s.cache.NextUserID(ctx); fbErr == nil {
 				return fbID, nil
 			}
 		}
 		return "", err
 	}
-	if s.cache != nil {
+	if s.cache != nil && !repo.IsInTransaction(ctx) {
 		return s.cache.NextUserID(ctx)
 	}
 	return "", errs.ErrInternalServer.WrapMsg("user ID generator unavailable")

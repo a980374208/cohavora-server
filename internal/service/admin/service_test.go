@@ -26,6 +26,7 @@ import (
 	"github.com/a980374208/cohavora-server/internal/pkg/metrics"
 	"github.com/a980374208/cohavora-server/internal/pkg/password"
 	"github.com/a980374208/cohavora-server/internal/pkg/xlsx"
+	"github.com/a980374208/cohavora-server/internal/repo"
 	"github.com/a980374208/cohavora-server/internal/repo/model"
 	redisrepo "github.com/a980374208/cohavora-server/internal/repo/redis"
 	"github.com/a980374208/cohavora-server/internal/service/auth"
@@ -1490,5 +1491,145 @@ func TestImportUsersSnapshotRereadAndDeferredVersionBumpOnPartialFailure(t *test
 	}
 	if resp.CreatedCount != 0 || resp.UpdatedCount != 1 || len(resp.UpdatedUserIDs) != 1 || resp.UpdatedUserIDs[0] != "00000777" {
 		t.Fatalf("expected update of concurrently created user 00000777, got %+v", resp)
+	}
+}
+
+type fakeAdminStrictTxRunner struct {
+	attempts  int
+	failFirst bool
+}
+
+func (f *fakeAdminStrictTxRunner) Transaction(ctx context.Context, fn func(context.Context) error) error {
+	return fn(repo.MarkInTransaction(ctx))
+}
+
+func (f *fakeAdminStrictTxRunner) TransactionStrict(ctx context.Context, fn func(context.Context) error) error {
+	for {
+		f.attempts++
+		err := fn(repo.MarkInTransaction(ctx))
+		if err == nil && f.failFirst && f.attempts == 1 {
+			continue
+		}
+		return err
+	}
+}
+
+func (f *fakeAdminStrictTxRunner) ReadSnapshot(ctx context.Context, fn func(context.Context) error) error {
+	return fn(repo.MarkInTransaction(ctx))
+}
+
+type recordingAdminAuthOps struct {
+	revokedUserIDs []string
+}
+
+func (a *recordingAdminAuthOps) RevokeAllUserSessions(_ context.Context, req *dto.RevokeAllUserSessionsReq) (*dto.RevokeAllUserSessionsResp, error) {
+	a.revokedUserIDs = append(a.revokedUserIDs, req.UserID)
+	return &dto.RevokeAllUserSessionsResp{}, nil
+}
+
+func (a *recordingAdminAuthOps) SetUserAccountStatus(_ context.Context, _ *dto.SetUserAccountStatusReq) (*dto.SetUserAccountStatusResp, error) {
+	return &dto.SetUserAccountStatusResp{}, nil
+}
+
+type invalidatingAdminUserStore struct {
+	*stubAdminUserStore
+	invalidateCalls int
+	epochSyncCalls  int
+}
+
+func (u *invalidatingAdminUserStore) InvalidateUsers(_ context.Context, _, _ []string) {
+	u.invalidateCalls++
+}
+
+func (u *invalidatingAdminUserStore) SyncUserEpochAfterTx(_ context.Context, _, _ string, _ int64) {
+	u.epochSyncCalls++
+}
+
+func TestImportUsersStrictTransactionRollbackAndDeferredEffects(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Row-2 failure under strict transaction emits zero version bump, zero org event,
+	// zero session revocation, and leaves AdminTokenKey intact.
+	users1 := &invalidatingAdminUserStore{stubAdminUserStore: newStubAdminUserStore()}
+	users1.seed(&model.User{
+		UserID:     "00000101",
+		Account:    "existing_pw",
+		Nickname:   "Existing",
+		EmployeeNo: "E00101",
+		Status:     model.UserStatusActive,
+		AuthEpoch:  1,
+	})
+	contacts1 := &stubAdminContactDB{ensureErrAt: 2}
+	rdb1 := newStubAdminRedis()
+	_ = rdb1.Set(ctx, redisrepo.AdminTokenKey("00000101"), "keep-me", time.Minute)
+	auth1 := &recordingAdminAuthOps{}
+	tx1 := &fakeAdminStrictTxRunner{}
+	svc1 := NewService(Options{
+		Users:    users1,
+		Contacts: contacts1,
+		TxRunner: tx1,
+		Auth:     auth1,
+		Redis:    rdb1,
+		EventHub: events.NewHub(rdb1),
+		HashFunc: func(p string) (string, error) { return "hashed:" + p, nil },
+	})
+	_, err := svc1.ImportUsers(ctx, []xlsx.ImportUserRow{
+		{Account: "existing_pw", Password: "NewPassword1", Department: "Eng/One"},
+		{Account: "new_fail", Password: "NewPassword2", Department: "Eng/Two"},
+	})
+	if err == nil {
+		t.Fatal("expected ImportUsers to fail on injected row 2 error")
+	}
+	if contacts1.bumpCalls != 0 || contacts1.treeVersion != 0 || len(rdb1.published) != 0 {
+		t.Fatalf("expected zero version bump/publish on rolled-back strict tx, got bumps=%d ver=%d pub=%d",
+			contacts1.bumpCalls, contacts1.treeVersion, len(rdb1.published))
+	}
+	if len(auth1.revokedUserIDs) != 0 || users1.invalidateCalls != 0 || users1.epochSyncCalls != 0 {
+		t.Fatalf("expected zero post-commit effects on rolled-back tx, got revoked=%v inv=%d epochSync=%d",
+			auth1.revokedUserIDs, users1.invalidateCalls, users1.epochSyncCalls)
+	}
+	if val, gErr := rdb1.Get(ctx, redisrepo.AdminTokenKey("00000101")).Result(); gErr != nil || val != "keep-me" {
+		t.Fatalf("expected AdminTokenKey untouched on rolled-back tx, got val=%q err=%v", val, gErr)
+	}
+
+	// 2. Retried strict transaction runs side effects exactly once after final commit.
+	users2 := &invalidatingAdminUserStore{stubAdminUserStore: newStubAdminUserStore()}
+	users2.seed(&model.User{
+		UserID:     "00000202",
+		Account:    "retry_user",
+		Nickname:   "Retry",
+		EmployeeNo: "E00202",
+		Status:     model.UserStatusActive,
+		AuthEpoch:  1,
+	})
+	contacts2 := &stubAdminContactDB{}
+	rdb2 := newStubAdminRedis()
+	_ = rdb2.Set(ctx, redisrepo.AdminTokenKey("00000202"), "stale-token", time.Minute)
+	auth2 := &recordingAdminAuthOps{}
+	tx2 := &fakeAdminStrictTxRunner{failFirst: true}
+	svc2 := NewService(Options{
+		Users:    users2,
+		Contacts: contacts2,
+		TxRunner: tx2,
+		Auth:     auth2,
+		Redis:    rdb2,
+		EventHub: events.NewHub(rdb2),
+		HashFunc: func(p string) (string, error) { return "hashed:" + p, nil },
+	})
+	resp, err := svc2.ImportUsers(ctx, []xlsx.ImportUserRow{
+		{Account: "retry_user", Password: "NewPassword1", Department: "Eng/Retry"},
+	})
+	if err != nil {
+		t.Fatalf("expected retried strict ImportUsers to succeed, got %v", err)
+	}
+	if tx2.attempts != 2 || resp.TreeVersion == 0 {
+		t.Fatalf("expected 2 tx attempts and bumped version, got attempts=%d resp=%+v", tx2.attempts, resp)
+	}
+	if len(rdb2.published) != 1 || users2.invalidateCalls != 1 || users2.epochSyncCalls != 1 || len(auth2.revokedUserIDs) != 1 {
+		t.Fatalf("expected single post-commit side effects, got pub=%d inv=%d epochSync=%d revoked=%v",
+			len(rdb2.published), users2.invalidateCalls, users2.epochSyncCalls, auth2.revokedUserIDs)
+	}
+	if _, gErr := rdb2.Get(ctx, redisrepo.AdminTokenKey("00000202")).Result(); gErr != goredis.Nil {
+		t.Fatalf("expected AdminTokenKey deleted after commit, got err=%v", gErr)
 	}
 }

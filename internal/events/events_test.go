@@ -495,6 +495,20 @@ func TestHubPublishDurableEphemeralClusterKeysAndListSince(t *testing.T) {
 	if err != nil || latest != 10 || reset || len(evts) != 2 || evts[0].Seq != 4 || evts[1].Seq != 5 {
 		t.Fatalf("unexpected ListSince(3) result: evts=%+v latest=%d reset=%v err=%v", evts, latest, reset, err)
 	}
+
+	// Expired sequence key (latestSeq == 0) must request sync reset for a client holding an old cursor.
+	rdb.getData = map[string]string{}
+	evts, latest, reset, err = hub.ListSince(context.Background(), "u_alice", 50)
+	if err != nil || latest != 0 || !reset || len(evts) != 0 {
+		t.Fatalf("expected syncResetRequired when server seq expired: evts=%+v latest=%d reset=%v err=%v", evts, latest, reset, err)
+	}
+
+	// Rebuilt sequence key with lower value (sinceSeq > latestSeq) must also request sync reset.
+	rdb.getData = map[string]string{"om:evt:seq:u_alice": "3"}
+	evts, latest, reset, err = hub.ListSince(context.Background(), "u_alice", 50)
+	if err != nil || latest != 3 || !reset || len(evts) != 0 {
+		t.Fatalf("expected syncResetRequired when server seq rewound: evts=%+v latest=%d reset=%v err=%v", evts, latest, reset, err)
+	}
 }
 
 func TestPresencePriorityMergeAndHubLifecycle(t *testing.T) {

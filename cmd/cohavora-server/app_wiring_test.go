@@ -99,27 +99,10 @@ func httpDoJSON(t *testing.T, client *http.Client, method, url string, body any,
 	return resp, raw
 }
 
-func TestBuildRuntimeEndToEndWiringAndFlows(t *testing.T) {
-	rdb := startWiringMiniRedis(t)
-	users := newMemUserStore()
-	meetings := newMemMeetingStore()
-	contacts := newMemContactDB()
-	sessions := newMemSessionStore()
-	pushTokens := &memPushTokenDB{}
-	rtc := newMemMeetingRTC()
-	orgJournal := &memOrgJournalStore{
-		pending: &orgsvc.OrgWritePlan{
-			RequestKey: "startup-recovery-1",
-			Version:    42,
-			Replace:    true,
-			Departments: []*model.OrgDepartment{
-				{DeptID: "dept_root", DeptCode: "D001", Name: "Engineering", SortOrder: 1},
-			},
-		},
-	}
-
+func wiringRuntimeConfig(t *testing.T) *config.Config {
+	t.Helper()
 	ports := reserveFreePorts(t, 4)
-	cfg := &config.Config{
+	return &config.Config{
 		Server: config.ServerConfig{
 			Public: config.ListenerConfig{ListenIP: "127.0.0.1", Port: ports[0]},
 			Admin:  config.AdminListenerConfig{ListenIP: "127.0.0.1", Port: ports[1], OrgFounders: []string{"alice"}},
@@ -142,7 +125,28 @@ func TestBuildRuntimeEndToEndWiringAndFlows(t *testing.T) {
 			APISecret:    "WiringLiveKitSecret0123456789abcdef",
 		},
 	}
+}
 
+func TestBuildRuntimeEndToEndWiringAndFlows(t *testing.T) {
+	rdb := startWiringMiniRedis(t)
+	users := newMemUserStore()
+	meetings := newMemMeetingStore()
+	contacts := newMemContactDB()
+	sessions := newMemSessionStore()
+	pushTokens := &memPushTokenDB{}
+	rtc := newMemMeetingRTC()
+	orgJournal := &memOrgJournalStore{
+		pending: &orgsvc.OrgWritePlan{
+			RequestKey: "startup-recovery-1",
+			Version:    42,
+			Replace:    true,
+			Departments: []*model.OrgDepartment{
+				{DeptID: "dept_root", DeptCode: "D001", Name: "Engineering", SortOrder: 1},
+			},
+		},
+	}
+
+	cfg := wiringRuntimeConfig(t)
 	reg := metrics.NewRegistry()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -1369,10 +1373,14 @@ func startWiringMiniMongo(t *testing.T) string {
 	}
 	t.Cleanup(func() { _ = ln.Close() })
 
+	addr := ln.Addr().String()
 	replyDoc, err := bson.Marshal(bson.D{
 		{Key: "ismaster", Value: true},
 		{Key: "helloOk", Value: true},
 		{Key: "isWritablePrimary", Value: true},
+		{Key: "setName", Value: "rs0"},
+		{Key: "me", Value: addr},
+		{Key: "hosts", Value: bson.A{addr}},
 		{Key: "maxBsonObjectSize", Value: int32(16777216)},
 		{Key: "maxMessageSizeBytes", Value: int32(48000000)},
 		{Key: "maxWriteBatchSize", Value: int32(100000)},

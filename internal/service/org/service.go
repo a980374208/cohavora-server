@@ -109,7 +109,22 @@ func New(deps Dependencies) (Service, error) {
 	}, nil
 }
 
-func (s *service) withOrgWriteLock(ctx context.Context, fn func() error) error {
+func (s *service) strictTxRunner() repo.StrictTxRunner {
+	if s == nil || s.txRunner == nil {
+		return nil
+	}
+	strict, ok := s.txRunner.(repo.StrictTxRunner)
+	if !ok {
+		return nil
+	}
+	return strict
+}
+
+func (s *service) withOrgWriteLock(ctx context.Context, fn func(context.Context) error) error {
+	return s.withOrgWriteLockTimeout(ctx, orgWriteLockWaitTimeout, fn)
+}
+
+func (s *service) withOrgWriteLockTimeout(ctx context.Context, wait time.Duration, fn func(context.Context) error) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -119,9 +134,10 @@ func (s *service) withOrgWriteLock(ctx context.Context, fn func() error) error {
 	s.orgMu.Lock()
 	defer s.orgMu.Unlock()
 
+	workCtx := ctx
 	if s.rdb != nil {
-		lockCtx, cancel := context.WithTimeout(ctx, orgWriteLockWaitTimeout)
-		release, err := rediskeys.AcquireDistributedLock(
+		lockCtx, cancel := context.WithTimeout(ctx, wait)
+		leaseCtx, release, err := rediskeys.AcquireDistributedLockContext(
 			lockCtx,
 			s.rdb,
 			rediskeys.OrgWriteLockKey(),
@@ -133,22 +149,37 @@ func (s *service) withOrgWriteLock(ctx context.Context, fn func() error) error {
 			return errs.WrapMsg(err, "acquire organization write lock failed")
 		}
 		defer release()
+		var stopLeaseWatch func() bool
+		workCtx, stopLeaseWatch = deriveWorkContextFromLease(ctx, leaseCtx)
+		defer stopLeaseWatch()
 	}
-	return fn()
+	return fn(workCtx)
+}
+
+func deriveWorkContextFromLease(callerCtx, leaseCtx context.Context) (context.Context, func() bool) {
+	workCtx, cancelWork := context.WithCancelCause(callerCtx)
+	stop := context.AfterFunc(leaseCtx, func() {
+		cancelWork(context.Cause(leaseCtx))
+	})
+	return workCtx, func() bool {
+		stopped := stop()
+		cancelWork(nil)
+		return stopped
+	}
 }
 
 func (s *service) WithOrgWriteLockAndResume(ctx context.Context, fn func(context.Context) error) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return s.withOrgWriteLock(ctx, func() error {
-		if err := s.finishPendingOrgWrite(ctx); err != nil {
+	return s.withOrgWriteLock(ctx, func(lockCtx context.Context) error {
+		if err := s.finishPendingOrgWrite(lockCtx); err != nil {
 			return err
 		}
 		if fn == nil {
 			return nil
 		}
-		return fn(ctx)
+		return fn(lockCtx)
 	})
 }
 
@@ -160,9 +191,11 @@ func (s *service) ResumeOrgWrite(ctx context.Context) (bool, int64, error) {
 		p       *OrgWritePlan
 		version int64
 	)
-	if err := s.withOrgWriteLock(ctx, func() error {
+	// A crashed writer cannot release its lease. Startup must outwait a
+	// full lease without extending the lock budget for ordinary requests.
+	if err := s.withOrgWriteLockTimeout(ctx, orgWriteLockTTL+orgWriteLockWaitTimeout, func(lockCtx context.Context) error {
 		var rErr error
-		p, version, rErr = s.resumeOrgWrite(ctx)
+		p, version, rErr = s.resumeOrgWrite(lockCtx)
 		return rErr
 	}); err != nil {
 		return false, 0, err
@@ -178,9 +211,9 @@ func (s *service) ResumeOrgWrite(ctx context.Context) (bool, int64, error) {
 
 func (s *service) GetOrgSnapshot(ctx context.Context) (*OrgSnapshotResp, error) {
 	var resp *OrgSnapshotResp
-	err := s.withSettledOrgRead(ctx, func() error {
+	err := s.withSettledOrgRead(ctx, func(readCtx context.Context) error {
 		var bErr error
-		resp, bErr = s.buildOrgSnapshotData(ctx)
+		resp, bErr = s.buildOrgSnapshotData(readCtx)
 		return bErr
 	})
 	if err != nil {
@@ -244,32 +277,66 @@ func (s *service) UpsertDepartment(ctx context.Context, req *UpsertDepartmentReq
 		depts []*model.OrgDepartment
 		ver   int64
 	)
-	if err := s.withOrgWriteLock(ctx, func() error {
-		if err := s.finishPendingOrgWrite(ctx); err != nil {
+	strictTx := s.strictTxRunner()
+	if err := s.withOrgWriteLock(ctx, func(lockCtx context.Context) error {
+		if err := s.finishPendingOrgWrite(lockCtx); err != nil {
 			return err
 		}
-		var err error
-		depts, err = s.contacts.EnsureDepartmentPath(ctx, req.Path)
-		if err != nil {
-			return err
-		}
-		if len(depts) > 0 && req.SortOrder != 0 {
-			leaf := depts[len(depts)-1]
-			leaf.SortOrder = req.SortOrder
-			if err := s.contacts.UpsertDepartment(ctx, leaf); err != nil {
+		run := func(opCtx context.Context) error {
+			var err error
+			if strictTx != nil {
+				if fenceDB, ok := s.contacts.(repo.OrgFenceDB); ok {
+					ver, err = fenceDB.ClaimOrgWriteFence(opCtx, 0, false, time.Now().UnixMilli())
+					if err != nil {
+						return err
+					}
+				}
+			}
+			depts, err = s.contacts.EnsureDepartmentPath(opCtx, req.Path)
+			if err != nil {
 				return err
 			}
-		}
-		ver, err = s.contacts.BumpOrgTreeVersion(ctx, time.Now().UnixMilli())
-		if err != nil {
+			if len(depts) > 0 && req.SortOrder != 0 {
+				leaf := depts[len(depts)-1]
+				leaf.SortOrder = req.SortOrder
+				if ver > 0 {
+					leaf.Version = ver
+					leaf.UpdatedAt = ver
+				}
+				if err := s.contacts.UpsertDepartment(opCtx, leaf); err != nil {
+					return err
+				}
+			}
+			if strictTx != nil && ver > 0 {
+				for _, d := range depts {
+					if d != nil && (d.Version != ver || d.UpdatedAt != ver) {
+						d.Version = ver
+						d.UpdatedAt = ver
+						if err := s.contacts.UpsertDepartment(opCtx, d); err != nil {
+							return err
+						}
+					}
+				}
+				return nil
+			}
+			ver, err = s.contacts.BumpOrgTreeVersion(opCtx, time.Now().UnixMilli())
 			return err
 		}
-		if s.eventHub != nil {
-			_ = s.eventHub.PublishOrgTreeUpdated(ctx, ver)
+		if strictTx != nil {
+			return strictTx.TransactionStrict(lockCtx, func(txCtx context.Context) error {
+				depts = nil
+				ver = 0
+				return run(txCtx)
+			})
 		}
-		return nil
+		return run(lockCtx)
 	}); err != nil {
 		return nil, err
+	}
+	if s.eventHub != nil && ver > 0 {
+		postCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		_ = s.eventHub.PublishOrgTreeUpdated(postCtx, ver)
+		cancel()
 	}
 	out := make([]OrgDeptPayload, 0, len(depts))
 	for _, d := range depts {
@@ -295,12 +362,12 @@ func (s *service) UpsertDepartment(ctx context.Context, req *UpsertDepartmentReq
 
 func (s *service) GetOrgOverview(ctx context.Context) (*OrgOverviewResp, error) {
 	var resp *OrgOverviewResp
-	err := s.withSettledOrgRead(ctx, func() error {
+	err := s.withSettledOrgRead(ctx, func(readCtx context.Context) error {
 		if s.pageStore == nil {
 			return errs.ErrInternalServer.WrapMsg("organization reader unavailable")
 		}
 		var err error
-		resp, err = s.orgOverview(ctx)
+		resp, err = s.orgOverview(readCtx)
 		return err
 	})
 	if err != nil {
@@ -380,12 +447,12 @@ func (s *service) orgOverview(ctx context.Context) (*OrgOverviewResp, error) {
 func (s *service) GetOrgMemberships(ctx context.Context, _ int64) (*OrgMembershipsResp, error) {
 	var version int64
 	var rows []OrgMemberPayload
-	err := s.withSettledOrgRead(ctx, func() error {
-		depts, v, err := s.contacts.ListDepartments(ctx)
+	err := s.withSettledOrgRead(ctx, func(readCtx context.Context) error {
+		depts, v, err := s.contacts.ListDepartments(readCtx)
 		if err != nil {
 			return err
 		}
-		links, err := s.contacts.ListAllDepartmentMembers(ctx)
+		links, err := s.contacts.ListAllDepartmentMembers(readCtx)
 		if err != nil {
 			return err
 		}
@@ -421,12 +488,12 @@ func (s *service) QueryOrgUsers(ctx context.Context, req *OrgUserPageQuery) (*Or
 		return nil, errs.ErrArgs.WrapMsg("invalid user page query")
 	}
 	var resp *OrgUsersQueryResp
-	err := s.withSettledOrgRead(ctx, func() error {
+	err := s.withSettledOrgRead(ctx, func(readCtx context.Context) error {
 		if s.pageStore == nil {
 			return errs.ErrInternalServer.WrapMsg("organization reader unavailable")
 		}
 		var err error
-		resp, err = s.pageStore.QueryUsers(ctx, req)
+		resp, err = s.pageStore.QueryUsers(readCtx, req)
 		return err
 	})
 	if err != nil {
@@ -447,12 +514,12 @@ func (s *service) QueryOrgEmployeeRecords(ctx context.Context, req *OrgEmployeeR
 		req = &OrgEmployeeRecordsQuery{}
 	}
 	var resp *OrgEmployeeRecordsResp
-	err := s.withSettledOrgRead(ctx, func() error {
+	err := s.withSettledOrgRead(ctx, func(readCtx context.Context) error {
 		if s.pageStore == nil {
 			return errs.ErrInternalServer.WrapMsg("organization reader unavailable")
 		}
 		var err error
-		resp, err = s.pageStore.QueryEmployeeRecords(ctx, req)
+		resp, err = s.pageStore.QueryEmployeeRecords(readCtx, req)
 		return err
 	})
 	if err != nil {

@@ -221,62 +221,68 @@ func (s *service) GetUserProfile(ctx context.Context, req *dto.GetUserProfileReq
 	if targetID == "" {
 		return nil, errs.ErrArgs.WrapMsg("targetUserID is required")
 	}
-	users, err := s.users.FindByUserIDs(ctx, []string{targetID})
+	resp := &dto.GetUserProfileResp{}
+	err := s.withOrgReadSnapshot(ctx, func(readCtx context.Context) error {
+		users, err := s.users.FindByUserIDs(readCtx, []string{targetID})
+		if err != nil {
+			return err
+		}
+		if len(users) == 0 || users[0] == nil {
+			return errs.ErrUserIDNotFound.WrapMsg("user not found")
+		}
+		operatorID := strings.TrimSpace(req.OperatorUserID)
+		if operatorID == "" || operatorID == targetID {
+			resp.Profile = toUserProfileDTO(users[0], s.deptNameMap(readCtx))
+		}
+		if operatorID != "" && operatorID == targetID {
+			// Only the user themselves can inspect their own historical employee numbers and org removal reasons.
+			if recs, err := s.contacts.ListUserEmployeeRecords(readCtx, targetID); err == nil && len(recs) > 0 {
+				history := make([]dto.OrgEmployeeRecordDTO, 0, len(recs))
+				for _, rec := range recs {
+					history = append(history, dto.OrgEmployeeRecordDTO{
+						RecordID:      rec.RecordID,
+						OrgCode:       rec.OrgCode,
+						EmployeeNo:    rec.EmployeeNo,
+						JobTitle:      rec.JobTitle,
+						DeptNames:     append([]string(nil), rec.DeptNames...),
+						Status:        rec.Status,
+						JoinedAtMs:    rec.JoinedAt,
+						RemovedAtMs:   rec.RemovedAt,
+						RemovedReason: rec.RemovedReason,
+					})
+				}
+				resp.OrgHistory = history
+			}
+		} else if operatorID != "" && operatorID != targetID {
+			rel, err := s.contacts.GetRelation(readCtx, operatorID, targetID)
+			if err != nil && !errs.IsCode(err, errs.RecordNotFoundError) {
+				return err
+			}
+			if rel != nil {
+				relDTO := toRelationDTO(rel, nil)
+				resp.Relation = &relDTO
+			}
+			isAccepted := acceptedRelation(rel) && (rel == nil || !rel.IsBlocked)
+			if isAccepted {
+				blockedByTarget, err := s.contacts.IsBlocked(readCtx, targetID, operatorID)
+				if err != nil {
+					return err
+				}
+				isAccepted = !blockedByTarget
+			}
+			view, err := s.profileView(readCtx, operatorID)
+			if err != nil {
+				return err
+			}
+			resp.Profile, err = s.visibleProfile(readCtx, view, users[0], isAccepted, false)
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
-	}
-	if len(users) == 0 || users[0] == nil {
-		return nil, errs.ErrUserIDNotFound.WrapMsg("user not found")
-	}
-	resp := &dto.GetUserProfileResp{}
-	operatorID := strings.TrimSpace(req.OperatorUserID)
-	if operatorID == "" || operatorID == targetID {
-		resp.Profile = toUserProfileDTO(users[0], s.deptNameMap(ctx))
-	}
-	if operatorID != "" && operatorID == targetID {
-		// Only the user themselves can inspect their own historical employee numbers and org removal reasons.
-		if recs, err := s.contacts.ListUserEmployeeRecords(ctx, targetID); err == nil && len(recs) > 0 {
-			history := make([]dto.OrgEmployeeRecordDTO, 0, len(recs))
-			for _, rec := range recs {
-				history = append(history, dto.OrgEmployeeRecordDTO{
-					RecordID:      rec.RecordID,
-					OrgCode:       rec.OrgCode,
-					EmployeeNo:    rec.EmployeeNo,
-					JobTitle:      rec.JobTitle,
-					DeptNames:     append([]string(nil), rec.DeptNames...),
-					Status:        rec.Status,
-					JoinedAtMs:    rec.JoinedAt,
-					RemovedAtMs:   rec.RemovedAt,
-					RemovedReason: rec.RemovedReason,
-				})
-			}
-			resp.OrgHistory = history
-		}
-	} else if operatorID != "" && operatorID != targetID {
-		rel, err := s.contacts.GetRelation(ctx, operatorID, targetID)
-		if err != nil && !errs.IsCode(err, errs.RecordNotFoundError) {
-			return nil, err
-		}
-		if rel != nil {
-			relDTO := toRelationDTO(rel, nil)
-			resp.Relation = &relDTO
-		}
-		isAccepted := acceptedRelation(rel) && (rel == nil || !rel.IsBlocked)
-		if isAccepted {
-			blockedByTarget, err := s.contacts.IsBlocked(ctx, targetID, operatorID)
-			if err != nil {
-				return nil, err
-			}
-			isAccepted = !blockedByTarget
-		}
-		view, err := s.profileView(ctx, operatorID)
-		if err != nil {
-			return nil, err
-		}
-		resp.Profile, err = s.visibleProfile(ctx, view, users[0], isAccepted, false)
-		if err != nil {
-			return nil, err
-		}
 	}
 	return resp, nil
 }
@@ -408,6 +414,19 @@ func (s *service) SearchDirectory(ctx context.Context, req *dto.SearchDirectoryR
 	if scope != "all" && scope != "org" && scope != "contacts" && scope != "exact" {
 		return nil, errs.ErrArgs.WrapMsg("invalid directory scope")
 	}
+	var resp *dto.SearchDirectoryResp
+	err := s.withOrgReadSnapshot(ctx, func(readCtx context.Context) error {
+		var sErr error
+		resp, sErr = s.searchDirectoryInSnapshot(readCtx, req, keyword, scope)
+		return sErr
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resp, nil
+}
+
+func (s *service) searchDirectoryInSnapshot(ctx context.Context, req *dto.SearchDirectoryReq, keyword, scope string) (*dto.SearchDirectoryResp, error) {
 	view, err := s.profileView(ctx, req.OperatorUserID)
 	if err != nil {
 		return nil, err
@@ -668,6 +687,19 @@ func (s *service) GetOrgTree(ctx context.Context, req *dto.GetOrgTreeReq) (*dto.
 	if req == nil {
 		return nil, errs.ErrArgs.WrapMsg("request is nil")
 	}
+	var resp *dto.GetOrgTreeResp
+	err := s.withOrgReadSnapshot(ctx, func(readCtx context.Context) error {
+		var tErr error
+		resp, tErr = s.getOrgTreeInSnapshot(readCtx, req)
+		return tErr
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resp, nil
+}
+
+func (s *service) getOrgTreeInSnapshot(ctx context.Context, req *dto.GetOrgTreeReq) (*dto.GetOrgTreeResp, error) {
 	depts, version, err := s.contacts.ListDepartments(ctx)
 	if err != nil {
 		return nil, err
@@ -800,6 +832,19 @@ func (s *service) GetDeptMembers(ctx context.Context, req *dto.GetDeptMembersReq
 	if deptID == "" {
 		return nil, errs.ErrArgs.WrapMsg("deptID is required")
 	}
+	var resp *dto.GetDeptMembersResp
+	err := s.withOrgReadSnapshot(ctx, func(readCtx context.Context) error {
+		var dErr error
+		resp, dErr = s.getDeptMembersInSnapshot(readCtx, req, deptID)
+		return dErr
+	})
+	if err != nil {
+		return nil, err
+	}
+	return resp, nil
+}
+
+func (s *service) getDeptMembersInSnapshot(ctx context.Context, req *dto.GetDeptMembersReq, deptID string) (*dto.GetDeptMembersResp, error) {
 	view, err := s.profileView(ctx, req.OperatorUserID)
 	if err != nil {
 		return nil, err

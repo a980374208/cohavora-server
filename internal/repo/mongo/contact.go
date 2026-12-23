@@ -119,12 +119,17 @@ type orgMetaDoc struct {
 	OrgTreeMemberCounts           bool   `bson:"org_tree_member_counts,omitempty"`
 	ID                            string `bson:"_id"`
 	Version                       int64  `bson:"version"`
+	WriteEpoch                    int64  `bson:"write_epoch,omitempty"`
 	Seq                           int64  `bson:"seq,omitempty"`
 	Code                          string `bson:"code,omitempty"`
 	CrossDepartmentProfileDetails *bool  `bson:"cross_department_profile_details,omitempty"`
 	MemberVisibility              string `bson:"member_visibility,omitempty"`
 	UpdatedAt                     int64  `bson:"updated_at"`
 }
+
+var _ repo.OrgFenceDB = (*ContactMongo)(nil)
+
+const orgSnapshotBulkBatchSize = 1000
 
 // OrgDepartmentIndexes returns the required indexes for `org_department`.
 func OrgDepartmentIndexes() []mongo.IndexModel {
@@ -255,43 +260,174 @@ func deterministicDeptID(parentID, name string) string {
 	return "dept_" + hex.EncodeToString(sum[:8])
 }
 
-func (c *ContactMongo) getMetaVersion(ctx context.Context) int64 {
+// Missing metadata is valid before the first commit. A read error must
+// never authorize replay over a possibly newer committed snapshot.
+func (c *ContactMongo) getMetaDoc(ctx context.Context) (orgMetaDoc, bool, error) {
 	if c.metaColl == nil {
-		return 0
+		return orgMetaDoc{}, false, nil
 	}
 	var doc orgMetaDoc
-	if err := c.metaColl.FindOne(ctx, bson.M{"_id": orgTreeMetaDocID}).Decode(&doc); err != nil {
-		return 0
+	err := c.metaColl.FindOne(ctx, bson.M{"_id": orgTreeMetaDocID}).Decode(&doc)
+	if errors.Is(err, mongo.ErrNoDocuments) {
+		return orgMetaDoc{}, false, nil
 	}
-	return doc.Version
+	if err != nil {
+		return orgMetaDoc{}, false, errs.Wrap(err)
+	}
+	return doc, true, nil
 }
 
-// BumpOrgTreeVersion advances the authoritative organization tree version in `org_meta`.
-func (c *ContactMongo) BumpOrgTreeVersion(ctx context.Context, minVersion int64) (int64, error) {
-	now := time.Now().UnixMilli()
-	prev := c.getMetaVersion(ctx)
-	next := now
-	if minVersion > next {
-		next = minVersion
+func (c *ContactMongo) getMetaVersion(ctx context.Context) (int64, error) {
+	doc, _, err := c.getMetaDoc(ctx)
+	return doc.Version, err
+}
+
+func (c *ContactMongo) maxDeptVersion(ctx context.Context) (int64, error) {
+	if c.deptColl == nil {
+		return 0, nil
 	}
-	if prev >= next {
-		next = prev + 1
-	}
-	if c.metaColl != nil {
-		_, err := c.metaColl.UpdateOne(ctx,
-			bson.M{"_id": orgTreeMetaDocID},
-			bson.M{"$set": orgMetaDoc{
-				ID:        orgTreeMetaDocID,
-				Version:   next,
-				UpdatedAt: now,
-			}},
-			options.Update().SetUpsert(true),
-		)
+	var maxVer int64
+	for _, field := range []string{"version", "updated_at"} {
+		var doc model.OrgDepartment
+		err := c.deptColl.FindOne(
+			ctx,
+			bson.M{},
+			options.FindOne().
+				SetSort(bson.D{{Key: field, Value: -1}}).
+				SetProjection(bson.M{"version": 1, "updated_at": 1}),
+		).Decode(&doc)
+		if errors.Is(err, mongo.ErrNoDocuments) {
+			return maxVer, nil
+		}
 		if err != nil {
 			return 0, errs.Wrap(err)
 		}
+		if doc.Version > maxVer {
+			maxVer = doc.Version
+		}
+		if doc.UpdatedAt > maxVer {
+			maxVer = doc.UpdatedAt
+		}
+	}
+	return maxVer, nil
+}
+
+func (c *ContactMongo) casMetaVersion(ctx context.Context, prev orgMetaDoc, exists bool, nextVersion, updatedAt int64) (bool, error) {
+	if c.metaColl == nil {
+		return true, nil
+	}
+	if !exists {
+		_, err := c.metaColl.InsertOne(ctx, orgMetaDoc{
+			ID:         orgTreeMetaDocID,
+			Version:    nextVersion,
+			WriteEpoch: 1,
+			UpdatedAt:  updatedAt,
+		})
+		if mongo.IsDuplicateKeyError(err) {
+			return false, nil
+		}
+		return err == nil, errs.Wrap(err)
+	}
+	filter := bson.M{
+		"_id":         orgTreeMetaDocID,
+		"version":     prev.Version,
+		"write_epoch": prev.WriteEpoch,
+	}
+	if prev.WriteEpoch == 0 {
+		// Match legacy documents created before write_epoch existed.
+		filter = bson.M{
+			"_id":     orgTreeMetaDocID,
+			"version": prev.Version,
+			"$or": []bson.M{
+				{"write_epoch": bson.M{"$exists": false}},
+				{"write_epoch": int64(0)},
+			},
+		}
+	}
+	res, err := c.metaColl.UpdateOne(ctx, filter, bson.M{
+		"$set": bson.M{
+			"version":    nextVersion,
+			"updated_at": updatedAt,
+		},
+		"$inc": bson.M{
+			"write_epoch": int64(1),
+		},
+	})
+	if err != nil {
+		return false, errs.Wrap(err)
+	}
+	return res.MatchedCount == 1, nil
+}
+
+// ClaimOrgWriteFence atomically verifies expectedVersion (when checkVersion is true)
+// and advances both version and write_epoch in `org_meta` as the fencing gate for org writes.
+func (c *ContactMongo) ClaimOrgWriteFence(ctx context.Context, expectedVersion int64, checkVersion bool, minVersion int64) (int64, error) {
+	meta, exists, err := c.getMetaDoc(ctx)
+	if err != nil {
+		return 0, err
+	}
+	prev := meta.Version
+	if !checkVersion || !exists || meta.Version == 0 {
+		deptMax, dErr := c.maxDeptVersion(ctx)
+		if dErr != nil {
+			return 0, dErr
+		}
+		if deptMax > prev {
+			prev = deptMax
+		}
+	}
+	if checkVersion && expectedVersion != prev {
+		return 0, fmt.Errorf("claim org write fence: %w", repo.ErrOrgWriteSuperseded)
+	}
+	next := minVersion
+	if next <= 0 {
+		next = time.Now().UnixMilli()
+	}
+	if next <= prev {
+		next = prev + 1
+	}
+	ok, err := c.casMetaVersion(ctx, meta, exists, next, next)
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return 0, fmt.Errorf("claim org write fence: %w", repo.ErrOrgWriteSuperseded)
 	}
 	return next, nil
+}
+
+// BumpOrgTreeVersion advances the authoritative organization tree version in `org_meta` using CAS fencing.
+func (c *ContactMongo) BumpOrgTreeVersion(ctx context.Context, minVersion int64) (int64, error) {
+	inTx := mongo.SessionFromContext(ctx) != nil
+	attempts := 5
+	if inTx {
+		attempts = 1
+	}
+	for i := 0; i < attempts; i++ {
+		now := time.Now().UnixMilli()
+		meta, exists, err := c.getMetaDoc(ctx)
+		if err != nil {
+			return 0, err
+		}
+		next := now
+		if minVersion > next {
+			next = minVersion
+		}
+		if meta.Version >= next {
+			next = meta.Version + 1
+		}
+		ok, err := c.casMetaVersion(ctx, meta, exists, next, now)
+		if err != nil {
+			return 0, err
+		}
+		if ok {
+			return next, nil
+		}
+		if inTx {
+			return 0, fmt.Errorf("bump org tree version: %w", repo.ErrOrgWriteSuperseded)
+		}
+	}
+	return 0, fmt.Errorf("bump org tree version: %w", repo.ErrOrgWriteSuperseded)
 }
 
 // ListDepartments returns all organization departments sorted by parent, sort_order, and name alongside the tree version.
@@ -301,7 +437,10 @@ func (c *ContactMongo) ListDepartments(ctx context.Context) ([]*model.OrgDepartm
 	if err != nil {
 		return nil, 0, err
 	}
-	maxVersion := c.getMetaVersion(ctx)
+	maxVersion, err := c.getMetaVersion(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
 	for _, d := range depts {
 		if d.Version > maxVersion {
 			maxVersion = d.Version
@@ -477,11 +616,145 @@ func (c *ContactMongo) ListAllDepartmentMembers(ctx context.Context) ([]*model.U
 	return findMany[*model.UserDepartmentMember](ctx, c.memberColl, bson.M{}, opts)
 }
 
+func execBulkBatches(ctx context.Context, coll *mongo.Collection, models []mongo.WriteModel) error {
+	if len(models) == 0 {
+		return nil
+	}
+	opts := options.BulkWrite().SetOrdered(false)
+	for start := 0; start < len(models); start += orgSnapshotBulkBatchSize {
+		end := start + orgSnapshotBulkBatchSize
+		if end > len(models) {
+			end = len(models)
+		}
+		if _, err := coll.BulkWrite(ctx, models[start:end], opts); err != nil {
+			return errs.Wrap(err)
+		}
+	}
+	return nil
+}
+
+// ReplaceOrgSnapshotFenced applies a diff-based department and membership replacement.
+// Callers must hold the transaction fence via ClaimOrgWriteFence in the same MongoDB transaction.
+func (c *ContactMongo) ReplaceOrgSnapshotFenced(ctx context.Context, depts []*model.OrgDepartment, members []*model.UserDepartmentMember, version int64) error {
+	existingDepts, err := findMany[*model.OrgDepartment](ctx, c.deptColl, bson.M{})
+	if err != nil {
+		return err
+	}
+	existingDeptByID := make(map[string]*model.OrgDepartment, len(existingDepts))
+	for _, d := range existingDepts {
+		if d != nil {
+			existingDeptByID[d.DeptID] = d
+		}
+	}
+	keepDeptIDs := make(map[string]struct{}, len(depts))
+	deptModels := make([]mongo.WriteModel, 0)
+	for _, d := range depts {
+		if d == nil {
+			continue
+		}
+		keepDeptIDs[d.DeptID] = struct{}{}
+		prev := existingDeptByID[d.DeptID]
+		if prev != nil &&
+			prev.DeptCode == d.DeptCode &&
+			prev.ParentID == d.ParentID &&
+			prev.Name == d.Name &&
+			prev.AncestorPath == d.AncestorPath &&
+			prev.SortOrder == d.SortOrder &&
+			prev.MemberVisibility == d.MemberVisibility {
+			continue
+		}
+		cp := *d
+		cp.Version = version
+		cp.UpdatedAt = version
+		deptModels = append(deptModels, mongo.NewUpdateOneModel().
+			SetFilter(bson.M{"dept_id": cp.DeptID}).
+			SetUpdate(bson.M{"$set": &cp}).
+			SetUpsert(true))
+	}
+	for id := range existingDeptByID {
+		if _, keep := keepDeptIDs[id]; !keep {
+			deptModels = append(deptModels, mongo.NewDeleteOneModel().
+				SetFilter(bson.M{"dept_id": id}))
+		}
+	}
+	if err := execBulkBatches(ctx, c.deptColl, deptModels); err != nil {
+		return err
+	}
+
+	existingMembers, err := findMany[*model.UserDepartmentMember](ctx, c.memberColl, bson.M{})
+	if err != nil {
+		return err
+	}
+	type memberKey struct {
+		deptID string
+		userID string
+	}
+	existingMemberByKey := make(map[memberKey]*model.UserDepartmentMember, len(existingMembers))
+	for _, m := range existingMembers {
+		if m != nil {
+			existingMemberByKey[memberKey{deptID: m.DeptID, userID: m.UserID}] = m
+		}
+	}
+	seenMembers := make(map[memberKey]struct{}, len(members))
+	memberModels := make([]mongo.WriteModel, 0)
+	for _, m := range members {
+		if m == nil {
+			continue
+		}
+		key := memberKey{deptID: m.DeptID, userID: m.UserID}
+		seenMembers[key] = struct{}{}
+		prev := existingMemberByKey[key]
+		if prev != nil && prev.IsLeader == m.IsLeader && prev.SortOrder == m.SortOrder {
+			continue
+		}
+		cp := *m
+		cp.UpdatedAt = version
+		memberModels = append(memberModels, mongo.NewUpdateOneModel().
+			SetFilter(bson.M{"dept_id": cp.DeptID, "user_id": cp.UserID}).
+			SetUpdate(bson.M{"$set": &cp}).
+			SetUpsert(true))
+	}
+	for key := range existingMemberByKey {
+		if _, keep := seenMembers[key]; !keep {
+			memberModels = append(memberModels, mongo.NewDeleteOneModel().
+				SetFilter(bson.M{"dept_id": key.deptID, "user_id": key.userID}))
+		}
+	}
+	return execBulkBatches(ctx, c.memberColl, memberModels)
+}
+
 // ReplaceOrgSnapshot replaces the department tree and membership snapshot when minVersion supersedes current state.
 func (c *ContactMongo) ReplaceOrgSnapshot(ctx context.Context, depts []*model.OrgDepartment, members []*model.UserDepartmentMember, minVersion int64) (int64, error) {
-	// This version is reserved in the journal. The meta document is written last.
+	// Inside a MongoDB transaction, claim the org_tree_meta write lock first and apply a diff update.
+	if mongo.SessionFromContext(ctx) != nil {
+		meta, exists, err := c.getMetaDoc(ctx)
+		if err != nil {
+			return 0, err
+		}
+		if meta.Version >= minVersion {
+			if meta.Version == minVersion {
+				return minVersion, nil
+			}
+			return 0, fmt.Errorf("replace org snapshot: %w", repo.ErrOrgWriteSuperseded)
+		}
+		fencedVer, err := c.ClaimOrgWriteFence(ctx, meta.Version, exists, minVersion)
+		if err != nil {
+			return 0, err
+		}
+		if err := c.ReplaceOrgSnapshotFenced(ctx, depts, members, fencedVer); err != nil {
+			return 0, err
+		}
+		return fencedVer, nil
+	}
+
+	// Non-transactional legacy path (standalone WAL recovery): keep org_tree_meta written last with CAS fencing.
 	version := minVersion
-	if prev := c.getMetaVersion(ctx); prev >= version {
+	meta, exists, err := c.getMetaDoc(ctx)
+	if err != nil {
+		return 0, err
+	}
+	prev := meta.Version
+	if prev >= version {
 		if prev == version {
 			return version, nil
 		}
@@ -523,16 +796,12 @@ func (c *ContactMongo) ReplaceOrgSnapshot(ctx context.Context, depts []*model.Or
 	}
 
 	if c.metaColl != nil {
-		if _, err := c.metaColl.UpdateOne(ctx,
-			bson.M{"_id": orgTreeMetaDocID},
-			bson.M{"$set": orgMetaDoc{
-				ID:        orgTreeMetaDocID,
-				Version:   version,
-				UpdatedAt: version,
-			}},
-			options.Update().SetUpsert(true),
-		); err != nil {
-			return 0, errs.Wrap(err)
+		ok, err := c.casMetaVersion(ctx, meta, exists, version, version)
+		if err != nil {
+			return 0, err
+		}
+		if !ok {
+			return 0, fmt.Errorf("replace org snapshot: %w", repo.ErrOrgWriteSuperseded)
 		}
 	}
 	return version, nil

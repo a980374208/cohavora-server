@@ -40,6 +40,7 @@ type Service interface {
 type Dependencies struct {
 	Users    repo.UserStore
 	Contacts repo.ContactDB
+	TxRunner repo.TxRunner
 	EventHub *events.Hub
 	Logger   *zap.Logger
 }
@@ -47,6 +48,7 @@ type Dependencies struct {
 type service struct {
 	users    repo.UserStore
 	contacts repo.ContactDB
+	txRunner repo.TxRunner
 	eventHub *events.Hub
 	logger   *zap.Logger
 }
@@ -63,7 +65,18 @@ func New(deps Dependencies) (Service, error) {
 	return &service{
 		users:    deps.Users,
 		contacts: deps.Contacts,
+		txRunner: deps.TxRunner,
 		eventHub: deps.EventHub,
 		logger:   log,
 	}, nil
+}
+
+func (s *service) withOrgReadSnapshot(ctx context.Context, fn func(context.Context) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if strictTx, ok := s.txRunner.(repo.StrictTxRunner); ok && strictTx != nil {
+		return strictTx.ReadSnapshot(ctx, fn)
+	}
+	return fn(ctx)
 }

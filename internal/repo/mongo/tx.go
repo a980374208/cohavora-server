@@ -6,16 +6,43 @@ package mongo
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync/atomic"
 
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/mongo"
 	"go.mongodb.org/mongo-driver/mongo/options"
+	"go.mongodb.org/mongo-driver/mongo/readconcern"
+	"go.mongodb.org/mongo-driver/mongo/readpref"
+	"go.mongodb.org/mongo-driver/mongo/writeconcern"
 
 	"github.com/a980374208/cohavora-server/internal/pkg/errs"
 	"github.com/a980374208/cohavora-server/internal/repo"
 )
+
+// ErrTransactionsUnsupported indicates the connected MongoDB topology does not support multi-document transactions.
+var ErrTransactionsUnsupported = errors.New("mongo: multi-document transactions require a replica set or mongos")
+
+var _ repo.StrictTxRunner = (*txRunner)(nil)
+
+// RequireTransactions verifies that c connects to a MongoDB replica set or mongos supporting transactions.
+func RequireTransactions(ctx context.Context, c *Client) error {
+	if c == nil || c.Raw() == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	supported, known := probeTransactionsSupported(ctx, c.Raw())
+	if !known {
+		return fmt.Errorf("%w: failed to probe server topology via hello", ErrTransactionsUnsupported)
+	}
+	if !supported {
+		return ErrTransactionsUnsupported
+	}
+	return nil
+}
 
 const (
 	txModeUnknown int32 = iota
@@ -77,12 +104,80 @@ func (r *txRunner) Transaction(ctx context.Context, fn func(ctx context.Context)
 	defer sess.EndSession(ctx)
 
 	_, err = sess.WithTransaction(ctx, func(sessCtx mongo.SessionContext) (any, error) {
-		return nil, fn(sessCtx)
+		return nil, fn(repo.MarkInTransaction(sessCtx))
 	})
 	if err != nil {
 		if isTransactionUnsupportedErr(err) {
 			r.mode.Store(txModeUnsupported)
 			return fn(ctx)
+		}
+		return err
+	}
+	return nil
+}
+
+// TransactionStrict executes fn in a snapshot-isolated, majority-acknowledged multi-document transaction.
+// Unlike Transaction, it fails closed with ErrTransactionsUnsupported on standalone MongoDB servers.
+func (r *txRunner) TransactionStrict(ctx context.Context, fn func(ctx context.Context) error) error {
+	txOpts := options.Transaction().
+		SetReadConcern(readconcern.Snapshot()).
+		SetWriteConcern(writeconcern.Majority()).
+		SetReadPreference(readpref.Primary())
+	return r.runStrictTx(ctx, fn, txOpts)
+}
+
+// ReadSnapshot executes fn in a read-only snapshot transaction with readConcern "snapshot".
+// Unlike Transaction, it fails closed with ErrTransactionsUnsupported on standalone MongoDB servers.
+func (r *txRunner) ReadSnapshot(ctx context.Context, fn func(ctx context.Context) error) error {
+	txOpts := options.Transaction().
+		SetReadConcern(readconcern.Snapshot()).
+		SetReadPreference(readpref.Primary())
+	return r.runStrictTx(ctx, fn, txOpts)
+}
+
+func (r *txRunner) runStrictTx(ctx context.Context, fn func(ctx context.Context) error, txOpts *options.TransactionOptions) error {
+	if fn == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if r == nil || r.client == nil {
+		return fn(ctx)
+	}
+	if mongo.SessionFromContext(ctx) != nil {
+		return fn(repo.MarkInTransaction(ctx))
+	}
+	if r.mode.Load() == txModeUnsupported {
+		return ErrTransactionsUnsupported
+	}
+	if r.mode.Load() == txModeUnknown {
+		if supported, ok := probeTransactionsSupported(ctx, r.client); ok {
+			if !supported {
+				r.mode.Store(txModeUnsupported)
+				return ErrTransactionsUnsupported
+			}
+			r.mode.Store(txModeSupported)
+		}
+	}
+
+	sess, err := r.client.StartSession()
+	if err != nil {
+		if isTransactionUnsupportedErr(err) {
+			r.mode.Store(txModeUnsupported)
+			return fmt.Errorf("%w: %w", ErrTransactionsUnsupported, err)
+		}
+		return errs.Wrap(err)
+	}
+	defer sess.EndSession(ctx)
+
+	_, err = sess.WithTransaction(ctx, func(sessCtx mongo.SessionContext) (any, error) {
+		return nil, fn(repo.MarkInTransaction(sessCtx))
+	}, txOpts)
+	if err != nil {
+		if isTransactionUnsupportedErr(err) {
+			r.mode.Store(txModeUnsupported)
+			return fmt.Errorf("%w: %w", ErrTransactionsUnsupported, err)
 		}
 		return err
 	}

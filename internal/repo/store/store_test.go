@@ -896,3 +896,44 @@ func TestSessionStoreAndMapRevokeReasonErr(t *testing.T) {
 	}
 	_ = slices.Equal([]string{}, []string{})
 }
+
+func TestUserStoreTransactionCacheIsolation(t *testing.T) {
+	rdb, hook := newFakeRedisClient()
+	defer rdb.Close()
+	cache := redisrepo.NewUserCache(rdb)
+	db := &fakeUserDB{users: make(map[string]*model.User)}
+	db.users["u1"] = &model.User{UserID: "u1", Account: "alice", Nickname: "DB Alice", AuthEpoch: 1, Status: model.UserStatusActive}
+	us := NewUserStore(db, cache, nil, nil)
+
+	// Warm Redis with stale cached user record.
+	_ = cache.SetUser(context.Background(), &model.User{UserID: "u1", Account: "alice", Nickname: "Cached Stale", AuthEpoch: 1, Status: model.UserStatusActive})
+
+	txCtx := repo.MarkInTransaction(context.Background())
+
+	// Reads inside tx bypass stale Redis cache and return authoritative DB state.
+	got, err := us.GetByAccount(txCtx, "alice")
+	if err != nil || got.Nickname != "DB Alice" {
+		t.Fatalf("GetByAccount in tx = (%+v, %v), want DB Alice", got, err)
+	}
+	list, err := us.FindByUserIDs(txCtx, []string{"u1"})
+	if err != nil || len(list) != 1 || list[0].Nickname != "DB Alice" {
+		t.Fatalf("FindByUserIDs in tx = (%+v, %v), want DB Alice", list, err)
+	}
+
+	// Writes inside tx do NOT delete/mutate Redis cache prematurely.
+	if err := us.UpdateProfile(txCtx, "u1", "alice", map[string]any{"nickname": "DB Updated"}); err != nil {
+		t.Fatalf("UpdateProfile in tx failed: %v", err)
+	}
+	hook.mu.Lock()
+	cachedAfterTxWrite := len(hook.data)
+	hook.mu.Unlock()
+	if cachedAfterTxWrite == 0 {
+		t.Fatal("expected Redis cache untouched while transaction is uncommitted")
+	}
+
+	// Deferred post-commit invalidation clears cached entries cleanly.
+	us.(repo.UserCacheInvalidator).InvalidateUsers(context.Background(), []string{"u1"}, []string{"alice"})
+	if cached, err := cache.GetUserByAccount(context.Background(), "alice"); err == nil && cached != nil {
+		t.Fatalf("expected cache cleared after InvalidateUsers, got %+v", cached)
+	}
+}

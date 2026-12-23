@@ -371,9 +371,117 @@ func (s *service) applyOrgChanges(
 	if s.contacts == nil {
 		return 0, false, 0, nil, errs.ErrInternalServer.WrapMsg("contact storage unavailable")
 	}
-	err = s.withOrgWriteLock(ctx, func() error {
+	strictTx := s.strictTxRunner()
+	if strictTx != nil {
+		var (
+			dirtyIDs   []string
+			dirtyAccts []string
+			replayed   bool
+		)
+		err = s.withOrgWriteLock(ctx, func(lockCtx context.Context) error {
+			requestKey, kErr := orgRequestKey(req, compact)
+			if kErr != nil {
+				return kErr
+			}
+			recovered, recVer, rErr := s.resumeOrgWrite(lockCtx)
+			if rErr != nil {
+				return rErr
+			}
+			if recovered != nil && recovered.RequestKey == requestKey {
+				appliedVersion = recVer
+				updatedUsersCount = recovered.updatedUsers()
+				remap = recovered.Remap
+				replayed = true
+				return nil
+			}
+			if recovered != nil {
+				postCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				_ = s.publishOrgTreeUpdated(postCtx, recVer)
+				cancel()
+			}
+			return strictTx.TransactionStrict(lockCtx, func(txCtx context.Context) error {
+				appliedVersion = 0
+				updatedUsersCount = 0
+				remap = nil
+				dirtyIDs = nil
+				dirtyAccts = nil
+
+				plan, prevVersion, pErr := s.prepareOrgWritePlan(txCtx, requestKey, operatorUserID, operatorAccount, req, compact)
+				if pErr != nil {
+					return pErr
+				}
+				fenceDB, hasFence := s.contacts.(repo.OrgFenceDB)
+				if hasFence {
+					fencedVer, fErr := fenceDB.ClaimOrgWriteFence(txCtx, prevVersion, req.ExpectedVersion != nil, plan.Version)
+					if fErr != nil {
+						return fErr
+					}
+					plan.Version = fencedVer
+					for _, d := range plan.Departments {
+						if d != nil {
+							d.Version = fencedVer
+							d.UpdatedAt = fencedVer
+						}
+					}
+				}
+				for _, w := range plan.Users {
+					if uErr := s.applyOrgUser(txCtx, w); uErr != nil {
+						return fmt.Errorf("apply organization user write: %w", uErr)
+					}
+					if w.Tokens != nil {
+						dirtyIDs = append(dirtyIDs, w.UserID)
+						dirtyAccts = append(dirtyAccts, w.Account)
+					}
+				}
+				if sErr := s.saveOrgSettings(txCtx, ApplyOrgSnapshotReq{
+					MemberVisibility:              plan.Visibility,
+					CrossDepartmentProfileDetails: plan.WorkDetails,
+					OrgTreeMemberCounts:           plan.TreeCounts,
+				}); sErr != nil {
+					return sErr
+				}
+				if plan.Replace {
+					if hasFence {
+						if rErr := fenceDB.ReplaceOrgSnapshotFenced(txCtx, plan.Departments, plan.Members, plan.Version); rErr != nil {
+							return rErr
+						}
+					} else {
+						v, rErr := s.contacts.ReplaceOrgSnapshot(txCtx, plan.Departments, plan.Members, plan.Version)
+						if rErr != nil {
+							return rErr
+						}
+						plan.Version = v
+					}
+				} else if !hasFence {
+					v, bErr := s.contacts.BumpOrgTreeVersion(txCtx, plan.Version)
+					if bErr != nil {
+						return bErr
+					}
+					plan.Version = v
+				}
+				appliedVersion = plan.Version
+				updatedUsersCount = plan.updatedUsers()
+				remap = plan.Remap
+				return nil
+			})
+		})
+		if err != nil {
+			return 0, false, 0, nil, err
+		}
+		postCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if !replayed && len(dirtyIDs) > 0 {
+			if inv, ok := s.users.(repo.UserCacheInvalidator); ok {
+				inv.InvalidateUsers(postCtx, dirtyIDs, dirtyAccts)
+			}
+		}
+		notified = s.publishOrgTreeUpdated(postCtx, appliedVersion)
+		return appliedVersion, notified, updatedUsersCount, remap, nil
+	}
+
+	err = s.withOrgWriteLock(ctx, func(lockCtx context.Context) error {
 		var innerErr error
-		appliedVersion, notified, updatedUsersCount, remap, innerErr = s.applyOrgChangesLocked(ctx, operatorUserID, operatorAccount, req, compact)
+		appliedVersion, notified, updatedUsersCount, remap, innerErr = s.applyOrgChangesLocked(lockCtx, operatorUserID, operatorAccount, req, compact)
 		return innerErr
 	})
 	return appliedVersion, notified, updatedUsersCount, remap, err
@@ -402,16 +510,31 @@ func (s *service) applyOrgChangesLocked(
 		_ = s.publishOrgTreeUpdated(ctx, version)
 	}
 
-	prevDepts, prevVersion, err := s.contacts.ListDepartments(ctx)
+	plan, _, err := s.prepareOrgWritePlan(ctx, requestKey, operatorUserID, operatorAccount, req, compact)
 	if err != nil {
 		return 0, false, 0, nil, err
 	}
+	return s.commitOrgWrite(ctx, plan)
+}
+
+func (s *service) prepareOrgWritePlan(
+	ctx context.Context,
+	requestKey string,
+	operatorUserID string,
+	operatorAccount string,
+	req ApplyOrgSnapshotReq,
+	compact bool,
+) (*OrgWritePlan, int64, error) {
+	prevDepts, prevVersion, err := s.contacts.ListDepartments(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
 	if req.ExpectedVersion != nil {
 		if *req.ExpectedVersion != prevVersion {
-			return 0, false, 0, nil, repo.ErrOrgWriteSuperseded
+			return nil, 0, repo.ErrOrgWriteSuperseded
 		}
 	} else if compact {
-		return 0, false, 0, nil, errs.ErrArgs.WrapMsg("expectedVersion is required")
+		return nil, 0, errs.ErrArgs.WrapMsg("expectedVersion is required")
 	}
 
 	newVersion := max(prevVersion+1, time.Now().UnixMilli())
@@ -425,29 +548,29 @@ func (s *service) applyOrgChangesLocked(
 	if plan.Visibility != nil {
 		visibility := strings.TrimSpace(*plan.Visibility)
 		if visibility != model.OrgMemberVisibilityAll && visibility != model.OrgMemberVisibilityOwnDept {
-			return 0, false, 0, nil, errs.ErrArgs.WrapMsg("memberVisibility must be 'all' or 'own_dept'")
+			return nil, 0, errs.ErrArgs.WrapMsg("memberVisibility must be 'all' or 'own_dept'")
 		}
 	}
 	if compact && req.Departments == nil && req.Members == nil && len(req.UserUpdates) == 0 {
 		if req.MemberVisibility == nil && req.CrossDepartmentProfileDetails == nil && req.OrgTreeMemberCounts == nil {
-			return 0, false, 0, nil, errs.ErrArgs.WrapMsg("an organization change is required")
+			return nil, 0, errs.ErrArgs.WrapMsg("an organization change is required")
 		}
-		return s.commitOrgWrite(ctx, plan)
+		return plan, prevVersion, nil
 	}
 	if compact && (req.Departments == nil || req.Members == nil) {
-		return 0, false, 0, nil, errs.ErrArgs.WrapMsg("departments and members are both required for tree changes")
+		return nil, 0, errs.ErrArgs.WrapMsg("departments and members are both required for tree changes")
 	}
 
 	depts, members, remap, err := NormalizeOrgSnapshotInput(req.Departments, req.Members, newVersion)
 	if err != nil {
-		return 0, false, 0, nil, err
+		return nil, 0, err
 	}
 
 	// Load previous departments and members BEFORE replacement to accurately detect org join/leave transitions
 	// and preserve immutable department codes.
 	prevMembers, err := s.contacts.ListAllDepartmentMembers(ctx)
 	if err != nil {
-		return 0, false, 0, nil, err
+		return nil, 0, err
 	}
 	prevDeptCodeByID := make(map[string]string, len(prevDepts))
 	prevDeptNameByID := make(map[string]string, len(prevDepts))
@@ -467,7 +590,7 @@ func (s *service) applyOrgChangesLocked(
 	if len(depts) > 0 || len(prevDepts) > 0 {
 		code, err := s.contacts.EnsureOrgCode(ctx)
 		if err != nil {
-			return 0, false, 0, nil, err
+			return nil, 0, err
 		}
 		orgCode = code
 	}
@@ -477,7 +600,7 @@ func (s *service) applyOrgChangesLocked(
 		} else {
 			code, err := s.contacts.AllocateDeptCode(ctx)
 			if err != nil {
-				return 0, false, 0, nil, err
+				return nil, 0, err
 			}
 			d.DeptCode = code
 		}
@@ -507,7 +630,7 @@ func (s *service) applyOrgChangesLocked(
 		}
 	}
 	if err != nil {
-		return 0, false, 0, nil, err
+		return nil, 0, err
 	}
 	userByID := make(map[string]*model.User, len(users))
 	for _, u := range users {
@@ -517,7 +640,7 @@ func (s *service) applyOrgChangesLocked(
 	}
 	for uid := range requiredUsers {
 		if u := userByID[uid]; u == nil || u.Status == model.UserStatusDisabled {
-			return 0, false, 0, nil, errs.ErrArgs.WrapMsg(fmt.Sprintf("user %q does not exist or is disabled", uid))
+			return nil, 0, errs.ErrArgs.WrapMsg(fmt.Sprintf("user %q does not exist or is disabled", uid))
 		}
 	}
 
@@ -583,7 +706,7 @@ func (s *service) applyOrgChangesLocked(
 		if nowInOrg && (!wasInOrg || strings.TrimSpace(u.EmployeeNo) == "") {
 			empNo, err := s.contacts.AllocateEmployeeNo(ctx)
 			if err != nil {
-				return 0, false, 0, nil, err
+				return nil, 0, err
 			}
 			u.EmployeeNo, write.EmployeeNo = empNo, empNo
 			write.Create = &model.OrgEmployeeRecord{
@@ -624,7 +747,7 @@ func (s *service) applyOrgChangesLocked(
 			}
 			records, err := s.contacts.ListUserEmployeeRecords(ctx, u.UserID)
 			if err != nil {
-				return 0, false, 0, nil, err
+				return nil, 0, err
 			}
 			found := false
 			for _, old := range records {
@@ -641,7 +764,7 @@ func (s *service) applyOrgChangesLocked(
 				if record.EmployeeNo == "" {
 					employeeNo, err := s.contacts.AllocateEmployeeNo(ctx)
 					if err != nil {
-						return 0, false, 0, nil, err
+						return nil, 0, err
 					}
 					record.EmployeeNo, u.EmployeeNo, write.EmployeeNo = employeeNo, employeeNo, employeeNo
 				}
@@ -665,7 +788,7 @@ func (s *service) applyOrgChangesLocked(
 			delete(remap, id)
 		}
 	}
-	return s.commitOrgWrite(ctx, plan)
+	return plan, prevVersion, nil
 }
 
 func (s *service) commitOrgWrite(ctx context.Context, plan *OrgWritePlan) (int64, bool, int, map[string]string, error) {
@@ -697,16 +820,61 @@ func (s *service) resumeOrgWrite(ctx context.Context) (*OrgWritePlan, int64, err
 	if err != nil || p == nil {
 		return nil, 0, err
 	}
-	version, err := s.applyOrgWrite(ctx, p)
-	if errors.Is(err, repo.ErrOrgWriteSuperseded) {
+	var (
+		version    int64
+		superseded bool
+		dirtyIDs   []string
+		dirtyAccts []string
+	)
+	if strictTx := s.strictTxRunner(); strictTx != nil {
+		err = strictTx.TransactionStrict(ctx, func(txCtx context.Context) error {
+			version = 0
+			superseded = false
+			dirtyIDs = nil
+			dirtyAccts = nil
+			v, aErr := s.applyOrgWrite(txCtx, p)
+			if errors.Is(aErr, repo.ErrOrgWriteSuperseded) {
+				// Return nil so deleting the superseded pending WAL entry commits cleanly.
+				superseded = true
+				return nil
+			}
+			if aErr != nil {
+				return aErr
+			}
+			version = v
+			for _, w := range p.Users {
+				if w.Tokens != nil {
+					dirtyIDs = append(dirtyIDs, w.UserID)
+					dirtyAccts = append(dirtyAccts, w.Account)
+				}
+			}
+			return nil
+		})
+	} else {
+		version, err = s.applyOrgWrite(ctx, p)
+		if errors.Is(err, repo.ErrOrgWriteSuperseded) {
+			superseded = true
+			err = nil
+		}
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	if superseded {
 		logger.FromContext(ctx, s.logger).Warn("discarded superseded pending org write",
-			zap.Error(err),
 			zap.String("requestKey", p.RequestKey),
 			zap.Int64("planVersion", p.Version),
 		)
 		return nil, 0, nil
 	}
-	return p, version, err
+	if len(dirtyIDs) > 0 {
+		if inv, ok := s.users.(repo.UserCacheInvalidator); ok {
+			postCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			inv.InvalidateUsers(postCtx, dirtyIDs, dirtyAccts)
+			cancel()
+		}
+	}
+	return p, version, nil
 }
 
 func (s *service) finishPendingOrgWrite(ctx context.Context) error {
@@ -717,7 +885,26 @@ func (s *service) finishPendingOrgWrite(ctx context.Context) error {
 	return err
 }
 
-func (s *service) withSettledOrgRead(ctx context.Context, fn func() error) error {
+func (s *service) withSettledOrgRead(ctx context.Context, fn func(context.Context) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if strictTx := s.strictTxRunner(); strictTx != nil {
+		if s.journal != nil {
+			pending, err := s.journal.Pending(ctx)
+			if err != nil {
+				return err
+			}
+			if pending != nil {
+				if err := s.withOrgWriteLock(ctx, func(lockCtx context.Context) error {
+					return s.finishPendingOrgWrite(lockCtx)
+				}); err != nil {
+					return err
+				}
+			}
+		}
+		return strictTx.ReadSnapshot(ctx, fn)
+	}
 	s.orgMu.RLock()
 	if s.journal != nil {
 		pending, err := s.journal.Pending(ctx)
@@ -727,8 +914,8 @@ func (s *service) withSettledOrgRead(ctx context.Context, fn func() error) error
 		}
 		if pending != nil {
 			s.orgMu.RUnlock()
-			if err := s.withOrgWriteLock(ctx, func() error {
-				return s.finishPendingOrgWrite(ctx)
+			if err := s.withOrgWriteLock(ctx, func(lockCtx context.Context) error {
+				return s.finishPendingOrgWrite(lockCtx)
 			}); err != nil {
 				return err
 			}
@@ -736,22 +923,13 @@ func (s *service) withSettledOrgRead(ctx context.Context, fn func() error) error
 		}
 	}
 	defer s.orgMu.RUnlock()
-	return fn()
+	return fn(ctx)
 }
 
 func (s *service) applyOrgWrite(ctx context.Context, p *OrgWritePlan) (int64, error) {
 	_, currentVersion, err := s.contacts.ListDepartments(ctx)
 	if err != nil {
 		return 0, err
-	}
-	if currentVersion == p.Version {
-		// All preceding writes already committed before journal Finish failed.
-		if s.journal != nil {
-			if err := s.journal.Finish(ctx, p.RequestKey); err != nil {
-				return 0, err
-			}
-		}
-		return currentVersion, nil
 	}
 	if currentVersion > p.Version {
 		if s.journal != nil {
@@ -761,22 +939,27 @@ func (s *service) applyOrgWrite(ctx context.Context, p *OrgWritePlan) (int64, er
 		}
 		return 0, repo.ErrOrgWriteSuperseded
 	}
-	for _, w := range p.Users {
-		if err := s.applyOrgUser(ctx, w); err != nil {
-			return 0, fmt.Errorf("apply organization user write: %w", err)
+	// Department rows can already carry the planned version while membership
+	// replacement is incomplete. At equality the preceding user/settings
+	// writes are done, but only ReplaceOrgSnapshot can verify the commit marker.
+	if currentVersion < p.Version {
+		for _, w := range p.Users {
+			if err := s.applyOrgUser(ctx, w); err != nil {
+				return 0, fmt.Errorf("apply organization user write: %w", err)
+			}
+		}
+		if err := s.saveOrgSettings(ctx, ApplyOrgSnapshotReq{
+			MemberVisibility:              p.Visibility,
+			CrossDepartmentProfileDetails: p.WorkDetails,
+			OrgTreeMemberCounts:           p.TreeCounts,
+		}); err != nil {
+			return 0, err
 		}
 	}
-	if err := s.saveOrgSettings(ctx, ApplyOrgSnapshotReq{
-		MemberVisibility:              p.Visibility,
-		CrossDepartmentProfileDetails: p.WorkDetails,
-		OrgTreeMemberCounts:           p.TreeCounts,
-	}); err != nil {
-		return 0, err
-	}
-	var version int64
+	version := currentVersion
 	if p.Replace {
 		version, err = s.contacts.ReplaceOrgSnapshot(ctx, p.Departments, p.Members, p.Version)
-	} else {
+	} else if currentVersion < p.Version {
 		_, version, err = s.contacts.ListDepartments(ctx)
 		if err == nil && version < p.Version {
 			version, err = s.contacts.BumpOrgTreeVersion(ctx, p.Version)

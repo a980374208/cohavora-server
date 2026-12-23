@@ -11,6 +11,7 @@ import (
 
 	"github.com/a980374208/cohavora-server/internal/dto"
 	"github.com/a980374208/cohavora-server/internal/pkg/errs"
+	"github.com/a980374208/cohavora-server/internal/repo"
 	"github.com/a980374208/cohavora-server/internal/repo/model"
 )
 
@@ -1152,5 +1153,69 @@ func TestReverseBlockAndBatchBlockQueriesEliminateNPlusOne(t *testing.T) {
 	}
 	if proj["friend_blk_me"] == nil || proj["friend_blk_me"].Signature != "" || proj["friend_blk_me"].Account != "" {
 		t.Fatalf("ProjectPublicUsersInfo leaked reverse-blocked friend fields: %+v", proj["friend_blk_me"])
+	}
+}
+
+type recordingSnapshotTxRunner struct {
+	snapshotCalls int
+}
+
+func (r *recordingSnapshotTxRunner) Transaction(ctx context.Context, fn func(context.Context) error) error {
+	return fn(repo.MarkInTransaction(ctx))
+}
+func (r *recordingSnapshotTxRunner) TransactionStrict(ctx context.Context, fn func(context.Context) error) error {
+	return fn(repo.MarkInTransaction(ctx))
+}
+func (r *recordingSnapshotTxRunner) ReadSnapshot(ctx context.Context, fn func(context.Context) error) error {
+	r.snapshotCalls++
+	return fn(repo.MarkInTransaction(ctx))
+}
+
+type txCheckContactDB struct {
+	*stubContactDB
+	sawOutsideTx bool
+}
+
+func (t *txCheckContactDB) ListDepartments(ctx context.Context) ([]*model.OrgDepartment, int64, error) {
+	if !repo.IsInTransaction(ctx) {
+		t.sawOutsideTx = true
+	}
+	return t.stubContactDB.ListDepartments(ctx)
+}
+
+func TestContactOrgReadsUseSnapshotTransaction(t *testing.T) {
+	ctx := context.Background()
+	tx := &recordingSnapshotTxRunner{}
+	baseDB := &stubContactDB{
+		depts:   []*model.OrgDepartment{{DeptID: "d1", Name: "Eng", AncestorPath: "/", Version: 2}},
+		members: []*model.UserDepartmentMember{{DeptID: "d1", UserID: "u1"}},
+		version: 2,
+	}
+	db := &txCheckContactDB{stubContactDB: baseDB}
+	users := &stubUserStore{users: map[string]*model.User{
+		"u1": {UserID: "u1", Account: "u1", Nickname: "User 1", Status: model.UserStatusActive, PrimaryDeptIDs: []string{"d1"}},
+	}}
+	svc, err := New(Dependencies{Users: users, Contacts: db, TxRunner: tx})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := svc.GetOrgTree(ctx, &dto.GetOrgTreeReq{OperatorUserID: "u1"}); err != nil {
+		t.Fatalf("GetOrgTree failed: %v", err)
+	}
+	if _, err := svc.GetDeptMembers(ctx, &dto.GetDeptMembersReq{OperatorUserID: "u1", DeptID: "d1"}); err != nil {
+		t.Fatalf("GetDeptMembers failed: %v", err)
+	}
+	if _, err := svc.SearchDirectory(ctx, &dto.SearchDirectoryReq{OperatorUserID: "u1", Scope: "org", Keyword: "User"}); err != nil {
+		t.Fatalf("SearchDirectory failed: %v", err)
+	}
+	if _, err := svc.GetUserProfile(ctx, &dto.GetUserProfileReq{OperatorUserID: "u1", TargetUserID: "u1"}); err != nil {
+		t.Fatalf("GetUserProfile failed: %v", err)
+	}
+	if tx.snapshotCalls != 4 {
+		t.Fatalf("expected 4 ReadSnapshot calls across org read methods, got %d", tx.snapshotCalls)
+	}
+	if db.sawOutsideTx {
+		t.Fatal("expected all ListDepartments calls inside ReadSnapshot transaction context")
 	}
 }

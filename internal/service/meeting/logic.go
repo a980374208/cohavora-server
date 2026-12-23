@@ -739,17 +739,18 @@ func (s *Service) GetMeetingToken(ctx context.Context, req *dto.GetMeetingTokenR
 			return nil, err
 		}
 	}
-	inRoom, pErr := isParticipantInRoom(ctx, s.rtc, meetingID, userID)
-	if pErr != nil {
-		return nil, pErr
-	}
-
 	var (
 		metaData *dto.MeetingMetadata
 		token    string
 		liveURL  string
 	)
+	// Even an in-room refresh can establish a new session binding. Serialize
+	// the membership check and token issuance with join and leave.
 	issueToken := func(runCtx context.Context) error {
+		inRoom, pErr := isParticipantInRoom(runCtx, s.rtc, meetingID, userID)
+		if pErr != nil {
+			return pErr
+		}
 		var prevBoundSID string
 		boundChanged := false
 		if isDirectCallMeeting(info) {
@@ -784,17 +785,17 @@ func (s *Service) GetMeetingToken(ctx context.Context, req *dto.GetMeetingTokenR
 			prevBoundSID = boundSID
 			ctxSID := strings.TrimSpace(reqctx.FromContext(runCtx).SessionID)
 			privileged := isCreatorHostOrCoHost(metaData, info, userID)
-			curInRoom := inRoom
-			if !curInRoom {
-				var rErr error
-				curInRoom, rErr = isParticipantInRoom(runCtx, s.rtc, meetingID, userID)
-				if rErr != nil {
-					return rErr
+			// A previously issued token can connect to LiveKit independently
+			// of the join lock while we are reading metadata and the binding.
+			if !inRoom {
+				inRoom, pErr = isParticipantInRoom(runCtx, s.rtc, meetingID, userID)
+				if pErr != nil {
+					return pErr
 				}
 			}
 
 			if boundSID != "" && ctxSID != "" && ctxSID != boundSID {
-				if !privileged || curInRoom {
+				if !privileged || inRoom {
 					return errs.ErrMeetingAuthCheck.WrapMsg("meeting participant is bound to another session")
 				}
 			}
@@ -802,9 +803,9 @@ func (s *Service) GetMeetingToken(ctx context.Context, req *dto.GetMeetingTokenR
 			authorized := false
 			if boundSID != "" && (ctxSID == "" || ctxSID == boundSID) {
 				authorized = true
-			} else if boundSID == "" && curInRoom {
+			} else if boundSID == "" && inRoom {
 				authorized = true
-			} else if privileged && !curInRoom {
+			} else if privileged && !inRoom {
 				authorized = true
 			}
 			if !authorized {
@@ -844,16 +845,8 @@ func (s *Service) GetMeetingToken(ctx context.Context, req *dto.GetMeetingTokenR
 		return nil
 	}
 
-	if inRoom {
-		if err := issueToken(ctx); err != nil {
-			return nil, err
-		}
-	} else {
-		if err := s.withUserJoinLocks(ctx, []string{userID}, func(lockCtx context.Context) error {
-			return issueToken(lockCtx)
-		}); err != nil {
-			return nil, err
-		}
+	if err := s.withUserJoinLocks(ctx, []string{userID}, issueToken); err != nil {
+		return nil, err
 	}
 
 	return &dto.GetMeetingTokenResp{
@@ -1403,41 +1396,46 @@ func (s *Service) LeaveMeeting(ctx context.Context, req *dto.LeaveMeetingReq) (*
 		return nil, errs.ErrArgs.WrapMsg("userID is required")
 	}
 
-	if s.meetings != nil {
-		info, mErr := s.meetings.TakeWithError(ctx, meetingID)
-		if mErr != nil && !isNotFoundError(mErr) {
-			return nil, mErr
-		}
-		if isDirectCallMeeting(info) {
-			if !isDirectCallParticipant(info, userID) {
-				return nil, errs.ErrMeetingAuthCheck.WrapMsg("not authorized to leave direct call")
+	// Keep the binding check and user-scoped LiveKit eviction in the same
+	// critical section so a new join cannot be removed by an older leave.
+	err = s.withUserJoinLocks(ctx, []string{userID}, func(ctx context.Context) error {
+		if s.meetings != nil {
+			info, mErr := s.meetings.TakeWithError(ctx, meetingID)
+			if mErr != nil && !isNotFoundError(mErr) {
+				return mErr
 			}
-			if err := s.requireMatchingDirectCallSession(ctx, meetingID, userID); err != nil {
-				return nil, err
+			if isDirectCallMeeting(info) && !isDirectCallParticipant(info, userID) {
+				return errs.ErrMeetingAuthCheck.WrapMsg("not authorized to leave direct call")
 			}
 		}
-	}
-
-	boundSID, _ := s.getParticipantSession(ctx, meetingID, userID)
-	ctxSID := strings.TrimSpace(reqctx.FromContext(ctx).SessionID)
-	s.clearPendingAcceptedCall(ctx, userID, ctxSID, meetingID)
-	if boundSID != "" && boundSID != ctxSID {
-		s.clearPendingAcceptedCall(ctx, userID, boundSID, meetingID)
-	}
-	s.clearParticipantSession(ctx, meetingID, userID)
-	if s.invites != nil {
-		_ = s.invites.CancelPendingMeetingInvite(ctx, meetingID, userID)
-	}
-	s.clearUserInMeetingAndMarkIdle(ctx, userID, meetingID)
-
-	if s.admission != nil {
-		if err := s.admission.EvictParticipantSession(ctx, meetingID, userID); err != nil && !isNotFoundError(err) {
-			return nil, err
+		boundSID, err := s.getParticipantSession(ctx, meetingID, userID)
+		if err != nil {
+			return errs.WrapMsg(err, "verify meeting session binding failed")
 		}
-	} else if s.rtc != nil {
-		if err := s.rtc.RemoveParticipant(ctx, meetingID, userID); err != nil && !isNotFoundError(err) {
-			return nil, err
+		ctxSID := strings.TrimSpace(reqctx.FromContext(ctx).SessionID)
+		if boundSID != "" && boundSID != ctxSID {
+			return errs.ErrMeetingAuthCheck.WrapMsg("meeting participant is bound to another session")
 		}
+		s.clearPendingAcceptedCall(ctx, userID, ctxSID, meetingID)
+		s.clearParticipantSession(ctx, meetingID, userID)
+		if s.invites != nil {
+			_ = s.invites.CancelPendingMeetingInvite(ctx, meetingID, userID)
+		}
+		s.clearUserInMeetingAndMarkIdle(ctx, userID, meetingID)
+
+		if s.admission != nil {
+			if err := s.admission.EvictParticipantSession(ctx, meetingID, userID); err != nil && !isNotFoundError(err) {
+				return err
+			}
+		} else if s.rtc != nil {
+			if err := s.rtc.RemoveParticipant(ctx, meetingID, userID); err != nil && !isNotFoundError(err) {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	return &dto.LeaveMeetingResp{}, nil
 }

@@ -15,9 +15,48 @@ import (
 // ErrOrgWriteSuperseded indicates an optimistic version conflict or superseded organization write.
 var ErrOrgWriteSuperseded = errors.New("organization write was superseded")
 
+type txContextKey struct{}
+
+// MarkInTransaction returns a derived context indicating execution inside an active database transaction.
+func MarkInTransaction(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, txContextKey{}, true)
+}
+
+// IsInTransaction reports whether ctx executes inside an active database transaction.
+func IsInTransaction(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(txContextKey{}).(bool)
+	return v
+}
+
 // TxRunner executes database operations inside an atomic transaction when supported by the backend.
 type TxRunner interface {
 	Transaction(ctx context.Context, fn func(ctx context.Context) error) error
+}
+
+// StrictTxRunner executes atomic multi-document transactions and consistent snapshot reads.
+// MongoDB-backed implementations fail closed instead of downgrading on standalone servers.
+type StrictTxRunner interface {
+	TransactionStrict(ctx context.Context, fn func(ctx context.Context) error) error
+	ReadSnapshot(ctx context.Context, fn func(ctx context.Context) error) error
+}
+
+// OrgFenceDB provides database-level CAS fencing and diff-based snapshot replacement
+// on the organization tree collections inside an active transaction.
+type OrgFenceDB interface {
+	ClaimOrgWriteFence(ctx context.Context, expectedVersion int64, checkVersion bool, minVersion int64) (int64, error)
+	ReplaceOrgSnapshotFenced(ctx context.Context, depts []*model.OrgDepartment, members []*model.UserDepartmentMember, version int64) error
+}
+
+// UserCacheInvalidator applies deferred Redis cache invalidation and epoch sync after a transaction commits.
+type UserCacheInvalidator interface {
+	InvalidateUsers(ctx context.Context, userIDs, accounts []string)
+	SyncUserEpochAfterTx(ctx context.Context, userID, account string, epoch int64)
 }
 
 // UserDB defines direct MongoDB persistence operations on the `user` and `user_meta` collections.

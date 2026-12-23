@@ -5,6 +5,7 @@ package redis
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -29,8 +30,9 @@ type fakeLockEntry struct {
 
 type fakeLockRedis struct {
 	goredis.UniversalClient
-	mu      sync.Mutex
-	entries map[string]fakeLockEntry
+	mu           sync.Mutex
+	entries      map[string]fakeLockEntry
+	failRenewErr error
 }
 
 func newFakeLockRedis() *fakeLockRedis {
@@ -105,6 +107,9 @@ func (f *fakeLockRedis) Eval(_ context.Context, script string, keys []string, ar
 		return goredis.NewCmdResult(int64(0), nil)
 	}
 	if strings.Contains(script, "PEXPIRE") && len(args) >= 2 {
+		if f.failRenewErr != nil {
+			return goredis.NewCmdResult(nil, f.failRenewErr)
+		}
 		ms, _ := strconv.ParseInt(fmt.Sprint(args[1]), 10, 64)
 		ttl := time.Duration(ms) * time.Millisecond
 		cur.expiresAt = time.Now().Add(ttl)
@@ -207,5 +212,50 @@ func TestTryAcquireLeaseLockCooldownAndImmediateErrorRelease(t *testing.T) {
 	rdb.mu.Unlock()
 	if !exists || entry.lastTTL != 25*time.Second {
 		t.Fatalf("expected cooldown lease TTL 25s, got exists=%v lastTTL=%v", exists, entry.lastTTL)
+	}
+}
+
+func TestAcquireDistributedLockContextLeaseLossAndExpiry(t *testing.T) {
+	// 1. Cancelling the lock-wait context after acquisition must NOT cancel leaseCtx.
+	rdb := newFakeLockRedis()
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), time.Second)
+	leaseCtx, release, err := AcquireDistributedLockContext(waitCtx, rdb, OrgWriteLockKey(), 150*time.Millisecond, 10*time.Millisecond)
+	if err != nil {
+		t.Fatalf("AcquireDistributedLockContext failed: %v", err)
+	}
+	waitCancel()
+	if leaseCtx.Err() != nil {
+		t.Fatalf("cancelling lock-wait ctx must not cancel acquired leaseCtx, got %v", leaseCtx.Err())
+	}
+
+	// 2. Stealing the lock causes the next renewal (res == 0) to cancel leaseCtx with ErrLockLeaseLost.
+	rdb.mu.Lock()
+	rdb.entries[OrgWriteLockKey()] = fakeLockEntry{val: "other-owner", expiresAt: time.Now().Add(time.Second)}
+	rdb.mu.Unlock()
+	select {
+	case <-leaseCtx.Done():
+		if !errors.Is(context.Cause(leaseCtx), ErrLockLeaseLost) {
+			t.Fatalf("expected ErrLockLeaseLost cause, got %v", context.Cause(leaseCtx))
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("expected leaseCtx cancelled when renewal returns 0")
+	}
+	release()
+
+	// 3. Persistent renewal errors cancel leaseCtx once the local lease deadline expires.
+	rdb2 := newFakeLockRedis()
+	rdb2.failRenewErr = errors.New("redis unreachable")
+	leaseCtx2, release2, err := AcquireDistributedLockContext(context.Background(), rdb2, OrgWriteLockKey(), 120*time.Millisecond, 10*time.Millisecond)
+	if err != nil {
+		t.Fatalf("AcquireDistributedLockContext failed: %v", err)
+	}
+	defer release2()
+	select {
+	case <-leaseCtx2.Done():
+		if !errors.Is(context.Cause(leaseCtx2), ErrLockLeaseLost) {
+			t.Fatalf("expected ErrLockLeaseLost cause on renew timeout, got %v", context.Cause(leaseCtx2))
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("expected leaseCtx cancelled after persistent renew errors past TTL")
 	}
 }

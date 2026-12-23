@@ -19,9 +19,11 @@ import (
 	"go.mongodb.org/mongo-driver/bson"
 	"go.mongodb.org/mongo-driver/bson/primitive"
 	"go.mongodb.org/mongo-driver/mongo"
+	"go.mongodb.org/mongo-driver/mongo/integration/mtest"
 
 	"github.com/a980374208/cohavora-server/internal/config"
 	"github.com/a980374208/cohavora-server/internal/pkg/errs"
+	"github.com/a980374208/cohavora-server/internal/repo"
 	"github.com/a980374208/cohavora-server/internal/repo/model"
 )
 
@@ -423,4 +425,168 @@ func TestMongoIntegration(t *testing.T) {
 	if _, err := reader.GetOrgOverview(ctx); err != nil {
 		t.Fatalf("GetOrgOverview failed: %v", err)
 	}
+}
+
+func TestStrictTxRunnerAndOrgFenceCASWithMockMongo(t *testing.T) {
+	mt := mtest.New(t, mtest.NewOptions().ClientType(mtest.Mock))
+
+	mt.Run("standalone_fails_closed_without_downgrade", func(mt *mtest.T) {
+		client := &Client{client: mt.Client, database: mt.DB}
+		mt.AddMockResponses(mtest.CreateSuccessResponse(
+			bson.E{Key: "isWritablePrimary", Value: true},
+			bson.E{Key: "maxWireVersion", Value: int32(17)},
+		))
+		if err := RequireTransactions(context.Background(), client); !errors.Is(err, ErrTransactionsUnsupported) {
+			t.Fatalf("RequireTransactions standalone = %v, want ErrTransactionsUnsupported", err)
+		}
+
+		runner := NewTxRunner(client).(interface {
+			TransactionStrict(context.Context, func(context.Context) error) error
+			ReadSnapshot(context.Context, func(context.Context) error) error
+		})
+		mt.AddMockResponses(mtest.CreateSuccessResponse(
+			bson.E{Key: "isWritablePrimary", Value: true},
+			bson.E{Key: "maxWireVersion", Value: int32(17)},
+		))
+		called := false
+		err := runner.TransactionStrict(context.Background(), func(context.Context) error {
+			called = true
+			return nil
+		})
+		if called || !errors.Is(err, ErrTransactionsUnsupported) {
+			t.Fatalf("TransactionStrict standalone = (called=%v, err=%v), want (false, ErrTransactionsUnsupported)", called, err)
+		}
+		err = runner.ReadSnapshot(context.Background(), func(context.Context) error {
+			called = true
+			return nil
+		})
+		if called || !errors.Is(err, ErrTransactionsUnsupported) {
+			t.Fatalf("ReadSnapshot standalone = (called=%v, err=%v), want (false, ErrTransactionsUnsupported)", called, err)
+		}
+	})
+
+	mt.Run("replica_set_probe_succeeds", func(mt *mtest.T) {
+		client := &Client{client: mt.Client, database: mt.DB}
+		mt.AddMockResponses(mtest.CreateSuccessResponse(
+			bson.E{Key: "isWritablePrimary", Value: true},
+			bson.E{Key: "setName", Value: "rs0"},
+		))
+		if err := RequireTransactions(context.Background(), client); err != nil {
+			t.Fatalf("RequireTransactions RS = %v, want nil", err)
+		}
+	})
+
+	mt.Run("claim_org_write_fence_cas_and_supersede", func(mt *mtest.T) {
+		cm := newContactCollections(mt.DB)
+		ctx := context.Background()
+
+		// 1. Version mismatch returns ErrOrgWriteSuperseded.
+		mt.AddMockResponses(mtest.CreateCursorResponse(0, "test.org_meta", mtest.FirstBatch, bson.D{
+			{Key: "_id", Value: orgTreeMetaDocID},
+			{Key: "version", Value: int64(11)},
+			{Key: "write_epoch", Value: int64(4)},
+		}))
+		if _, err := cm.ClaimOrgWriteFence(ctx, 10, true, 12); !errors.Is(err, repo.ErrOrgWriteSuperseded) {
+			t.Fatalf("expected ErrOrgWriteSuperseded on stale version, got %v", err)
+		}
+
+		// 2. MatchedCount == 0 on CAS update returns ErrOrgWriteSuperseded.
+		mt.AddMockResponses(
+			mtest.CreateCursorResponse(0, "test.org_meta", mtest.FirstBatch, bson.D{
+				{Key: "_id", Value: orgTreeMetaDocID},
+				{Key: "version", Value: int64(10)},
+				{Key: "write_epoch", Value: int64(3)},
+			}),
+			mtest.CreateSuccessResponse(bson.E{Key: "n", Value: int32(0)}, bson.E{Key: "nModified", Value: int32(0)}),
+		)
+		if _, err := cm.ClaimOrgWriteFence(ctx, 10, true, 12); !errors.Is(err, repo.ErrOrgWriteSuperseded) {
+			t.Fatalf("expected ErrOrgWriteSuperseded on CAS miss, got %v", err)
+		}
+
+		// 3. Matching version/epoch advances version and write_epoch.
+		mt.AddMockResponses(
+			mtest.CreateCursorResponse(0, "test.org_meta", mtest.FirstBatch, bson.D{
+				{Key: "_id", Value: orgTreeMetaDocID},
+				{Key: "version", Value: int64(10)},
+				{Key: "write_epoch", Value: int64(3)},
+			}),
+			mtest.CreateSuccessResponse(bson.E{Key: "n", Value: int32(1)}, bson.E{Key: "nModified", Value: int32(1)}),
+		)
+		ver, err := cm.ClaimOrgWriteFence(ctx, 10, true, 12)
+		if err != nil || ver != 12 {
+			t.Fatalf("ClaimOrgWriteFence = (%d, %v), want (12, nil)", ver, err)
+		}
+		updateEvt := mt.GetStartedEvent()
+		// Pop FindOne -> inspect UpdateOne.
+		for updateEvt != nil && updateEvt.CommandName != "update" {
+			updateEvt = mt.GetStartedEvent()
+		}
+		if updateEvt == nil {
+			t.Fatal("expected update command for ClaimOrgWriteFence")
+		}
+		rawCmd := updateEvt.Command.String()
+		if !strings.Contains(rawCmd, "write_epoch") || !strings.Contains(rawCmd, "$inc") {
+			t.Fatalf("expected write_epoch CAS and $inc in update command, got %s", rawCmd)
+		}
+	})
+
+	mt.Run("replace_org_snapshot_fenced_diffs_only_changes", func(mt *mtest.T) {
+		cm := newContactCollections(mt.DB)
+		ctx := context.Background()
+
+		// Identical departments and members -> zero BulkWrite commands issued.
+		mt.AddMockResponses(
+			mtest.CreateCursorResponse(0, "test.org_department", mtest.FirstBatch, bson.D{
+				{Key: "dept_id", Value: "d1"},
+				{Key: "dept_code", Value: "D00001"},
+				{Key: "name", Value: "Eng"},
+				{Key: "ancestor_path", Value: "/"},
+			}),
+			mtest.CreateCursorResponse(0, "test.user_department_member", mtest.FirstBatch, bson.D{
+				{Key: "dept_id", Value: "d1"},
+				{Key: "user_id", Value: "u1"},
+				{Key: "is_leader", Value: true},
+				{Key: "sort_order", Value: int32(0)},
+			}),
+		)
+		err := cm.ReplaceOrgSnapshotFenced(ctx,
+			[]*model.OrgDepartment{{DeptID: "d1", DeptCode: "D00001", Name: "Eng", AncestorPath: "/"}},
+			[]*model.UserDepartmentMember{{DeptID: "d1", UserID: "u1", IsLeader: true, SortOrder: 0}},
+			20,
+		)
+		if err != nil {
+			t.Fatalf("ReplaceOrgSnapshotFenced unchanged failed: %v", err)
+		}
+		for evt := mt.GetStartedEvent(); evt != nil; evt = mt.GetStartedEvent() {
+			if evt.CommandName == "update" || evt.CommandName == "delete" || evt.CommandName == "insert" {
+				t.Fatalf("expected zero write commands for unchanged snapshot, got %s", evt.CommandName)
+			}
+		}
+
+		// Member change (u1 removed, u2 added) -> emits 1 update and 1 delete on memberColl, 0 writes on deptColl.
+		mt.AddMockResponses(
+			mtest.CreateCursorResponse(0, "test.org_department", mtest.FirstBatch, bson.D{
+				{Key: "dept_id", Value: "d1"},
+				{Key: "dept_code", Value: "D00001"},
+				{Key: "name", Value: "Eng"},
+				{Key: "ancestor_path", Value: "/"},
+			}),
+			mtest.CreateCursorResponse(0, "test.user_department_member", mtest.FirstBatch, bson.D{
+				{Key: "dept_id", Value: "d1"},
+				{Key: "user_id", Value: "u1"},
+				{Key: "is_leader", Value: true},
+				{Key: "sort_order", Value: int32(0)},
+			}),
+			mtest.CreateSuccessResponse(bson.E{Key: "n", Value: int32(1)}, bson.E{Key: "nModified", Value: int32(1)}),
+			mtest.CreateSuccessResponse(bson.E{Key: "n", Value: int32(1)}),
+		)
+		err = cm.ReplaceOrgSnapshotFenced(ctx,
+			[]*model.OrgDepartment{{DeptID: "d1", DeptCode: "D00001", Name: "Eng", AncestorPath: "/"}},
+			[]*model.UserDepartmentMember{{DeptID: "d1", UserID: "u2", IsLeader: false, SortOrder: 1}},
+			21,
+		)
+		if err != nil {
+			t.Fatalf("ReplaceOrgSnapshotFenced diff failed: %v", err)
+		}
+	})
 }

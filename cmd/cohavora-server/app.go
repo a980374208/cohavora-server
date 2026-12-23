@@ -208,6 +208,10 @@ func BuildRuntimeWithDeps(
 	orgJournalStore := deps.OrgJournal
 
 	if mongoReady && mongoClient != nil {
+		if err := mongorepo.RequireTransactions(ctx, mongoClient); err != nil {
+			cleanupInfra()
+			return nil, fmt.Errorf("app: mongodb replica set required for organization consistency (for single-node deployment run rs.initiate()): %w", err)
+		}
 		db := mongoClient.Database()
 		if txRunner == nil {
 			txRunner = mongorepo.NewTxRunner(mongoClient)
@@ -347,6 +351,7 @@ func BuildRuntimeWithDeps(
 		svc, err := contactsvc.New(contactsvc.Dependencies{
 			Users:    userStore,
 			Contacts: contactDB,
+			TxRunner: txRunner,
 			EventHub: eventHub,
 			Logger:   log,
 		})
@@ -459,6 +464,12 @@ func BuildRuntimeWithDeps(
 		// Recover any interrupted standalone WAL org write before serving requests.
 		recovered, version, recErr := orgSvc.ResumeOrgWrite(ctx)
 		if recErr != nil {
+			// A busy writer without a pending plan need not block startup.
+			// Never expose a partial snapshot when replay is still required.
+			if pending, checkErr := orgJournalStore.Pending(ctx); checkErr != nil || pending != nil {
+				cleanupInfra()
+				return nil, fmt.Errorf("app: recover pending organization write: %w", recErr)
+			}
 			log.Warn("startup org WAL recovery returned error", zap.Error(recErr))
 		} else if recovered {
 			log.Info("recovered pending org WAL write at startup", zap.Int64("treeVersion", version))
@@ -478,6 +489,7 @@ func BuildRuntimeWithDeps(
 		Users:         userStore,
 		Contacts:      contactDB,
 		OrgWrite:      orgSvc,
+		TxRunner:      txRunner,
 		Auth:          authSvc,
 		Redis:         redisRaw,
 		AdminJWT:      adminJWT,

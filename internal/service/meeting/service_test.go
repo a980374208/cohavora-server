@@ -2396,6 +2396,60 @@ func TestJoinMeetingAndGetMeetingTokenFlows(t *testing.T) {
 	}
 }
 
+func TestTokenRefreshRechecksHostConnection(t *testing.T) {
+	svc, meetings, _, rtc, rdb, _, _ := newTestMeetingEnv(t)
+	ctx := context.Background()
+	const mid = "000000803"
+	if err := meetings.Create(ctx, []*model.MeetingInfo{{MeetingID: mid, CreatorUserID: "host", Status: model.MeetingStatusInProgress}}); err != nil {
+		t.Fatal(err)
+	}
+	key := rediskeys.MeetingParticipantSessionKey(mid, "host")
+	_ = rdb.Set(ctx, key, "current", time.Hour)
+	meta := &dto.MeetingMetadata{Detail: &dto.MeetingInfoSetting{Info: &dto.MeetingInfo{
+		SystemGenerated: &dto.SystemGeneratedMeetingInfo{MeetingID: mid, CreatorUserID: "host"},
+		CreatorDefinedMeeting: &dto.CreatorDefinedMeetingInfo{HostUserID: "host"},
+	}}}
+	rtc.seedRoom(mid, meta)
+	rtc.onGetParticipants = func(roomID string) {
+		// The original ticket connects after the first participant snapshot.
+		rtc.onGetParticipants = nil
+		rtc.seedRoom(roomID, meta, "host")
+	}
+	_, err := svc.GetMeetingToken(ctxWithUserAndSession("host", "other"), &dto.GetMeetingTokenReq{MeetingID: mid, UserID: "host"})
+	if !errs.IsCode(err, errs.MeetingAuthCheckError) || rdb.Get(ctx, key).Val() != "current" || rtc.getParticipantsCalls < 2 {
+		t.Fatalf("expected late connection to preserve current host session, got %v", err)
+	}
+}
+
+func TestLateLeavePreservesNewSession(t *testing.T) {
+	svc, meetings, _, rtc, rdb, inv, _ := newTestMeetingEnv(t)
+	ctx := context.Background()
+	const mid = "000000802"
+	if err := meetings.Create(ctx, []*model.MeetingInfo{{MeetingID: mid, CreatorUserID: "host", Status: model.MeetingStatusInProgress}}); err != nil {
+		t.Fatal(err)
+	}
+	rtc.seedRoom(mid, nil, "member")
+	key := rediskeys.MeetingParticipantSessionKey(mid, "member")
+	_ = rdb.Set(ctx, key, "old", time.Hour)
+	_ = rdb.Set(ctx, "om:presence:meeting:member", mid, time.Hour)
+	// A competing join finishes just before Leave obtains the user lock.
+	rdb.setNXFn = func(k string) {
+		if k == events.UserJoinLockKey("member") {
+			rdb.kv[key] = "new"
+		}
+	}
+	for _, sid := range []string{"old", ""} {
+		_, err := svc.LeaveMeeting(ctxWithUserAndSession("member", sid), &dto.LeaveMeetingReq{MeetingID: mid, UserID: "member"})
+		if !errs.IsCode(err, errs.MeetingAuthCheckError) {
+			t.Fatalf("unexpected leave result for session %q: %v", sid, err)
+		}
+		if rdb.Get(ctx, key).Val() != "new" || rdb.Get(ctx, "om:presence:meeting:member").Val() != mid ||
+			len(inv.canceledInvites) != 0 || len(rtc.removedUsers) != 0 {
+			t.Fatal("late leave changed the current participant")
+		}
+	}
+}
+
 func TestLeaveModifyNicknameRemoveAndHostTransfer(t *testing.T) {
 	svc, meetings, _, rtc, rdb, inv, _ := newTestMeetingEnv(t)
 	ctx := context.Background()

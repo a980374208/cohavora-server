@@ -1179,6 +1179,36 @@ func TestGetOrgSnapshotCursorScanAndConcurrentInsertResilience(t *testing.T) {
 	}
 }
 
+// Simulate a lock left behind by a crashed process until lease expiry.
+type recoveringOrgRedis struct {
+	*stubOrgRedis
+	attempts int
+}
+
+func (r *recoveringOrgRedis) SetNX(ctx context.Context, key string, value any, ttl time.Duration) *goredis.BoolCmd {
+	r.attempts++
+	if r.attempts == 1 {
+		if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) <= ttl {
+			return goredis.NewBoolResult(false, fmt.Errorf("recovery cannot outwait previous lease"))
+		}
+		return goredis.NewBoolResult(false, nil)
+	}
+	return r.stubOrgRedis.SetNX(ctx, key, value, ttl)
+}
+
+func TestOrgStartupOutwaitsCrashedWriter(t *testing.T) {
+	rdb := &recoveringOrgRedis{stubOrgRedis: &stubOrgRedis{}}
+	journal := &testOrgJournal{p: &OrgWritePlan{RequestKey: "pending", Version: 2, Replace: true}}
+	svc, err := New(Dependencies{Contacts: &stubContactDB{version: 1}, Redis: rdb, Journal: journal})
+	if err != nil {
+		t.Fatal(err)
+	}
+	applied, version, err := svc.ResumeOrgWrite(context.Background())
+	if err != nil || !applied || version != 2 || journal.p != nil || rdb.attempts != 2 {
+		t.Fatalf("startup recovery applied=%v version=%d attempts=%d err=%v", applied, version, rdb.attempts, err)
+	}
+}
+
 func TestCrossInstanceOrgWriteDistributedLockSerialization(t *testing.T) {
 	ctx := context.Background()
 	sharedRedis := &stubOrgRedis{}
@@ -1256,5 +1286,201 @@ func TestCrossInstanceOrgWriteDistributedLockSerialization(t *testing.T) {
 	sharedRedis.mu.Unlock()
 	if stillLocked {
 		t.Fatalf("expected om:org:write_lock released after concurrent writes completed")
+	}
+}
+
+type fakeStrictTxRunner struct {
+	mu            sync.Mutex
+	writeAttempts int
+	failFirst     error
+	onRollback    func()
+	snapshotCalls int
+}
+
+func (f *fakeStrictTxRunner) Transaction(ctx context.Context, fn func(context.Context) error) error {
+	return fn(repo.MarkInTransaction(ctx))
+}
+
+func (f *fakeStrictTxRunner) TransactionStrict(ctx context.Context, fn func(context.Context) error) error {
+	for {
+		f.mu.Lock()
+		f.writeAttempts++
+		attempt := f.writeAttempts
+		retryErr := f.failFirst
+		rollback := f.onRollback
+		if attempt == 1 && retryErr != nil {
+			f.failFirst = nil
+		}
+		f.mu.Unlock()
+		err := fn(repo.MarkInTransaction(ctx))
+		if attempt == 1 && retryErr != nil && err == nil {
+			if rollback != nil {
+				rollback()
+			}
+			continue
+		}
+		return err
+	}
+}
+
+func (f *fakeStrictTxRunner) ReadSnapshot(ctx context.Context, fn func(context.Context) error) error {
+	f.mu.Lock()
+	f.snapshotCalls++
+	f.mu.Unlock()
+	return fn(repo.MarkInTransaction(ctx))
+}
+
+type fencedStubContactDB struct {
+	*stubContactDB
+	fenceCalls      int
+	fencedReplCalls int
+	rejectFence     bool
+}
+
+func (c *fencedStubContactDB) ClaimOrgWriteFence(ctx context.Context, expectedVersion int64, checkVersion bool, minVersion int64) (int64, error) {
+	if !repo.IsInTransaction(ctx) {
+		return 0, fmt.Errorf("ClaimOrgWriteFence called outside transaction")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.fenceCalls++
+	if c.rejectFence || (checkVersion && expectedVersion != c.version) {
+		return 0, repo.ErrOrgWriteSuperseded
+	}
+	next := max(c.version+1, minVersion)
+	c.version = next
+	return next, nil
+}
+
+func (c *fencedStubContactDB) ReplaceOrgSnapshotFenced(ctx context.Context, depts []*model.OrgDepartment, members []*model.UserDepartmentMember, version int64) error {
+	if !repo.IsInTransaction(ctx) {
+		return fmt.Errorf("ReplaceOrgSnapshotFenced called outside transaction")
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.fencedReplCalls++
+	c.depts = depts
+	c.members = members
+	c.version = version
+	return nil
+}
+
+type invalidatingStubUserStore struct {
+	*stubUserStore
+	invalidateCalls int
+	lastIDs         []string
+}
+
+func (u *invalidatingStubUserStore) InvalidateUsers(_ context.Context, ids, _ []string) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.invalidateCalls++
+	u.lastIDs = append([]string(nil), ids...)
+}
+
+func (u *invalidatingStubUserStore) SyncUserEpochAfterTx(context.Context, string, string, int64) {}
+
+func TestOrgStrictTransactionFencingRetryAndSnapshotReads(t *testing.T) {
+	ctx := context.Background()
+	tx := &fakeStrictTxRunner{failFirst: errors.New("simulated write conflict retry")}
+	rdb := &stubOrgRedis{}
+	journal := &testOrgJournal{}
+	users := &invalidatingStubUserStore{
+		stubUserStore: &stubUserStore{
+			users: map[string]*model.User{
+				"u1": {UserID: "u1", Account: "alice", Nickname: "Alice", Status: model.UserStatusActive},
+			},
+		},
+	}
+	contacts := &fencedStubContactDB{stubContactDB: &stubContactDB{version: 5}}
+	tx.onRollback = func() {
+		contacts.mu.Lock()
+		contacts.version = 5
+		contacts.depts = nil
+		contacts.members = nil
+		contacts.mu.Unlock()
+	}
+	pageStore := &fakeOrgPageStore{contacts: contacts.stubContactDB, users: users.stubUserStore}
+	svc, err := New(Dependencies{
+		Users:     users,
+		Contacts:  contacts,
+		Redis:     rdb,
+		EventHub:  events.NewHub(rdb),
+		TxRunner:  tx,
+		PageStore: pageStore,
+		Journal:   journal,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. CommitOrgChanges retries cleanly, skips journal, fences via ClaimOrgWriteFence,
+	// uses ReplaceOrgSnapshotFenced, invalidates cache & publishes event exactly once post-commit.
+	ver5 := int64(5)
+	resp, err := svc.CommitOrgChanges(ctx, "u1", "alice", &CommitOrgChangesReq{
+		ExpectedVersion: &ver5,
+		Departments:     []OrgDeptPayload{{DeptID: "d1", Name: "Eng"}},
+		Members:         []OrgMemberPayload{{DeptID: "d1", UserID: "u1", IsLeader: true}},
+	})
+	if err != nil {
+		t.Fatalf("CommitOrgChanges strict tx failed: %v", err)
+	}
+	if journal.p != nil {
+		t.Fatal("expected strict tx path to bypass standalone WAL journal")
+	}
+	if tx.writeAttempts != 2 || contacts.fenceCalls != 2 || contacts.fencedReplCalls != 2 {
+		t.Fatalf("expected 1 retry (2 attempts), got tx=%d fence=%d fencedRepl=%d",
+			tx.writeAttempts, contacts.fenceCalls, contacts.fencedReplCalls)
+	}
+	if len(rdb.published) != 1 || users.invalidateCalls != 1 || resp.TreeVersion <= 5 {
+		t.Fatalf("expected single post-commit publish and cache invalidation, got pub=%d inv=%d ver=%d",
+			len(rdb.published), users.invalidateCalls, resp.TreeVersion)
+	}
+
+	// 2. Stale fenced writer returns ErrOrgWriteSuperseded with zero publish and zero cache invalidation.
+	contacts.rejectFence = true
+	curVer := resp.TreeVersion
+	_, err = svc.CommitOrgChanges(ctx, "u1", "alice", &CommitOrgChangesReq{
+		ExpectedVersion: &curVer,
+		Departments:     []OrgDeptPayload{{DeptID: "d1", Name: "Stale"}},
+		Members:         []OrgMemberPayload{{DeptID: "d1", UserID: "u1", IsLeader: true}},
+	})
+	if !errors.Is(err, repo.ErrOrgWriteSuperseded) {
+		t.Fatalf("expected ErrOrgWriteSuperseded from fence rejection, got %v", err)
+	}
+	if len(rdb.published) != 1 || users.invalidateCalls != 1 {
+		t.Fatalf("fenced writer must not publish or invalidate cache, got pub=%d inv=%d",
+			len(rdb.published), users.invalidateCalls)
+	}
+	contacts.rejectFence = false
+
+	// 3. UpsertDepartment runs inside TransactionStrict + ClaimOrgWriteFence.
+	prevFence := contacts.fenceCalls
+	if _, err := svc.UpsertDepartment(ctx, &UpsertDepartmentReq{Path: "Eng/Platform"}); err != nil {
+		t.Fatalf("UpsertDepartment strict tx failed: %v", err)
+	}
+	if contacts.fenceCalls != prevFence+1 || len(rdb.published) != 2 {
+		t.Fatalf("expected UpsertDepartment fenced tx + publish, got fenceDelta=%d pub=%d",
+			contacts.fenceCalls-prevFence, len(rdb.published))
+	}
+
+	// 4. All org read entry points execute inside ReadSnapshot.
+	if _, err := svc.GetOrgSnapshot(ctx); err != nil {
+		t.Fatalf("GetOrgSnapshot failed: %v", err)
+	}
+	if _, err := svc.GetOrgOverview(ctx); err != nil {
+		t.Fatalf("GetOrgOverview failed: %v", err)
+	}
+	if _, err := svc.GetOrgMemberships(ctx, 1); err != nil {
+		t.Fatalf("GetOrgMemberships failed: %v", err)
+	}
+	if _, err := svc.QueryOrgUsers(ctx, &OrgUserPageQuery{Page: 1}); err != nil {
+		t.Fatalf("QueryOrgUsers failed: %v", err)
+	}
+	if _, err := svc.QueryOrgEmployeeRecords(ctx, &OrgEmployeeRecordsQuery{Page: 1}); err != nil {
+		t.Fatalf("QueryOrgEmployeeRecords failed: %v", err)
+	}
+	if tx.snapshotCalls != 5 {
+		t.Fatalf("expected 5 ReadSnapshot calls across org readers, got %d", tx.snapshotCalls)
 	}
 }
