@@ -1531,6 +1531,14 @@ func (s *wiringRedis) serveConn(conn net.Conn) {
 				}
 			}
 			_, _ = w.WriteString(fmt.Sprintf(":%d\r\n", cnt))
+		case "EXISTS":
+			cnt := 0
+			for _, k := range args[1:] {
+				if _, ok := s.kv[k]; ok {
+					cnt++
+				}
+			}
+			_, _ = w.WriteString(fmt.Sprintf(":%d\r\n", cnt))
 		case "INCR":
 			var n int64
 			if len(args) >= 2 {

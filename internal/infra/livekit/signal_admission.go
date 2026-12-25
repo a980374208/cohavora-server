@@ -245,9 +245,49 @@ func (c *Client) GetInvitedJoinTokenWithGrant(ctx context.Context, roomID, ident
 	return c.getJoinToken(ctx, roomID, identity, metadata, grant, &admissionVer)
 }
 
+// IsBlockedAdmissionVersion reports whether an admission snapshot represents a host-kicked block.
+func IsBlockedAdmissionVersion(version string) bool {
+	return strings.HasPrefix(strings.TrimSpace(version), blockedAdmission)
+}
+
 // InvitationAdmissionVersion snapshots the current admission state for (roomID, identity)
 // without clearing any blocked state.
 func (c *Client) InvitationAdmissionVersion(ctx context.Context, roomID, identity string) (string, error) {
+	return c.InvitationAdmissionVersionForRole(ctx, roomID, identity, true)
+}
+
+// InvitationAdmissionVersionForRole snapshots the admission state for (roomID, identity).
+// When allowUnblock is false, a host-kicked participant ("blocked:*") is rejected rather than
+// snapshotting the blocked token so non-host attendees cannot bypass a kick block via invite.
+func (c *Client) InvitationAdmissionVersionForRole(ctx context.Context, roomID, identity string, allowUnblock bool) (string, error) {
+	if c == nil || c.admission == nil {
+		return "", nil
+	}
+	if !allowUnblock {
+		key := admissionKey(roomID, identity)
+		unlock, err := c.admission.lock(ctx, key)
+		if err != nil {
+			return "", err
+		}
+		val, getErr := c.admission.redis.Get(ctx, key).Result()
+		if getErr != nil && !errors.Is(getErr, goredis.Nil) {
+			unlock()
+			return "", getErr
+		}
+		if strings.HasPrefix(val, blockedAdmission) {
+			unlock()
+			return "", errs.ErrCallPermissionDenied.WrapMsg("only host or co-host can re-invite a removed participant")
+		}
+		if val == "" {
+			val = uuid.NewString()
+			if setErr := c.admission.redis.Set(ctx, key, val, admissionTTL).Err(); setErr != nil {
+				unlock()
+				return "", setErr
+			}
+		}
+		unlock()
+		return val, nil
+	}
 	return c.admissionGeneration(ctx, roomID, identity, nil, true)
 }
 

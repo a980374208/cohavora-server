@@ -259,10 +259,13 @@ func (s *service) revokeAllUserSessionsAndNotify(
 	account string,
 	reason string,
 	bumpEpoch bool,
-) int {
+) (int, error) {
 	if s.users != nil && bumpEpoch {
 		epoch, err := s.users.IncrementAuthEpoch(ctx, userID, account)
-		if err == nil && s.sessions != nil {
+		if err != nil {
+			return 0, err
+		}
+		if s.sessions != nil {
 			status := model.UserStatusActive
 			if reason == model.RevokeReasonAccountDisabled {
 				status = model.UserStatusDisabled
@@ -273,13 +276,15 @@ func (s *service) revokeAllUserSessionsAndNotify(
 
 	kicked := 0
 	if s.sessions != nil {
-		revoked, err := s.sessions.RevokeAllByUserID(ctx, userID, reason, time.Now().UnixMilli(), time.Now(), s.tombstoneTTL())
-		if err == nil {
-			kicked = len(revoked)
-			for _, r := range revoked {
-				if r != nil && r.PrevRefreshTokenHash != "" {
-					_ = s.sessions.DeleteRefreshGrace(ctx, r.PrevRefreshTokenHash)
-				}
+		now := time.Now()
+		revoked, err := s.sessions.RevokeAllByUserID(ctx, userID, reason, now.UnixMilli(), now, s.tombstoneTTL())
+		if err != nil {
+			return 0, err
+		}
+		kicked = len(revoked)
+		for _, r := range revoked {
+			if r != nil && r.PrevRefreshTokenHash != "" {
+				_ = s.sessions.DeleteRefreshGrace(ctx, r.PrevRefreshTokenHash)
 			}
 		}
 	}
@@ -297,7 +302,7 @@ func (s *service) revokeAllUserSessionsAndNotify(
 			s.cleanMeetingTargets(bgCtx, userID, kickOffReasonLogout, dto.KickOffLogout, nil, nil)
 		})
 	}
-	return kicked
+	return kicked, nil
 }
 
 func (s *service) LoginWithSession(ctx context.Context, req *dto.LoginWithSessionReq) (*dto.LoginWithSessionResp, error) {
@@ -849,11 +854,13 @@ func (s *service) LogoutSession(ctx context.Context, req *dto.LogoutSessionReq) 
 		return nil, err
 	}
 	if sess != nil && sess.UserID == targetUserID && sess.Status == model.SessionStatusActive {
-		_ = s.revokeSessionSliceAndNotify(
+		if err := s.revokeSessionSliceAndNotify(
 			ctx, targetUserID, []*model.UserSession{sess},
 			model.RevokeReasonLogout, "",
 			kickOffReasonLogout, dto.KickOffLogout,
-		)
+		); err != nil {
+			return nil, err
+		}
 		s.publishDevicesChanged(ctx, targetUserID, "logout", sess.Platform, sess.DeviceName)
 	}
 	return &dto.LogoutSessionResp{Revoked: true}, nil
@@ -909,11 +916,13 @@ func (s *service) RevokeSession(ctx context.Context, req *dto.RevokeSessionReq) 
 		reason = model.RevokeReasonTokenRevoked
 	}
 	if sess.Status == model.SessionStatusActive {
-		_ = s.revokeSessionSliceAndNotify(
+		if err := s.revokeSessionSliceAndNotify(
 			ctx, sess.UserID, []*model.UserSession{sess},
 			reason, "",
 			kickOffReasonLogout, dto.KickOffLogout,
-		)
+		); err != nil {
+			return nil, err
+		}
 		s.publishDevicesChanged(ctx, sess.UserID, "revoked", sess.Platform, sess.DeviceName)
 	}
 	return &dto.RevokeSessionResp{Revoked: true}, nil
@@ -932,7 +941,10 @@ func (s *service) RevokeAllUserSessions(ctx context.Context, req *dto.RevokeAllU
 	if users, err := s.users.FindByUserIDs(ctx, []string{uid}); err == nil && len(users) > 0 && users[0] != nil {
 		account = users[0].Account
 	}
-	kicked := s.revokeAllUserSessionsAndNotify(ctx, uid, account, reason, req.BumpEpoch)
+	kicked, err := s.revokeAllUserSessionsAndNotify(ctx, uid, account, reason, req.BumpEpoch)
+	if err != nil {
+		return nil, err
+	}
 	return &dto.RevokeAllUserSessionsResp{KickedSessions: kicked}, nil
 }
 
@@ -957,7 +969,10 @@ func (s *service) SetUserAccountStatus(ctx context.Context, req *dto.SetUserAcco
 	}
 	kicked := 0
 	if req.Status == model.UserStatusDisabled {
-		kicked = s.revokeAllUserSessionsAndNotify(ctx, uid, users[0].Account, model.RevokeReasonAccountDisabled, false)
+		kicked, err = s.revokeAllUserSessionsAndNotify(ctx, uid, users[0].Account, model.RevokeReasonAccountDisabled, false)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return &dto.SetUserAccountStatusResp{Updated: true, KickedSessions: kicked}, nil
 }
@@ -994,14 +1009,18 @@ func (s *service) ChangePassword(ctx context.Context, req *dto.ChangePasswordReq
 	if err != nil {
 		return nil, err
 	}
-	if err := s.users.UpdateProfile(ctx, targetUserID, users[0].Account, map[string]any{
-		"password":   newHash,
-		"salt_value": "",
-	}); err != nil {
+	epoch, err := s.users.UpdatePassword(ctx, targetUserID, users[0].Account, newHash)
+	if err != nil {
 		return nil, err
 	}
+	if s.sessions != nil {
+		_ = s.sessions.SyncUserEpochCache(ctx, targetUserID, epoch, users[0].Status, 24*time.Hour)
+	}
 	// Policy 3A: revoke all sessions across every device (including the caller) on password change.
-	s.revokeAllUserSessionsAndNotify(ctx, targetUserID, users[0].Account, model.RevokeReasonPasswordChanged, true)
+	// AuthEpoch has already been bumped atomically inside UpdatePassword.
+	if _, err := s.revokeAllUserSessionsAndNotify(ctx, targetUserID, users[0].Account, model.RevokeReasonPasswordChanged, false); err != nil {
+		return nil, err
+	}
 	return &dto.ChangePasswordResp{}, nil
 }
 

@@ -103,3 +103,53 @@ func TestGroupDistinctKeysAndErrors(t *testing.T) {
 		t.Fatalf("beta got (%q, %v), want (\"\", boom)", v2, e2)
 	}
 }
+
+func TestGroupPanicPropagatesErrorToWaitersAndRethrows(t *testing.T) {
+	var g Group[string]
+	started := make(chan struct{})
+	release := make(chan struct{})
+
+	var followerWG sync.WaitGroup
+	followerWG.Add(1)
+	var followerVal string
+	var followerErr error
+	followerEntered := make(chan struct{})
+
+	var leaderWG sync.WaitGroup
+	leaderWG.Add(1)
+	var leaderRecovered any
+
+	go func() {
+		defer leaderWG.Done()
+		defer func() {
+			leaderRecovered = recover()
+		}()
+		_, _ = g.Do("panic_key", func() (string, error) {
+			close(started)
+			<-release
+			panic("db driver exploded")
+		})
+	}()
+	<-started
+
+	go func() {
+		defer followerWG.Done()
+		close(followerEntered)
+		followerVal, followerErr = g.Do("panic_key", func() (string, error) {
+			return "should_not_run", nil
+		})
+	}()
+	<-followerEntered
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+
+	leaderWG.Wait()
+	followerWG.Wait()
+
+	if leaderRecovered != "db driver exploded" {
+		t.Fatalf("expected leader panic rethrown, got %v", leaderRecovered)
+	}
+	if followerVal != "" || followerErr == nil {
+		t.Fatalf("expected follower to receive non-nil error on leader panic, got (%q, %v)", followerVal, followerErr)
+	}
+}

@@ -82,16 +82,28 @@ services:
     ports:
       - "7881:7881/tcp"
       - "${COHAVORA_LIVEKIT_UDP_PORT_RANGE:-50000-50100}:50000-50100/udp"
-    command:
-      - --config
-      - /etc/livekit.yaml
-      - --bind
-      - "0.0.0.0"
-      - --redis-host
-      - redis:6379
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        umask 077
+        escaped_key=$(printf '%s' "$$LIVEKIT_WEBHOOK_API_KEY" | sed -e 's/[\/&]/\\&/g' -e 's/"/\\"/g')
+        if grep -q '\$${COHAVORA_LIVEKIT_API_KEY}' /etc/livekit.yaml; then
+          sed "s/\$${COHAVORA_LIVEKIT_API_KEY}/$$escaped_key/g" /etc/livekit.yaml > /tmp/livekit.yaml
+        elif grep -q '^webhook:' /etc/livekit.yaml && ! grep -q '^[[:space:]]*api_key:' /etc/livekit.yaml; then
+          sed "/^webhook:/a\\  api_key: \"$$escaped_key\"" /etc/livekit.yaml > /tmp/livekit.yaml
+        else
+          cp /etc/livekit.yaml /tmp/livekit.yaml
+        fi
+        lk_bin="/livekit-server"
+        if [ ! -x "$$lk_bin" ]; then
+          lk_bin="livekit-server"
+        fi
+        exec "$$lk_bin" --config /tmp/livekit.yaml --bind 0.0.0.0 --redis-host redis:6379
     environment:
       TZ: UTC
       REDIS_PASSWORD: "${COHAVORA_REDIS_PASSWORD:?COHAVORA_REDIS_PASSWORD is required}"
+      LIVEKIT_WEBHOOK_API_KEY: "${COHAVORA_LIVEKIT_API_KEY:?COHAVORA_LIVEKIT_API_KEY is required}"
       LIVEKIT_KEYS: "${COHAVORA_LIVEKIT_API_KEY:?COHAVORA_LIVEKIT_API_KEY is required}: ${COHAVORA_LIVEKIT_API_SECRET:?COHAVORA_LIVEKIT_API_SECRET is required}"
     volumes:
       - ./livekit.prod.yaml:/etc/livekit.yaml:ro
@@ -126,6 +138,8 @@ services:
       COHAVORA_LIVEKIT_API_KEY: "${COHAVORA_LIVEKIT_API_KEY:?COHAVORA_LIVEKIT_API_KEY is required}"
       COHAVORA_LIVEKIT_API_SECRET: "${COHAVORA_LIVEKIT_API_SECRET:?COHAVORA_LIVEKIT_API_SECRET is required (>=32 bytes)}"
       COHAVORA_ALLOW_PUBLIC_REGISTER: "${COHAVORA_ALLOW_PUBLIC_REGISTER:-false}"
+      COHAVORA_PUBLIC_TRUSTED_PROXIES: "${COHAVORA_PUBLIC_TRUSTED_PROXIES:-}"
+      COHAVORA_ADMIN_TRUSTED_PROXIES: "${COHAVORA_ADMIN_TRUSTED_PROXIES:-}"
       OPENMEETING_ORG_FOUNDERS: "${OPENMEETING_ORG_FOUNDERS:?OPENMEETING_ORG_FOUNDERS is required}"
     volumes:
       - "${COHAVORA_CONFIG_FILE:-../config/server.prod.example.yml}:/app/config/server.yml:ro"

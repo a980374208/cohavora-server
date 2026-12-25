@@ -43,7 +43,7 @@ message MeetingHostData {
   // IMPORTANT: Field 1 is intentionally skipped/unused on the wire!
   string operatorNickname = 2;
   string userID           = 3;
-  string hostType         = 4; // "Host" | "CoHost"
+  string hostType         = 4; // "host" | "coHost" | "cancelCoHost"
 }
 
 message KickOffMeetingData {
@@ -114,25 +114,27 @@ All 10 test cases encode `NotifyMeetingData{operatorUserID: "host", streamOperat
 | Legacy File & Key | `config/server.yml` Path | Default / Validation | Notes |
 | :--- | :--- | :--- | :--- |
 | **1. `openmeeting-api.yml`** | | | |
-| `api.listenIP`, `api.ports[0]` | `http.publicAddr` | `:11102` | Public HTTP + WS listener |
-| `trustedProxies` | `http.trustedProxies` | `[]` | Gin `SetTrustedProxies` |
-| `secret`, `token.secret` | `auth.token.secret` | Required `>= 32` bytes | Signing key (error if `< 32B`) |
-| `token.previousSecrets` | `auth.token.previousSecrets` | `[]` (each `>= 32` bytes) | Key rotation verification & grace AEAD |
-| `token.accessExpireSeconds` | `auth.token.accessExpireSeconds` | `7200` (2h) | Access JWT TTL |
-| `token.refreshExpireDays` | `auth.token.refreshExpireDays` | `30` | Sliding refresh TTL |
-| `token.maxSessionLifetimeDays` | `auth.token.maxSessionLifetimeDays` | `180` | Absolute session cap |
-| `token.refreshGraceSeconds` | `auth.token.refreshGraceSeconds` | `60` | Concurrent refresh replay grace |
-| `token.accessVersionGraceSeconds` | `auth.token.accessVersionGraceSeconds` | `30` | Previous `ver` acceptance window |
+| *(Deployment mode)* | `server.environment` | `""` (`"production"` / `"prod"`) | Overridden via `COHAVORA_ENV` |
+| `api.listenIP`, `api.ports[0]` | `server.public.listenIP`, `server.public.port` | `"0.0.0.0"`, `11102` | Public HTTP + WS listener |
+| `trustedProxies` | `server.public.trustedProxies` | `[]` (+ env `COHAVORA_PUBLIC_TRUSTED_PROXIES`) | Gin `SetTrustedProxies` |
+| `secret`, `token.secret` | `auth.publicToken.secret` | Required `>= 32` bytes (+ env `COHAVORA_PUBLIC_TOKEN_SECRET`) | Signing key (error if `< 32B`) |
+| `token.previousSecrets` | `auth.publicToken.previousSecrets` | `[]` (each `>= 32` bytes) | Key rotation verification & grace AEAD |
+| `token.accessExpireSeconds` | `auth.publicToken.accessExpireSeconds` | `7200` (2h) | Access JWT TTL |
+| `token.refreshExpireDays` | `auth.publicToken.refreshExpireDays` | `30` | Sliding refresh TTL |
+| `token.maxSessionLifetimeDays` | `auth.publicToken.maxSessionLifetimeDays` | `180` | Absolute session cap |
+| `token.refreshGraceSeconds` | `auth.publicToken.refreshGraceSeconds` | `60` | Concurrent refresh replay grace |
+| `token.accessVersionGraceSeconds` | `auth.publicToken.accessVersionGraceSeconds` | `30` | Previous `ver` acceptance window |
 | **2. `openmeeting-rpc-user.yml`** | | | |
-| `token.*` (merged with `openmeeting-api.yml`) | `auth.token.*` | Same as above | Unified single token block |
-| `token.maxActiveSessions` | `auth.token.maxActiveSessions` | `{desktop: 1, mobile: 1, web: 2}` | Platform-group concurrency limits |
-| `rpc.*`, `prometheus.ports` (`11110`, `21100`) | *(Removed RPC listener)* | `metrics.addr: :21100` | Unified metrics server keeps `:21100` |
+| `token.*` (merged with `openmeeting-api.yml`) | `auth.publicToken.*` | Same as above | Unified public token block |
+| `token.maxActiveSessions` | `auth.publicToken.maxActiveSessions` | `{desktop: 1, mobile: 1, web: 2}` | Platform-group concurrency limits |
+| `rpc.*`, `prometheus.ports` (`11110`, `21100`) | *(Removed RPC listener)* | `server.metrics.port: 21100` | Unified metrics server keeps `:21100` |
 | **3. `openmeeting-admin-api.yml`** | | | |
-| `api.listenIP`, `api.ports[0]` | `http.adminAddr` | `:11022` | Admin UI + `/admin/*` listener |
-| `secret`, `expire` | `admin.token.secret`, `admin.token.expireDays` | `expireDays: 1`; secret `>= 32` bytes (falls back to `auth.token.secret` if unified or explicitly configured) | Admin JWT signing key & TTL |
-| `orgFounders` | `admin.orgFounders` | `[]` (+ env `OPENMEETING_ORG_FOUNDERS`) | CSV env supplement preserved |
-| `trustedProxies` | `http.adminTrustedProxies` (or shared `http.trustedProxies`) | `[]` | Admin Gin proxy trust |
-| `prometheus.*` (`20114`) | *(Consolidated into `metrics.*`)* | `—` | Merged into `:21100` |
+| `api.listenIP`, `api.ports[0]` | `server.admin.listenIP`, `server.admin.port` | `"0.0.0.0"`, `11022` | Admin UI + `/admin/*` listener |
+| `secret`, `expire` | `auth.adminToken.secret`, `auth.adminToken.expire` | `expire: 1` (days); secret `>= 32` bytes (+ env `COHAVORA_ADMIN_TOKEN_SECRET`; distinct from `auth.publicToken` in production) | Admin JWT signing key & TTL |
+| `orgFounders` | `server.admin.orgFounders` | `[]` (+ env `OPENMEETING_ORG_FOUNDERS`) | CSV env supplement preserved |
+| *(Public registration gate)* | `server.admin.allowPublicRegister` | `true` (`false` in prod; + env `COHAVORA_ALLOW_PUBLIC_REGISTER`) | Controls unauthenticated `POST /admin/user/register` |
+| `trustedProxies` | `server.admin.trustedProxies` | `[]` (+ env `COHAVORA_ADMIN_TRUSTED_PROXIES`) | Admin Gin proxy trust |
+| `prometheus.*` (`20114`) | *(Consolidated into `server.metrics.*`)* | `—` | Merged into `:21100` |
 | **4. `openmeeting-rpc-meeting.yml`** | | | |
 | `rpc.*`, `prometheus.*` (`11112`, `21101`) | *(Removed RPC listener; metrics merged)* | `—` | In-process meeting/call/agent service |
 | `push.enable`, `push.timeoutSec` | `push.enable`, `push.timeoutSec` | `false`, `5` | Out-of-band mobile wake dispatcher |
@@ -141,21 +143,21 @@ All 10 test cases encode `NotifyMeetingData{operatorUserID: "host", streamOperat
 | `push.webhook.*` (`enable`, `url`, `secret`) | `push.webhook.*` | `false` | Generic HMAC webhook wake provider |
 | `push.hms/oppo/vivo/honor/apnsVoip/ohosPush.enable` | `push.<vendor>.enable` | `false` | Reserved vendor provider toggles |
 | **5. `livekit.yml`** | | | |
-| `url` | `rtc.url` | `["ws://external_ip:17880"]` | External client signaling URLs (round-robin) |
-| `apiKey`, `apiSecret` | `rtc.apiKey`, `rtc.apiSecret` | Required | LiveKit API & webhook signing credentials |
-| `innerURL` | `rtc.innerURL` | `"http://127.0.0.1:17883"` | Internal LiveKit Server Twirp/WS endpoint |
-| `signalListen` | `rtc.signalListen` | `":17880"` | Protected signaling admission proxy listener |
-| `signalVersions` | `rtc.signalVersions` | `["v0", "v1"]` | Enabled LiveKit signaling protocol families |
-| `joinTokenExpireSeconds`, `emptyTimeoutSeconds` | `rtc.joinTokenExpireSeconds`, `rtc.emptyTimeoutSeconds` | `21600` (6h), `300` (5m) | Room & token defaults |
+| `url` | `livekit.url` | `["ws://127.0.0.1:17880"]` (+ env `COHAVORA_LIVEKIT_URL`) | External client signaling URLs (round-robin) |
+| `apiKey`, `apiSecret` | `livekit.apiKey`, `livekit.apiSecret` | Required (+ env `COHAVORA_LIVEKIT_API_KEY`, `COHAVORA_LIVEKIT_API_SECRET`) | LiveKit API & webhook signing credentials |
+| `innerURL` | `livekit.innerURL` | `"http://127.0.0.1:17883"` (+ env `COHAVORA_LIVEKIT_INNER_URL`) | Internal LiveKit Server Twirp/WS endpoint |
+| `signalListen` | `livekit.signalListen` | `":17880"` | Protected signaling admission proxy listener |
+| `signalVersions` | `livekit.signalVersions` | `["v0", "v1"]` | Enabled LiveKit signaling protocol families |
+| `joinTokenExpireSeconds`, `emptyTimeoutSeconds` | `livekit.joinTokenExpireSeconds`, `livekit.emptyTimeoutSeconds` | `21600` (6h), `300` (5m) | Room & token defaults |
 | **6. `mongodb.yml`** | | | |
-| `uri`, `address`, `database`, `username`, `password`, `maxPoolSize`, `maxRetry` | `mongo.*` | `database: openmeeting_v1`, `maxPoolSize: 100`, `maxRetry: 10` | MongoDB driver connection |
+| `uri`, `address`, `database`, `username`, `password`, `maxPoolSize`, `maxRetry` | `mongo.*` | `database: openmeeting_v1`, `maxPoolSize: 100`, `maxRetry: 10` (+ env `COHAVORA_MONGO_*`) | MongoDB driver connection |
 | **7. `redis.yml`** | | | |
-| `address`, `username`, `password`, `enablePipeline`, `clusterMode`, `db`, `maxRetry` | `redis.*` | `db: 0`, `maxRetry: 10` | Note: legacy `mapstructure:"storage"` vs YAML `db:` — clean-room accepts `db` (and alias `storage` if migrating) |
+| `address`, `username`, `password`, `enablePipeline`, `clusterMode`, `db`, `maxRetry` | `redis.*` | `db: 0`, `maxRetry: 10` (+ env `COHAVORA_REDIS_ADDR`, `COHAVORA_REDIS_PASSWORD`) | Note: legacy `mapstructure:"storage"` vs YAML `db:` — clean-room accepts `db` (and alias `storage` if migrating) |
 | **8. `log.yml`** | | | |
-| `storageLocation`, `rotationTime`, `remainRotationCount`, `remainLogLevel`, `isStdout`, `isJson`, `isSimplify`, `withStack` | `log.*` | `isStdout: true` / `level` | Structured `zap` logger configuration |
-| *(Unified Prometheus)* | `metrics.enable`, `metrics.addr` | `true`, `":21100"` | Consolidates legacy `:21113`, `:20114`, `:21101`, `:21100` into single `:21100` `/metrics` |
+| `storageLocation`, `rotationTime`, `remainRotationCount`, `remainLogLevel`, `isStdout`, `isJson`, `isSimplify`, `withStack` | `log.*` | `isStdout: true`, `remainLogLevel: 4` | Structured `zap` logger configuration |
+| *(Unified Prometheus)* | `server.metrics.enable`, `server.metrics.listenIP`, `server.metrics.port` | `true`, `"0.0.0.0"`, `21100` | Consolidates legacy `:21113`, `:20114`, `:21101`, `:21100` into single `:21100` `/metrics` |
 
 ### 3.3 Secret Validation & Environment Overrides
-- Both `auth.token` and `admin.token` MUST pass `ValidateSigningSecrets()` at startup (every key in `[secret, previousSecrets...]` MUST be `>= 32` trimmed bytes) before binding any HTTP socket.
-- `OPENMEETING_ORG_FOUNDERS` environment variable (comma-separated accounts/userIDs) MUST continue to merge with `admin.orgFounders` from `config/server.yml`.
-- Optional clean-room legacy migration mode (e.g., `--config-dir` fallback or env overrides) may read the legacy 8 YAML files if needed, while `config/server.yml` is the canonical single configuration source.
+- Both `auth.publicToken` and `auth.adminToken` MUST pass `ValidateSigningSecrets()` at startup (every key in `[secret, previousSecrets...]` MUST be `>= 32` trimmed bytes, and production requires distinct public/admin signing secrets) before binding any HTTP socket.
+- `OPENMEETING_ORG_FOUNDERS` environment variable (comma-separated accounts/userIDs) merges with `server.admin.orgFounders` from `config/server.yml`, while `COHAVORA_PUBLIC_TRUSTED_PROXIES` and `COHAVORA_ADMIN_TRUSTED_PROXIES` override `server.public.trustedProxies` and `server.admin.trustedProxies`.
+- Legacy 8-file YAML configurations can be converted to `config/server.yml` via `scripts/migrate_legacy_config.py`, while `config/server.yml` is the canonical single configuration source.

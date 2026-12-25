@@ -14,6 +14,7 @@ import (
 
 	"github.com/a980374208/cohavora-server/internal/config"
 	"github.com/a980374208/cohavora-server/internal/pkg/logger"
+	"github.com/a980374208/cohavora-server/internal/pkg/safe"
 )
 
 const defaultDispatchTimeout = 5 * time.Second
@@ -148,7 +149,7 @@ func (d *Dispatcher) DispatchCallWake(ctx context.Context, userID string, msg Wa
 		}
 		target := t
 		wg.Add(1)
-		go func() {
+		safe.Go(runCtx, d.logger, "push.dispatch_call_wake", nil, func(context.Context) {
 			defer wg.Done()
 			res := provider.Send(runCtx, target, msg)
 			if res.TokenInvalid {
@@ -183,7 +184,7 @@ func (d *Dispatcher) DispatchCallWake(ctx context.Context, userID string, msg Wa
 					zap.String("callID", msg.CallID),
 				)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 }

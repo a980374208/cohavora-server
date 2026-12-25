@@ -12,5 +12,6 @@ rtc:
 logging:
   level: info
 webhook:
+  api_key: "${COHAVORA_LIVEKIT_API_KEY}"
   urls:
     - "http://cohavora-server:11102/webhook/livekit"

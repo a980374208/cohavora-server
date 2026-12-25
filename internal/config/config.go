@@ -363,6 +363,16 @@ func (c *Config) applyEnvOverrides() {
 	if v := strings.TrimSpace(os.Getenv("COHAVORA_ENV")); v != "" {
 		c.Server.Environment = v
 	}
+	if v := strings.TrimSpace(os.Getenv("COHAVORA_PUBLIC_TRUSTED_PROXIES")); v != "" {
+		if proxies := appendUniqueCSV(nil, v); len(proxies) > 0 {
+			c.Server.Public.TrustedProxies = proxies
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("COHAVORA_ADMIN_TRUSTED_PROXIES")); v != "" {
+		if proxies := appendUniqueCSV(nil, v); len(proxies) > 0 {
+			c.Server.Admin.TrustedProxies = proxies
+		}
+	}
 	if founders := strings.TrimSpace(os.Getenv("OPENMEETING_ORG_FOUNDERS")); founders != "" {
 		c.Server.Admin.OrgFounders = appendUniqueCSV(c.Server.Admin.OrgFounders, founders)
 	}
@@ -798,6 +808,19 @@ func parseListenPort(addr string) (int, bool) {
 		return 0, false
 	}
 	return port, true
+}
+
+// IsLoopbackListenIP reports whether ip resolves to a loopback interface (e.g., 127.0.0.1, ::1, localhost).
+func IsLoopbackListenIP(ip string) bool {
+	trimmed := strings.TrimSpace(ip)
+	if trimmed == "" {
+		return false
+	}
+	if strings.EqualFold(trimmed, "localhost") {
+		return true
+	}
+	parsed := net.ParseIP(trimmed)
+	return parsed != nil && parsed.IsLoopback()
 }
 
 func cloneStrings(in []string) []string {

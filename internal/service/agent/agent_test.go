@@ -661,3 +661,71 @@ func TestStage4AgentRequiresConnectedNonAgentMembershipEvenForHostOrCoHost(t *te
 		t.Fatalf("ex-host creator ForceTakeover err = %v, want MeetingAuthCheckError", err)
 	}
 }
+
+func TestRevokeUserAgentsInRoom_KicksOnlinePendingAndPreIssuedAgents(t *testing.T) {
+	ctx := context.Background()
+	meta := &dto.MeetingMetadata{
+		Detail: &dto.MeetingInfoSetting{
+			Info: &dto.MeetingInfo{
+				SystemGenerated:       &dto.SystemGeneratedMeetingInfo{MeetingID: "m_rev", CreatorUserID: "host_1"},
+				CreatorDefinedMeeting: &dto.CreatorDefinedMeetingInfo{HostUserID: "host_1"},
+			},
+		},
+	}
+	metaRaw, _ := json.Marshal(meta)
+	meetings := &fakeAgentMeetings{
+		items: map[string]*model.MeetingInfo{
+			"m_rev": {MeetingID: "m_rev", CreatorUserID: "host_1", Status: model.MeetingStatusInProgress},
+		},
+	}
+	rtc := &fakeAgentRTC{
+		roomExists: true,
+		room:       &lklivekit.Room{Name: "m_rev", Sid: "RM_rev", Metadata: string(metaRaw)},
+		participants: []*lklivekit.ParticipantInfo{
+			{Identity: "host_1", State: lklivekit.ParticipantInfo_ACTIVE},
+			{Identity: "att_1", State: lklivekit.ParticipantInfo_ACTIVE},
+		},
+	}
+	rdb := &stubAgentRedis{kv: make(map[string]string)}
+	svc := NewService(meetings, &fakeAgentUsers{}, rtc, rdb, nil)
+
+	// 1. att_1 obtains a pre-issued agent token (not yet connected to LiveKit).
+	tokResp, err := svc.RequestAgentToken(ctx, &dto.RequestAgentTokenReq{
+		MeetingID: "m_rev", UserID: "att_1", Role: "translator",
+	})
+	if err != nil || tokResp.AgentIdentity == "" {
+		t.Fatalf("RequestAgentToken(att_1) failed: resp=%+v err=%v", tokResp, err)
+	}
+	preIssuedID := tokResp.AgentIdentity
+
+	// Also simulate an online agent owned by att_1 and another online agent owned by host_1.
+	const onlineAttAgent = "lk-agent-transcriber-att_1-aaa111"
+	const onlineHostAgent = "lk-agent-translator-host_1-bbb222"
+	rtc.onlineAgents = []OnlineAgentInfo{
+		{Identity: onlineAttAgent, OwnerUserID: "att_1", Role: "transcriber", State: "listening"},
+		{Identity: onlineHostAgent, OwnerUserID: "host_1", Role: "translator", State: "listening"},
+	}
+
+	// Revoking att_1 must kick both att_1's online agent and pre-issued agent ticket without touching host_1's agent.
+	if err := svc.RevokeUserAgentsInRoom(ctx, "m_rev", "att_1"); err != nil {
+		t.Fatalf("RevokeUserAgentsInRoom(att_1) failed: %v", err)
+	}
+	sawPreIssued, sawOnlineAtt := false, false
+	for _, id := range rtc.kickedIDs {
+		if id == preIssuedID {
+			sawPreIssued = true
+		}
+		if id == onlineAttAgent {
+			sawOnlineAtt = true
+		}
+		if id == onlineHostAgent {
+			t.Fatalf("RevokeUserAgentsInRoom(att_1) unexpectedly kicked host_1 agent %s", id)
+		}
+	}
+	if !sawPreIssued || !sawOnlineAtt {
+		t.Fatalf("expected both pre-issued (%s) and online (%s) agents kicked, got %v", preIssuedID, onlineAttAgent, rtc.kickedIDs)
+	}
+	if pending := svc.getPendingAgentClaim(ctx, "m_rev"); pending != nil {
+		t.Fatalf("expected pending claim cleared for att_1, got %+v", pending)
+	}
+}

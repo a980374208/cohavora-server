@@ -1,0 +1,52 @@
+# Copyright 2026 Cohavora Authors.
+# SPDX-License-Identifier: Apache-2.0
+
+name: CI
+
+on:
+  push:
+    branches:
+      - "**"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Clean-Room, Vet, Build & Race Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run clean-room compliance gate & script unit tests
+        run: |
+          python3 -B scripts/check_cleanroom.py
+          python3 -B -m unittest discover -s scripts -p "test_*.py"
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Build server binary
+        run: go build -trimpath ./cmd/cohavora-server
+
+      - name: Run Go race test suite
+        run: go test -race -count=1 ./...

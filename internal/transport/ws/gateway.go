@@ -130,6 +130,10 @@ type clientConn struct {
 	presMu      sync.Mutex
 	pendingPres map[string]events.PresenceRecord
 	manualState string
+
+	handshakeMu    sync.Mutex
+	handshaking    bool
+	preHelloFrames [][]byte
 }
 
 func (c *clientConn) closeSignal() {
@@ -191,9 +195,10 @@ func (c *clientConn) drainPresence() []events.PresenceRecord {
 	return out
 }
 
-func (c *clientConn) enqueue(raw []byte) {
+func (c *clientConn) enqueueDirect(raw []byte) bool {
 	select {
 	case c.sendCh <- raw:
+		return true
 	default:
 		// Slow consumer: close cleanly instead of dropping events so client reconnects via since_seq.
 		if c.log != nil {
@@ -203,6 +208,49 @@ func (c *clientConn) enqueue(raw []byte) {
 			)
 		}
 		c.closeSignal()
+		return false
+	}
+}
+
+func (c *clientConn) enqueue(raw []byte) {
+	c.handshakeMu.Lock()
+	defer c.handshakeMu.Unlock()
+	if c.handshaking {
+		if len(c.preHelloFrames) >= cap(c.sendCh) {
+			if c.log != nil {
+				c.log.Warn("ws pre-hello buffer full; closing connection",
+					zap.String("userID", c.userID),
+					zap.String("connID", c.id),
+				)
+			}
+			c.closeSignal()
+			return
+		}
+		cp := append([]byte(nil), raw...)
+		c.preHelloFrames = append(c.preHelloFrames, cp)
+		return
+	}
+	c.enqueueDirect(raw)
+}
+
+func (c *clientConn) completeHandshake(helloEnv []byte, latestSeq int64) {
+	c.handshakeMu.Lock()
+	defer c.handshakeMu.Unlock()
+	buffered := c.preHelloFrames
+	c.preHelloFrames = nil
+	c.handshaking = false
+
+	if !c.enqueueDirect(helloEnv) {
+		return
+	}
+	for _, raw := range buffered {
+		var env events.Envelope
+		if json.Unmarshal(raw, &env) == nil && env.Seq > 0 && env.Seq <= latestSeq {
+			continue
+		}
+		if !c.enqueueDirect(raw) {
+			return
+		}
 	}
 }
 
@@ -796,6 +844,7 @@ func (g *Gateway) HandleEvents(c *gin.Context) {
 		fixedWatch:    make(map[string]struct{}),
 		viewportWatch: make(map[string]struct{}),
 		manualState:   events.PresenceOnline,
+		handshaking:   true,
 	}
 
 	stale, subReady, ok := g.registerConn(conn)
@@ -846,8 +895,33 @@ func (g *Gateway) HandleEvents(c *gin.Context) {
 	rc.OperationID = opID
 	ctx := reqctx.WithContext(context.Background(), rc)
 
-	selfPres, _ := g.eventHub.SetConnectionOnlineWithSession(ctx, userID, conn.id, g.gatewayID, conn.sessionID, events.PresenceOnline)
-	missed, latestSeq, resetRequired, _ := g.eventHub.ListSince(ctx, userID, sinceSeq)
+	var (
+		selfPres      events.PresenceRecord
+		missed        []events.Envelope
+		latestSeq     int64
+		resetRequired = sinceSeq <= 0
+	)
+	if g.eventHub != nil {
+		selfPres, _ = g.eventHub.SetConnectionOnlineWithSession(ctx, userID, conn.id, g.gatewayID, conn.sessionID, events.PresenceOnline)
+		var listErr error
+		missed, latestSeq, resetRequired, listErr = g.eventHub.ListSince(ctx, userID, sinceSeq)
+		if listErr != nil {
+			logger.FromContext(ctx, g.log).Warn("ws handshake ListSince failed; closing connection for client retry",
+				zap.Error(listErr),
+				zap.String("userID", userID),
+				zap.Int64("sinceSeq", sinceSeq),
+			)
+			g.unregisterConn(conn)
+			_ = wsConn.WriteControl(
+				websocket.CloseMessage,
+				websocket.FormatCloseMessage(websocket.CloseInternalServerErr, "event sync unavailable"),
+				time.Now().Add(2*time.Second),
+			)
+			conn.closeSignal()
+			_ = wsConn.Close()
+			return
+		}
+	}
 
 	var activeCall *dto.CallSessionDTO
 	if g.calls != nil {
@@ -884,7 +958,7 @@ func (g *Gateway) HandleEvents(c *gin.Context) {
 		TimestampMs: time.Now().UnixMilli(),
 		Payload:     helloPayload,
 	})
-	conn.enqueue(helloEnv)
+	conn.completeHandshake(helloEnv, latestSeq)
 	if conn.sessionID != "" {
 		if recoverer, ok := g.calls.(pendingAcceptedCallRecoverer); ok {
 			if rawPayload, rErr := recoverer.PeekPendingAcceptedCall(ctx, userID, conn.sessionID); rErr == nil && len(rawPayload) > 0 {
@@ -938,6 +1012,26 @@ func (g *Gateway) writeLoop(conn *clientConn) {
 		case <-ticker.C:
 			if g.isClosed() {
 				conn.closeSignal()
+				return
+			}
+			// Drain any queued outbound envelopes first so hello_ok and ordered events
+			// always precede coalesced presence batches on the wire.
+			drainErr := false
+		drainQueued:
+			for {
+				select {
+				case queued := <-conn.sendCh:
+					_ = conn.ws.SetWriteDeadline(time.Now().Add(writeWait))
+					if err := conn.ws.WriteMessage(websocket.TextMessage, queued); err != nil {
+						conn.closeSignal()
+						drainErr = true
+						break drainQueued
+					}
+				default:
+					break drainQueued
+				}
+			}
+			if drainErr {
 				return
 			}
 			batch := conn.drainPresence()
@@ -1200,12 +1294,18 @@ func (g *Gateway) scheduleOrgWatchPrune() {
 	g.orgPruneMu.Unlock()
 
 	safe.Go(g.baseCtx(), g.log, "ws-pres-prune-org", g.onPanic, func(ctx context.Context) {
+		defer func() {
+			g.orgPruneMu.Lock()
+			reschedule := g.orgPrunePending && ctx.Err() == nil && !g.isClosed()
+			g.orgPruneRunning = false
+			g.orgPrunePending = false
+			g.orgPruneMu.Unlock()
+			if reschedule {
+				g.scheduleOrgWatchPrune()
+			}
+		}()
 		for {
 			if ctx.Err() != nil || g.isClosed() {
-				g.orgPruneMu.Lock()
-				g.orgPruneRunning = false
-				g.orgPrunePending = false
-				g.orgPruneMu.Unlock()
 				return
 			}
 			g.mu.RLock()

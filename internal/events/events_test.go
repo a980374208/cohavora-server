@@ -857,3 +857,27 @@ func TestTargetedShardedUserEventRoutingAndFailClosed(t *testing.T) {
 		t.Fatalf("unexpected parsed excluded event: ok=%v parsed=%+v", ok, parsedExcl)
 	}
 }
+
+func TestClusterPresenceKeysShareHashTagSlot(t *testing.T) {
+	clusterRDB := goredis.NewClusterClient(&goredis.ClusterOptions{
+		Addrs: []string{"127.0.0.1:16399"},
+	})
+	defer func() { _ = clusterRDB.Close() }()
+
+	hub := NewHub(clusterRDB)
+	const uid = "user:10001"
+	wantTag := "{" + hex.EncodeToString([]byte(uid)) + "}"
+
+	keys := []string{
+		hub.userEventKey("seq", uid),
+		hub.userEventKey("inbox", uid),
+		hub.userPresenceConnsKey(uid),
+		hub.userPresenceMeetingKey(uid),
+		hub.userPresenceMeetingIdleKey(uid),
+	}
+	for _, k := range keys {
+		if !strings.Contains(k, wantTag) {
+			t.Fatalf("cluster key %q missing expected hash tag %q", k, wantTag)
+		}
+	}
+}

@@ -60,19 +60,40 @@ func TestFlexUnmarshalBareAndWrapperAndMarshalBare(t *testing.T) {
 }
 
 func TestFlexEdgeCasesEmptyWrapperNullAndInvalidObjects(t *testing.T) {
-	// Empty wrapper {} and null reset to zero values.
+	// Empty wrapper {} and bare null reset to zero values (preserving protojson Int32Value{value:0} == {}).
 	var s flexSample
-	if err := json.Unmarshal([]byte(`{"enabled":{},"count":null,"maxUsers":{},"title":{},"direct":null}`), &s); err != nil {
+	if err := json.Unmarshal([]byte(`{"enabled":{},"count":{},"maxUsers":{},"title":{},"direct":null}`), &s); err != nil {
 		t.Fatalf("unexpected error for empty wrapper/null: %v", err)
 	}
-	if s.Enabled == nil || s.Enabled.Value != false || s.Count != nil || s.MaxUsers == nil || s.MaxUsers.Value != 0 || s.Title == nil || s.Title.Value != "" {
+	if s.Enabled == nil || s.Enabled.Value != false ||
+		s.Count == nil || s.Count.Value != 0 ||
+		s.MaxUsers == nil || s.MaxUsers.Value != 0 ||
+		s.Title == nil || s.Title.Value != "" {
 		t.Fatalf("unexpected empty wrapper decode: %+v", s)
 	}
 
-	// Unexpected keys inside wrapper object must fail.
+	var sNull flexSample
+	if err := json.Unmarshal([]byte(`{"count":null}`), &sNull); err != nil || sNull.Count != nil {
+		t.Fatalf("expected bare null pointer field to stay nil, got (%+v, %v)", sNull.Count, err)
+	}
+
+	// Quoted integer strings for FlexInt32 (bare and wrapped).
+	var sQuoted flexSample
+	if err := json.Unmarshal([]byte(`{"count":{"value":"60"}}`), &sQuoted); err != nil || sQuoted.Count == nil || sQuoted.Count.Value != 60 {
+		t.Fatalf("expected quoted wrapper int32 60, got (%+v, %v)", sQuoted.Count, err)
+	}
+	if err := json.Unmarshal([]byte(`{"count":"-15"}`), &sQuoted); err != nil || sQuoted.Count == nil || sQuoted.Count.Value != -15 {
+		t.Fatalf("expected quoted bare int32 -15, got (%+v, %v)", sQuoted.Count, err)
+	}
+
+	// Unexpected keys or explicit {"value": null} inside wrapper object must fail.
 	for _, bad := range []string{
 		`{"enabled":{"other":true}}`,
 		`{"enabled":{"value":true,"extra":1}}`,
+		`{"enabled":{"value":null}}`,
+		`{"count":{"value":null}}`,
+		`{"maxUsers":{"value":null}}`,
+		`{"title":{"value":null}}`,
 		`{"count":"not-a-num"}`,
 		`{"maxUsers":"not-int64"}`,
 		`{"title":123}`,

@@ -174,12 +174,14 @@ func (s *userStore) GetByAccount(ctx context.Context, account string) (*model.Us
 		}
 	}
 	return s.acctGroup.Do(account, func() (*model.User, error) {
-		u, err := s.db.TakeByAccount(ctx, account)
+		loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		u, err := s.db.TakeByAccount(loadCtx, account)
 		if err != nil {
 			return nil, err
 		}
 		if s.cache != nil && u != nil {
-			_ = s.cache.SetUser(ctx, u)
+			_ = s.cache.SetUser(loadCtx, u)
 		}
 		return u, nil
 	})

@@ -25,6 +25,8 @@ import (
 	"github.com/a980374208/cohavora-server/internal/pkg/logger"
 	"github.com/a980374208/cohavora-server/internal/pkg/metrics"
 	"github.com/a980374208/cohavora-server/internal/pkg/reqctx"
+	"github.com/a980374208/cohavora-server/internal/pkg/safe"
+	"github.com/a980374208/cohavora-server/internal/pkg/urlguard"
 	"github.com/a980374208/cohavora-server/internal/repo"
 	"github.com/a980374208/cohavora-server/internal/repo/model"
 	rediskeys "github.com/a980374208/cohavora-server/internal/repo/redis"
@@ -63,6 +65,11 @@ type InviteCoordinator interface {
 	ClearUserDevicePushTokens(ctx context.Context, userID string, deviceIDs []string)
 }
 
+// UserAgentRevoker revokes live and pre-issued AI room agent tokens owned by a user in a meeting.
+type UserAgentRevoker interface {
+	RevokeUserAgentsInRoom(ctx context.Context, meetingID, ownerUserID string) error
+}
+
 // Options configures a meeting Service instance.
 type Options struct {
 	Meetings           repo.MeetingStore
@@ -72,6 +79,7 @@ type Options struct {
 	Redis              goredis.UniversalClient
 	EventHub           *events.Hub
 	Invites            InviteCoordinator
+	AgentRevoker       UserAgentRevoker
 	TargetSessionIDsFn func(context.Context) []string
 	TargetDeviceIDsFn  func(context.Context) []string
 	Metrics            *metrics.Registry
@@ -88,6 +96,7 @@ type Service struct {
 	rdb                goredis.UniversalClient
 	eventHub           *events.Hub
 	invites            InviteCoordinator
+	agentRevoker       UserAgentRevoker
 	targetSessionIDsFn func(context.Context) []string
 	targetDeviceIDsFn  func(context.Context) []string
 	metrics            *metrics.Registry
@@ -136,6 +145,7 @@ func NewService(opts Options) *Service {
 		rdb:                opts.Redis,
 		eventHub:           eventHub,
 		invites:            opts.Invites,
+		agentRevoker:       opts.AgentRevoker,
 		targetSessionIDsFn: opts.TargetSessionIDsFn,
 		targetDeviceIDsFn:  opts.TargetDeviceIDsFn,
 		metrics:            opts.Metrics,
@@ -146,6 +156,26 @@ func NewService(opts Options) *Service {
 		dirtyMeta:          make(map[string]struct{}),
 		memSessions:        make(map[string]string),
 		memKicked:          make(map[string]struct{}),
+	}
+}
+
+// SetAgentRevoker attaches or replaces the narrow UserAgentRevoker dependency.
+func (s *Service) SetAgentRevoker(revoker UserAgentRevoker) {
+	if s != nil {
+		s.agentRevoker = revoker
+	}
+}
+
+func (s *Service) revokeUserAgentsInRoom(ctx context.Context, meetingID, userID string) {
+	if s == nil || s.agentRevoker == nil || strings.TrimSpace(meetingID) == "" || strings.TrimSpace(userID) == "" {
+		return
+	}
+	if err := s.agentRevoker.RevokeUserAgentsInRoom(ctx, meetingID, userID); err != nil {
+		logger.FromContext(ctx, s.log).Warn("revoke user room agents failed",
+			zap.Error(err),
+			zap.String("meetingID", meetingID),
+			zap.String("userID", userID),
+		)
 	}
 }
 
@@ -403,7 +433,7 @@ func (s *Service) checkUsersNotInOtherRoom(ctx context.Context, userIDs []string
 		case <-scanCtx.Done():
 		case sem <- struct{}{}:
 			wg.Add(1)
-			go func() {
+			safe.Go(scanCtx, s.log, "meeting.scan_room_participants", nil, func(context.Context) {
 				defer wg.Done()
 				defer func() { <-sem }()
 				if scanCtx.Err() != nil {
@@ -435,7 +465,7 @@ func (s *Service) checkUsersNotInOtherRoom(ctx context.Context, userIDs []string
 						return
 					}
 				}
-			}()
+			})
 		}
 	}
 	wg.Wait()
@@ -930,7 +960,7 @@ func (s *Service) syncRoomParticipantsMediaPermissions(
 		tracks := p.GetTracks()
 		sem <- struct{}{}
 		wg.Add(1)
-		go func() {
+		safe.Go(ctx, s.log, "meeting.sync_participant_permissions", nil, func(context.Context) {
 			defer wg.Done()
 			defer func() { <-sem }()
 			if needPermUpdate {
@@ -975,7 +1005,7 @@ func (s *Service) syncRoomParticipantsMediaPermissions(
 					)
 				}
 			}
-		}()
+		})
 	}
 	wg.Wait()
 
@@ -1031,7 +1061,7 @@ func buildParticipantMetaData(u *model.User) *dto.ParticipantMetaData {
 			UserID:   u.UserID,
 			Nickname: u.Nickname,
 			Account:  u.Account,
-			FaceURL:  u.AvatarURL,
+			FaceURL:  urlguard.SanitizeAvatarURL(u.AvatarURL),
 		},
 	}
 }

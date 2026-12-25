@@ -383,6 +383,19 @@ func BuildRuntimeWithDeps(
 		})
 	}
 
+	var agentRTC agentsvc.AgentRTC
+	if rtcClient != nil {
+		agentRTC = &agentRTCAdapter{rtc: rtcClient}
+	}
+	var agentSvc *agentsvc.Service
+	if agentRTC != nil || meetingStore != nil {
+		agentSvc = agentsvc.NewService(meetingStore, userStore, agentRTC, redisRaw, log)
+	}
+	var agentRevoker meetingsvc.UserAgentRevoker
+	if agentSvc != nil {
+		agentRevoker = agentSvc
+	}
+
 	var inviteCoord meetingsvc.InviteCoordinator
 	if callSvc != nil {
 		inviteCoord = callSvc
@@ -395,6 +408,7 @@ func BuildRuntimeWithDeps(
 		Redis:              redisRaw,
 		EventHub:           eventHub,
 		Invites:            inviteCoord,
+		AgentRevoker:       agentRevoker,
 		TargetSessionIDsFn: authsvc.TargetSessionIDsFromContext,
 		TargetDeviceIDsFn:  authsvc.TargetDeviceIDsFromContext,
 		Metrics:            reg,
@@ -474,15 +488,6 @@ func BuildRuntimeWithDeps(
 		} else if recovered {
 			log.Info("recovered pending org WAL write at startup", zap.Int64("treeVersion", version))
 		}
-	}
-
-	var agentRTC agentsvc.AgentRTC
-	if rtcClient != nil {
-		agentRTC = &agentRTCAdapter{rtc: rtcClient}
-	}
-	var agentSvc *agentsvc.Service
-	if agentRTC != nil || meetingStore != nil {
-		agentSvc = agentsvc.NewService(meetingStore, userStore, agentRTC, redisRaw, log)
 	}
 
 	adminSvc := adminsvc.NewService(adminsvc.Options{

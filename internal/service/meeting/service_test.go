@@ -2161,6 +2161,31 @@ func TestBookMeetingAndGetMeetingsFlow(t *testing.T) {
 	if err != nil || emptyMeetings.MeetingDetails == nil || len(emptyMeetings.MeetingDetails) != 0 {
 		t.Fatalf("expected non-nil empty slice, got %#v err=%v", emptyMeetings, err)
 	}
+
+	// Once booked meeting starts (In-Progress) and appoints "co2" as Co-Host, both invitee "member"
+	// and Co-Host "co2" must see the In-Progress meeting in GetMeetings, while ex-creator "cohost"
+	// on liveID (who transferred host to "host", is not an invitee, and left the room) does not see liveID.
+	_ = meetings.Update(ctx, bookedID, map[string]any{"status": model.MeetingStatusInProgress})
+	rtc.seedRoom(bookedID, &dto.MeetingMetadata{
+		Detail: &dto.MeetingInfoSetting{
+			Info: &dto.MeetingInfo{
+				SystemGenerated:       &dto.SystemGeneratedMeetingInfo{MeetingID: bookedID, CreatorUserID: "host", Status: model.MeetingStatusInProgress},
+				CreatorDefinedMeeting: &dto.CreatorDefinedMeetingInfo{HostUserID: "host", CoHostUserID: []string{"co2"}},
+			},
+		},
+	}, "host", "co2")
+	memberLive, err := svc.GetMeetings(ctxWithUserAndSession("member", "s_m"), &dto.GetMeetingsReq{UserID: "member"})
+	if err != nil || len(memberLive.MeetingDetails) != 1 || memberLive.MeetingDetails[0].Info.SystemGenerated.MeetingID != bookedID {
+		t.Fatalf("expected invitee member to see In-Progress booked meeting, got %+v err=%v", memberLive, err)
+	}
+	co2Live, err := svc.GetMeetings(ctxWithUserAndSession("co2", "s_co2"), &dto.GetMeetingsReq{UserID: "co2"})
+	if err != nil || len(co2Live.MeetingDetails) != 1 || co2Live.MeetingDetails[0].Info.SystemGenerated.MeetingID != bookedID {
+		t.Fatalf("expected co-host co2 to see In-Progress booked meeting, got %+v err=%v", co2Live, err)
+	}
+	exCreatorLive, err := svc.GetMeetings(ctxWithUserAndSession("cohost", "s_ex"), &dto.GetMeetingsReq{UserID: "cohost"})
+	if err != nil || len(exCreatorLive.MeetingDetails) != 0 {
+		t.Fatalf("expected transferred ex-creator outside room/invitees not to see liveID, got %+v err=%v", exCreatorLive, err)
+	}
 	_ = rdb
 }
 
@@ -2911,12 +2936,28 @@ func TestUpdateMeetingRejectsNonCreatorInviteesWithoutPartialWrite(t *testing.T)
 		Detail: &dto.MeetingInfoSetting{
 			Info: &dto.MeetingInfo{
 				SystemGenerated:       &dto.SystemGeneratedMeetingInfo{MeetingID: mID, CreatorUserID: "host", Status: model.MeetingStatusInProgress},
-				CreatorDefinedMeeting: &dto.CreatorDefinedMeetingInfo{Title: "original", HostUserID: "cohost"},
+				CreatorDefinedMeeting: &dto.CreatorDefinedMeetingInfo{Title: "original", HostUserID: "new_host", CoHostUserID: []string{"cohost"}},
 			},
 		},
-	}, "host", "cohost")
+	}, "host", "new_host", "cohost")
 
-	// Transferred host tries to update both title and inviteeUserIDs -> must reject 200003 with zero DB/LiveKit mutation.
+	// 1. Demoted ex-host creator ("host") cannot update meeting or end meeting after host transfer.
+	if _, err := svc.UpdateMeeting(ctxWithUserAndSession("host", "sh"), &dto.UpdateMeetingReq{
+		MeetingID:      mID,
+		UpdatingUserID: "host",
+		Title:          dto.StringPtr("changed"),
+	}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+		t.Fatalf("expected 200003 for demoted ex-creator UpdateMeeting, got %v", err)
+	}
+	if _, err := svc.EndMeeting(ctxWithUserAndSession("host", "sh"), &dto.EndMeetingReq{
+		MeetingID: mID,
+		UserID:    "host",
+		EndType:   dto.Int32Ptr(dto.MeetingEndNormal),
+	}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+		t.Fatalf("expected 200003 for demoted ex-creator EndMeeting, got %v", err)
+	}
+
+	// 2. Co-host tries to update both title and inviteeUserIDs -> must reject 200003 with zero DB/LiveKit mutation.
 	if _, err := svc.UpdateMeeting(ctxWithUserAndSession("cohost", "sc"), &dto.UpdateMeetingReq{
 		MeetingID:      mID,
 		UpdatingUserID: "cohost",
@@ -2939,6 +2980,16 @@ func TestUpdateMeetingRejectsNonCreatorInviteesWithoutPartialWrite(t *testing.T)
 	}
 	if liveMeta.Detail.Info.CreatorDefinedMeeting.Title != "original" {
 		t.Fatalf("LiveKit title changed unexpectedly: %q", liveMeta.Detail.Info.CreatorDefinedMeeting.Title)
+	}
+
+	// 3. Current transferred dynamic host ("new_host") CAN manage inviteeUserIDs.
+	if _, err := svc.UpdateMeeting(ctxWithUserAndSession("new_host", "snh"), &dto.UpdateMeetingReq{
+		MeetingID:      mID,
+		UpdatingUserID: "new_host",
+		Title:          dto.StringPtr("updated_by_new_host"),
+		InviteeUserIDs: []string{"member", "outsider"},
+	}); err != nil {
+		t.Fatalf("expected current dynamic host to update invitees, got %v", err)
 	}
 }
 

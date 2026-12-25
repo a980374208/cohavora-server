@@ -4,7 +4,10 @@
 // Package inflight deduplicates concurrent in-process operations sharing the same key.
 package inflight
 
-import "sync"
+import (
+	"fmt"
+	"sync"
+)
 
 type call[V any] struct {
 	wg  sync.WaitGroup
@@ -35,6 +38,14 @@ func (g *Group[V]) Do(key string, fn func() (V, error)) (V, error) {
 	g.mu.Unlock()
 
 	defer func() {
+		if r := recover(); r != nil {
+			c.err = fmt.Errorf("inflight: operation panicked: %v", r)
+			g.mu.Lock()
+			delete(g.calls, key)
+			g.mu.Unlock()
+			c.wg.Done()
+			panic(r)
+		}
 		g.mu.Lock()
 		delete(g.calls, key)
 		g.mu.Unlock()

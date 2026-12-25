@@ -52,7 +52,7 @@ def strip_standard_mpl2_secondary_clause(lic_text: str) -> str:
         return MPL2_SECONDARY_DEF_RE.sub("", lic_text, count=1)
     return lic_text
 
-SKIP_DIRS = {".git", "out", "__pycache__", ".pytest_cache", ".venv", "node_modules"}
+SKIP_DIRS = {".git", ".cache", "out", "__pycache__", ".pytest_cache", ".venv", "node_modules"}
 SPDX_EXTENSIONS = {".go", ".proto", ".py"}
 
 

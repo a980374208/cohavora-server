@@ -5,6 +5,7 @@ package events
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -190,6 +191,27 @@ func presenceMeetingIdleKey(userID string) string {
 	return "om:presence:meeting_idle:" + userID
 }
 
+func (h *Hub) presenceKey(kind, userID string) string {
+	if h != nil && h.rdb != nil {
+		if _, clustered := h.rdb.(*goredis.ClusterClient); clustered {
+			return "om:presence:{" + hex.EncodeToString([]byte(userID)) + "}:" + kind
+		}
+	}
+	return "om:presence:" + kind + ":" + userID
+}
+
+func (h *Hub) userPresenceConnsKey(userID string) string {
+	return h.presenceKey("conns", userID)
+}
+
+func (h *Hub) userPresenceMeetingKey(userID string) string {
+	return h.presenceKey("meeting", userID)
+}
+
+func (h *Hub) userPresenceMeetingIdleKey(userID string) string {
+	return h.presenceKey("meeting_idle", userID)
+}
+
 func (h *Hub) markIdleBypass() {
 	if h == nil {
 		return
@@ -284,7 +306,7 @@ func (h *Hub) GetOnlineSessionIDs(ctx context.Context, userID string) (map[strin
 	if h == nil || h.rdb == nil || userID == "" {
 		return nil, nil
 	}
-	rawEntries, err := h.rdb.HGetAll(ctx, presenceConnsKey(userID)).Result()
+	rawEntries, err := h.rdb.HGetAll(ctx, h.userPresenceConnsKey(userID)).Result()
 	if err != nil {
 		return nil, err
 	}
@@ -311,7 +333,7 @@ func (h *Hub) SetConnectionOnlineWithSession(ctx context.Context, userID, connID
 		ManualState: manualState,
 		UpdatedMs:   now,
 	})
-	key := presenceConnsKey(userID)
+	key := h.userPresenceConnsKey(userID)
 	pipe := h.rdb.Pipeline()
 	pipe.HSet(ctx, key, connID, string(raw))
 	pipe.Expire(ctx, key, PresenceConnTTL)
@@ -340,7 +362,7 @@ func (h *Hub) RefreshConnectionWithSession(ctx context.Context, userID, connID, 
 	if h == nil || h.rdb == nil {
 		return SynthesizePresence(userID, true, manualState, "", now), false, nil
 	}
-	key := presenceConnsKey(userID)
+	key := h.userPresenceConnsKey(userID)
 	prevRaw, err := h.rdb.HGet(ctx, key, connID).Result()
 	if err != nil && err != goredis.Nil {
 		return PresenceRecord{}, false, err
@@ -366,7 +388,7 @@ func (h *Hub) RefreshConnectionWithSession(ctx context.Context, userID, connID, 
 	pipe.HSet(ctx, key, connID, string(nextRaw))
 	pipe.Expire(ctx, key, PresenceConnTTL)
 	// Renew long-meeting presence TTL so meetings exceeding 4h stay in_meeting.
-	pipe.Expire(ctx, presenceMeetingKey(userID), PresenceMeetingTTL)
+	pipe.Expire(ctx, h.userPresenceMeetingKey(userID), PresenceMeetingTTL)
 	if _, err := pipe.Exec(ctx); err != nil {
 		return PresenceRecord{}, false, err
 	}
@@ -385,7 +407,7 @@ func (h *Hub) ClearConnection(ctx context.Context, userID, connID string) error 
 	if h == nil || h.rdb == nil || userID == "" || connID == "" {
 		return nil
 	}
-	deleted, err := h.rdb.HDel(ctx, presenceConnsKey(userID), connID).Result()
+	deleted, err := h.rdb.HDel(ctx, h.userPresenceConnsKey(userID), connID).Result()
 	if err != nil {
 		return err
 	}
@@ -404,8 +426,8 @@ func (h *Hub) SetUserInMeeting(ctx context.Context, userID, meetingID string) er
 		return nil
 	}
 	pipe := h.rdb.Pipeline()
-	pipe.Set(ctx, presenceMeetingKey(userID), meetingID, PresenceMeetingTTL)
-	pipe.Del(ctx, presenceMeetingIdleKey(userID))
+	pipe.Set(ctx, h.userPresenceMeetingKey(userID), meetingID, PresenceMeetingTTL)
+	pipe.Del(ctx, h.userPresenceMeetingIdleKey(userID))
 	if _, err := pipe.Exec(ctx); err != nil {
 		if !errors.Is(err, context.Canceled) {
 			h.markIdleBypass()
@@ -424,7 +446,7 @@ func (h *Hub) ClearUserInMeetingIdle(ctx context.Context, userID string) error {
 	if h == nil || h.rdb == nil || userID == "" {
 		return nil
 	}
-	if err := h.rdb.Del(ctx, presenceMeetingIdleKey(userID)).Err(); err != nil {
+	if err := h.rdb.Del(ctx, h.userPresenceMeetingIdleKey(userID)).Err(); err != nil {
 		if !errors.Is(err, context.Canceled) {
 			h.markIdleBypass()
 		}
@@ -445,7 +467,7 @@ func (h *Hub) MarkUserMeetingIdle(ctx context.Context, userID string) error {
 	if cur != "" {
 		return nil
 	}
-	return h.rdb.Set(ctx, presenceMeetingIdleKey(userID), "1", PresenceMeetingIdleTTL).Err()
+	return h.rdb.Set(ctx, h.userPresenceMeetingIdleKey(userID), "1", PresenceMeetingIdleTTL).Err()
 }
 
 var clearMeetingScript = goredis.NewScript(`
@@ -463,7 +485,7 @@ func (h *Hub) clearUserInMeetingCount(ctx context.Context, userID, meetingID str
 	if h == nil || h.rdb == nil || userID == "" {
 		return 0, nil
 	}
-	deleted, err := clearMeetingScript.Run(ctx, h.rdb, []string{presenceMeetingKey(userID)}, meetingID).Int()
+	deleted, err := clearMeetingScript.Run(ctx, h.rdb, []string{h.userPresenceMeetingKey(userID)}, meetingID).Int()
 	if err != nil {
 		return 0, err
 	}
@@ -504,7 +526,7 @@ func (h *Hub) ClearUserInMeetingAndMarkIdle(ctx context.Context, userID, meeting
 	deleted, err := clearMeetingAndMarkIdleScript.Run(
 		ctx,
 		h.rdb,
-		[]string{presenceMeetingKey(userID), presenceMeetingIdleKey(userID)},
+		[]string{h.userPresenceMeetingKey(userID), h.userPresenceMeetingIdleKey(userID)},
 		meetingID,
 		int(PresenceMeetingIdleTTL.Seconds()),
 	).Int()
@@ -526,8 +548,8 @@ func (h *Hub) GetUserMeetingState(ctx context.Context, userID string) (MeetingPr
 		return MeetingPresenceUnknown, "", nil
 	}
 	pipe := h.rdb.Pipeline()
-	mCmd := pipe.Get(ctx, presenceMeetingKey(userID))
-	iCmd := pipe.Get(ctx, presenceMeetingIdleKey(userID))
+	mCmd := pipe.Get(ctx, h.userPresenceMeetingKey(userID))
+	iCmd := pipe.Get(ctx, h.userPresenceMeetingIdleKey(userID))
 	_, _ = pipe.Exec(ctx)
 
 	mVal, mErr := mCmd.Result()
@@ -552,7 +574,7 @@ func (h *Hub) GetUserInMeeting(ctx context.Context, userID string) (string, erro
 	if h == nil || h.rdb == nil || userID == "" {
 		return "", nil
 	}
-	val, err := h.rdb.Get(ctx, presenceMeetingKey(userID)).Result()
+	val, err := h.rdb.Get(ctx, h.userPresenceMeetingKey(userID)).Result()
 	if err == goredis.Nil {
 		return "", nil
 	}
@@ -594,8 +616,8 @@ func (h *Hub) GetPresenceBatch(ctx context.Context, userIDs []string) (map[strin
 		if _, dup := connCmds[id]; dup {
 			continue
 		}
-		connCmds[id] = pipe.HGetAll(ctx, presenceConnsKey(id))
-		meetCmds[id] = pipe.Get(ctx, presenceMeetingKey(id))
+		connCmds[id] = pipe.HGetAll(ctx, h.userPresenceConnsKey(id))
+		meetCmds[id] = pipe.Get(ctx, h.userPresenceMeetingKey(id))
 	}
 	_, _ = pipe.Exec(ctx)
 	for id, cCmd := range connCmds {

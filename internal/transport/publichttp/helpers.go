@@ -115,5 +115,5 @@ func bindOptionalJSON(c *gin.Context, dst any) error {
 	if errors.As(err, &maxErr) {
 		return errs.ErrArgs.WrapMsg("request body exceeds size limit")
 	}
-	return nil
+	return errs.ErrArgs.WrapMsg("invalid request body")
 }

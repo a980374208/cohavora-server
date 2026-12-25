@@ -6,6 +6,7 @@ package urlguard
 
 import (
 	"fmt"
+	"net/netip"
 	"net/url"
 	"strings"
 )
@@ -35,11 +36,18 @@ func ValidateAvatarURL(raw string) error {
 	if scheme != "https" && scheme != "http" {
 		return fmt.Errorf("avatar URL scheme must be http or https")
 	}
-	if strings.TrimSpace(u.Host) == "" {
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" {
 		return fmt.Errorf("avatar URL host is required")
 	}
 	if u.User != nil {
 		return fmt.Errorf("avatar URL must not contain credentials")
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		unmapped := addr.Unmap()
+		if unmapped.IsLinkLocalUnicast() || unmapped.IsLinkLocalMulticast() || unmapped.IsUnspecified() {
+			return fmt.Errorf("avatar URL host is not allowed")
+		}
 	}
 	return nil
 }

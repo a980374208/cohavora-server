@@ -37,7 +37,7 @@ func (m *FlexBool) UnmarshalJSON(data []byte) error {
 	return json.Unmarshal(inner, &m.Value)
 }
 
-// FlexInt32 unmarshals either a bare JSON number or a protobuf Int32Value object {"value": ...},
+// FlexInt32 unmarshals a bare JSON number, quoted 32-bit integer string, or {"value": ...} object,
 // and always marshals as a bare JSON number.
 type FlexInt32 struct {
 	Value int32
@@ -59,6 +59,18 @@ func (m *FlexInt32) UnmarshalJSON(data []byte) error {
 	}
 	if isNull {
 		m.Value = 0
+		return nil
+	}
+	if len(inner) > 0 && inner[0] == '"' {
+		var s string
+		if err := json.Unmarshal(inner, &s); err != nil {
+			return err
+		}
+		v, err := strconv.ParseInt(s, 10, 32)
+		if err != nil {
+			return fmt.Errorf("invalid int32 string %q: %w", s, err)
+		}
+		m.Value = int32(v)
 		return nil
 	}
 	return json.Unmarshal(inner, &m.Value)
@@ -152,7 +164,7 @@ func unwrapJSONValue(data []byte) (inner []byte, isNull bool, isWrapper bool, er
 		}
 		valTrimmed := bytes.TrimSpace(val)
 		if bytes.Equal(valTrimmed, []byte("null")) {
-			return nil, true, true, nil
+			return nil, false, true, errors.New("wrapper object \"value\" must not be null")
 		}
 		return valTrimmed, false, true, nil
 	}

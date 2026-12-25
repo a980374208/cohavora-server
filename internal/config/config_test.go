@@ -345,4 +345,25 @@ func TestProdExampleAndComposeManifestSecurity(t *testing.T) {
 	if _, hasKeys := lkDoc["keys"]; hasKeys {
 		t.Fatal("livekit.prod.yaml must not embed static keys")
 	}
+	whSection, _ := lkDoc["webhook"].(map[string]any)
+	whKey, _ := whSection["api_key"].(string)
+	if strings.TrimSpace(whKey) == "" {
+		t.Fatal("livekit.prod.yaml webhook.api_key must be configured to prevent ErrWebHookMissingAPIKey boot loop")
+	}
+
+	t.Setenv("COHAVORA_PUBLIC_TRUSTED_PROXIES", "127.0.0.1, 172.18.0.0/16")
+	t.Setenv("COHAVORA_ADMIN_TRUSTED_PROXIES", "127.0.0.1")
+	cfgWithProxies, err := Load(prodCfgPath)
+	if err != nil {
+		t.Fatalf("Load(%s) with proxy env overrides failed: %v", prodCfgPath, err)
+	}
+	if len(cfgWithProxies.Server.Public.TrustedProxies) != 2 || cfgWithProxies.Server.Public.TrustedProxies[1] != "172.18.0.0/16" {
+		t.Fatalf("unexpected public trustedProxies env override: %v", cfgWithProxies.Server.Public.TrustedProxies)
+	}
+	if len(cfgWithProxies.Server.Admin.TrustedProxies) != 1 || cfgWithProxies.Server.Admin.TrustedProxies[0] != "127.0.0.1" {
+		t.Fatalf("unexpected admin trustedProxies env override: %v", cfgWithProxies.Server.Admin.TrustedProxies)
+	}
+	if !IsLoopbackListenIP("127.0.0.1") || !IsLoopbackListenIP("::1") || !IsLoopbackListenIP("localhost") || IsLoopbackListenIP("0.0.0.0") {
+		t.Fatal("unexpected IsLoopbackListenIP classification")
+	}
 }

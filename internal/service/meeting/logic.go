@@ -95,6 +95,16 @@ func (s *Service) BookMeeting(ctx context.Context, req *dto.BookMeetingReq) (*dt
 	if err := s.meetings.Create(ctx, []*model.MeetingInfo{info}); err != nil {
 		return nil, err
 	}
+	rollbackBookedMeeting := func() {
+		compCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		defer cancel()
+		if delErr := s.meetings.Delete(compCtx, meetingID); delErr != nil && !isNotFoundError(delErr) {
+			logger.FromContext(ctx, s.log).Error("compensate delete booked meeting after setup failure failed",
+				zap.Error(delErr),
+				zap.String("meetingID", meetingID),
+			)
+		}
+	}
 
 	if len(invitees) > 0 {
 		if s.invites != nil {
@@ -106,6 +116,7 @@ func (s *Service) BookMeeting(ctx context.Context, req *dto.BookMeetingReq) (*dt
 				ScheduledTime:  info.ScheduledTime,
 			})
 			if invErr != nil {
+				rollbackBookedMeeting()
 				return nil, invErr
 			}
 			savedInvitees := invitees
@@ -129,12 +140,12 @@ func (s *Service) BookMeeting(ctx context.Context, req *dto.BookMeetingReq) (*dt
 		}
 	}
 
-	s.metrics.IncMeetingCreated()
-
 	detail, err := s.catalog.BuildMeetingDetailWithMetadata(ctx, info, nil, userMap)
 	if err != nil {
+		rollbackBookedMeeting()
 		return nil, err
 	}
+	s.metrics.IncMeetingCreated()
 	return &dto.BookMeetingResp{
 		Detail:       detail,
 		E2EERequired: cloneBoolPtr(info.E2EERequired),
@@ -535,7 +546,7 @@ func (s *Service) JoinMeeting(ctx context.Context, req *dto.JoinMeetingReq) (*dt
 				if err != nil {
 					return err
 				}
-				privileged := isCreatorHostOrCoHost(metaData, info, userID)
+				privileged := isHostOrCoHost(metaData, info, userID)
 				if !isDirectCallMeeting(info) && !privileged {
 					kicked, kErr := s.isParticipantKicked(lockCtx, meetingID, userID)
 					if kErr != nil {
@@ -602,7 +613,7 @@ func (s *Service) JoinMeeting(ctx context.Context, req *dto.JoinMeetingReq) (*dt
 			if isDirectCallMeeting(info) {
 				return errs.ErrMeetingAlreadyCompleted.WrapMsg("direct call has already ended")
 			}
-			if !isCreatorHostOrCoHost(nil, info, userID) {
+			if !isHostOrCoHost(nil, info, userID) {
 				kicked, kErr := s.isParticipantKicked(lockCtx, meetingID, userID)
 				if kErr != nil {
 					return kErr
@@ -784,7 +795,7 @@ func (s *Service) GetMeetingToken(ctx context.Context, req *dto.GetMeetingTokenR
 			}
 			prevBoundSID = boundSID
 			ctxSID := strings.TrimSpace(reqctx.FromContext(runCtx).SessionID)
-			privileged := isCreatorHostOrCoHost(metaData, info, userID)
+			privileged := isHostOrCoHost(metaData, info, userID)
 			// A previously issued token can connect to LiveKit independently
 			// of the join lock while we are reading metadata and the binding.
 			if !inRoom {
@@ -987,11 +998,12 @@ func (s *Service) UpdateMeeting(ctx context.Context, req *dto.UpdateMeetingReq) 
 		if metaErr != nil {
 			return metaErr
 		}
-		if !isCreatorHostOrCoHost(metaData, info, operatorID) {
-			return errs.ErrMeetingAuthCheck.WrapMsg("only creator, host, or co-host can update meeting")
+		opRole := resolveParticipantRole(metaData, info, operatorID)
+		if opRole != RoleHost && opRole != RoleCoHost {
+			return errs.ErrMeetingAuthCheck.WrapMsg("only current host or co-host can update meeting")
 		}
-		if req.InviteeUserIDs != nil && operatorID != info.CreatorUserID {
-			return errs.ErrMeetingAuthCheck.WrapMsg("only creator can manage meeting invitees")
+		if req.InviteeUserIDs != nil && opRole != RoleHost {
+			return errs.ErrMeetingAuthCheck.WrapMsg("only current host can manage meeting invitees")
 		}
 
 		updateFields := make(map[string]any)
@@ -1100,7 +1112,7 @@ func (s *Service) UpdateMeeting(ctx context.Context, req *dto.UpdateMeetingReq) 
 		}
 
 		if req.InviteeUserIDs != nil {
-			cleaned := cleanInvitees(req.InviteeUserIDs, infoCopy.CreatorUserID)
+			cleaned := cleanInvitees(req.InviteeUserIDs, operatorID)
 			updateFields["invitee_user_ids"] = cleaned
 			rollbackFields["invitee_user_ids"] = append([]string(nil), info.InviteeUserIDs...)
 			prevSet := make(map[string]struct{}, len(info.InviteeUserIDs))
@@ -1247,7 +1259,9 @@ func (s *Service) GetMeeting(ctx context.Context, req *dto.GetMeetingReq) (*dto.
 	if info.Status == model.MeetingStatusInProgress {
 		kicked, _ = s.isParticipantKicked(ctx, meetingID, userID)
 	}
-	visible := isCreatorHostOrCoHost(metaData, info, userID) || (!kicked && isInvitee(info, userID))
+	visible := isHostOrCoHost(metaData, info, userID) ||
+		(!kicked && isInvitee(info, userID)) ||
+		(info.Status != model.MeetingStatusInProgress && userID == info.CreatorUserID)
 	if !visible && info.Status == model.MeetingStatusInProgress && s.rtc != nil {
 		inRoom, pErr := isParticipantInRoom(ctx, s.rtc, meetingID, userID)
 		if pErr != nil {
@@ -1268,7 +1282,8 @@ func (s *Service) GetMeeting(ctx context.Context, req *dto.GetMeetingReq) (*dto.
 	return &dto.GetMeetingResp{MeetingDetail: detail}, nil
 }
 
-// GetMeetings lists visible meetings for userID, merging hosted live rooms, persisted records, and batch invitees.
+// GetMeetings lists visible meetings for userID, merging live in-progress rooms (host, co-host,
+// non-kicked invitees, and active in-room participants), persisted records, and batch invitees.
 func (s *Service) GetMeetings(ctx context.Context, req *dto.GetMeetingsReq) (*dto.GetMeetingsResp, error) {
 	if err := s.ensureMeetings(); err != nil {
 		return nil, err
@@ -1301,22 +1316,119 @@ func (s *Service) GetMeetings(ctx context.Context, req *dto.GetMeetingsReq) (*dt
 	orderedIDs := make([]string, 0)
 
 	if wantInProgress {
-		if s.catalog == nil {
+		if s.catalog == nil || s.rtc == nil {
 			return nil, errs.ErrInternalServer.WrapMsg("meeting catalog dependencies unavailable")
 		}
-		hosted, err := s.catalog.GetHostedInProgressMeetings(ctx, userID)
+		dbVisibleInProg, err := s.meetings.FindVisibleMeetings(ctx, userID, []string{model.MeetingStatusInProgress})
 		if err != nil {
 			return nil, err
 		}
-		for _, d := range hosted {
-			if d == nil || d.Info == nil || d.Info.SystemGenerated == nil || d.Info.SystemGenerated.MeetingID == "" {
+		dbInProgByID := make(map[string]*model.MeetingInfo, len(dbVisibleInProg))
+		for _, m := range dbVisibleInProg {
+			if m != nil && m.MeetingID != "" && !isDirectCallMeeting(m) {
+				dbInProgByID[m.MeetingID] = m
+			}
+		}
+
+		var cachedActiveRoomID string
+		if s.eventHub != nil {
+			cachedActiveRoomID, _ = s.eventHub.GetUserInMeeting(ctx, userID)
+		}
+
+		rooms, err := s.rtc.GetAllRooms(ctx)
+		if err != nil {
+			return nil, errs.WrapMsg(err, "current meeting ownership is unavailable")
+		}
+		for _, room := range rooms {
+			if room == nil || room.Name == "" {
 				continue
 			}
-			mID := d.Info.SystemGenerated.MeetingID
+			mID := room.Name
+			metadata := &dto.MeetingMetadata{}
+			metadataErr := json.Unmarshal([]byte(room.Metadata), metadata)
+			if metadataErr == nil {
+				metadataErr = ValidateCatalogMetadata(mID, metadata)
+			}
+
+			roleMatch := false
+			if metadataErr == nil {
+				cd := metadata.Detail.Info.CreatorDefinedMeeting
+				roleMatch = cd.HostUserID == userID || slices.Contains(cd.CoHostUserID, userID)
+			}
+			_, inDBVisible := dbInProgByID[mID]
+			sessionBound := false
+			if !roleMatch && !inDBVisible && metadataErr == nil {
+				if cachedActiveRoomID == mID {
+					sessionBound = true
+				} else if sid, _ := s.getParticipantSession(ctx, mID, userID); sid != "" {
+					sessionBound = true
+				}
+			}
+
+			var inRoomChecked bool
+			var inRoom bool
+			if !roleMatch && !inDBVisible && !sessionBound && metadataErr == nil {
+				pInRoom, pErr := isParticipantInRoom(ctx, s.rtc, mID, userID)
+				if pErr != nil {
+					return nil, pErr
+				}
+				inRoomChecked = true
+				inRoom = pInRoom
+				if !inRoom {
+					continue
+				}
+			}
+
+			info, tErr := s.meetings.TakeCatalog(ctx, mID)
+			if tErr != nil {
+				if errs.ErrRecordNotFound.Is(tErr) {
+					continue
+				}
+				return nil, errs.WrapMsg(tErr, "get in-progress meeting data failed")
+			}
+			if info == nil || info.MeetingID != mID {
+				return nil, errs.ErrInternalServer.WrapMsg("invalid meeting catalog record")
+			}
+			if info.Status != model.MeetingStatusInProgress {
+				continue
+			}
+			if metadataErr != nil {
+				return nil, errs.ErrInternalServer.WrapMsg("current meeting ownership is unavailable")
+			}
+
+			visible := roleMatch
+			if !visible {
+				kicked, kErr := s.isParticipantKicked(ctx, mID, userID)
+				if kErr != nil {
+					return nil, kErr
+				}
+				if !kicked {
+					if isInvitee(info, userID) {
+						visible = true
+					} else {
+						if !inRoomChecked {
+							var pErr error
+							inRoom, pErr = isParticipantInRoom(ctx, s.rtc, mID, userID)
+							if pErr != nil {
+								return nil, pErr
+							}
+						}
+						visible = inRoom
+					}
+				}
+			}
+			if !visible {
+				continue
+			}
+
+			detail, dErr := s.catalog.BuildMeetingDetailWithMetadata(ctx, info, metadata, nil)
+			if dErr != nil {
+				return nil, dErr
+			}
 			if _, exists := byID[mID]; !exists {
 				orderedIDs = append(orderedIDs, mID)
 			}
-			byID[mID] = d
+			byID[mID] = detail
 		}
 	}
 
@@ -1432,6 +1544,7 @@ func (s *Service) LeaveMeeting(ctx context.Context, req *dto.LeaveMeetingReq) (*
 				return err
 			}
 		}
+		s.revokeUserAgentsInRoom(ctx, meetingID, userID)
 		return nil
 	})
 	if err != nil {
@@ -1614,7 +1727,7 @@ func (s *Service) GetPersonalMeetingSettings(ctx context.Context, req *dto.GetPe
 	if metaErr != nil {
 		return nil, metaErr
 	}
-	if !isDirectCallMeeting(info) && operatorID != targetUserID && !isCreatorHostOrCoHost(metaData, info, operatorID) {
+	if !isDirectCallMeeting(info) && operatorID != targetUserID && !isHostOrCoHost(metaData, info, operatorID) {
 		return nil, errs.ErrMeetingAuthCheck.WrapMsg("only self, host, or co-host can read personal meeting settings")
 	}
 
@@ -1973,6 +2086,7 @@ func (s *Service) RemoveMeetingParticipants(ctx context.Context, req *dto.Remove
 				_ = s.invites.CancelPendingMeetingInvite(ctx, meetingID, uid)
 			}
 			s.clearUserInMeetingAndMarkIdle(ctx, uid, meetingID)
+			s.revokeUserAgentsInRoom(ctx, meetingID, uid)
 		}
 
 		if len(removedSet) > 0 && metaData != nil {
@@ -2290,7 +2404,7 @@ func (s *Service) CleanPreviousMeetings(ctx context.Context, req *dto.CleanPrevi
 		}
 	}
 
-	if s.eventHub != nil {
+	if s.eventHub != nil && !(unbounded && s.agentRevoker != nil) {
 		if state, _, stateErr := s.eventHub.GetUserMeetingState(ctx, userID); stateErr == nil && state == events.MeetingPresenceConfirmedIdle {
 			if unbounded {
 				s.clearUserInMeeting(ctx, userID, "")
@@ -2321,6 +2435,9 @@ func (s *Service) CleanPreviousMeetings(ctx context.Context, req *dto.CleanPrevi
 			boundSID, sErr := s.getParticipantSession(ctx, meetingID, userID)
 			hasBound := sErr == nil && boundSID != ""
 			if !inRoom && !hasBound {
+				if unbounded && s.agentRevoker != nil {
+					s.revokeUserAgentsInRoom(ctx, meetingID, userID)
+				}
 				continue
 			}
 
@@ -2349,6 +2466,7 @@ func (s *Service) CleanPreviousMeetings(ctx context.Context, req *dto.CleanPrevi
 			if s.invites != nil {
 				_ = s.invites.CancelPendingMeetingInvite(ctx, meetingID, userID)
 			}
+			s.revokeUserAgentsInRoom(ctx, meetingID, userID)
 		}
 	}
 

@@ -5,6 +5,7 @@ package contract_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -14,8 +15,19 @@ import (
 	"testing"
 	"time"
 
-	"github.com/a980374208/cohavora-server/internal/pkg/apiresp"
+	"github.com/gin-gonic/gin"
+	jwtv5 "github.com/golang-jwt/jwt/v5"
+
+	"github.com/a980374208/cohavora-server/internal/config"
+	"github.com/a980374208/cohavora-server/internal/dto"
 	"github.com/a980374208/cohavora-server/internal/pkg/errs"
+	"github.com/a980374208/cohavora-server/internal/pkg/jwt"
+	"github.com/a980374208/cohavora-server/internal/pkg/metrics"
+	"github.com/a980374208/cohavora-server/internal/repo/model"
+	adminsvc "github.com/a980374208/cohavora-server/internal/service/admin"
+	"github.com/a980374208/cohavora-server/internal/transport/adminhttp"
+	"github.com/a980374208/cohavora-server/internal/transport/mw"
+	"github.com/a980374208/cohavora-server/internal/transport/publichttp"
 )
 
 type routeSpec struct {
@@ -272,68 +284,148 @@ func verifyMetricsContract(t *testing.T, client *http.Client, baseURL string) {
 	}
 }
 
-func writeJSONEnvelope(w http.ResponseWriter, status int, payload any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(payload)
+type contractStubAuthService struct{}
+
+func (contractStubAuthService) LoginWithSession(_ context.Context, _ *dto.LoginWithSessionReq) (*dto.LoginWithSessionResp, error) {
+	return &dto.LoginWithSessionResp{AccessToken: "tok", RefreshToken: "rt"}, nil
+}
+
+func (contractStubAuthService) RefreshToken(_ context.Context, _ *dto.RefreshTokenReq) (*dto.RefreshTokenResp, error) {
+	return &dto.RefreshTokenResp{AccessToken: "tok2", RefreshToken: "rt2"}, nil
+}
+
+func (contractStubAuthService) ListUserSessions(_ context.Context, _ *dto.ListUserSessionsReq) (*dto.ListUserSessionsResp, error) {
+	return &dto.ListUserSessionsResp{Sessions: []dto.SessionDTO{}}, nil
+}
+
+func (contractStubAuthService) RevokeSession(_ context.Context, _ *dto.RevokeSessionReq) (*dto.RevokeSessionResp, error) {
+	return &dto.RevokeSessionResp{Revoked: true}, nil
+}
+
+func (contractStubAuthService) LogoutSession(_ context.Context, _ *dto.LogoutSessionReq) (*dto.LogoutSessionResp, error) {
+	return &dto.LogoutSessionResp{Revoked: true}, nil
+}
+
+func (contractStubAuthService) ChangePassword(_ context.Context, _ *dto.ChangePasswordReq) (*dto.ChangePasswordResp, error) {
+	return &dto.ChangePasswordResp{}, nil
+}
+
+func (contractStubAuthService) ValidateAccessToken(_ context.Context, req *dto.ValidateAccessTokenReq) (*dto.ValidateAccessTokenResp, error) {
+	if req != nil && req.Token != "" {
+		return &dto.ValidateAccessTokenResp{
+			UserID:        "10000",
+			SessionID:     "sess_contract_1",
+			DeviceID:      "dev_contract_1",
+			Platform:      "windows",
+			PlatformGroup: "desktop",
+			TokenVersion:  1,
+			AuthEpoch:     1,
+		}, nil
+	}
+	return nil, errs.ErrTokenInvalid.WrapMsg("invalid token")
+}
+
+func (contractStubAuthService) AckSessionVersion(_ context.Context, _ *dto.AckSessionVersionReq) (*dto.AckSessionVersionResp, error) {
+	return &dto.AckSessionVersionResp{Ok: true}, nil
+}
+
+type contractFounderAdapter struct {
+	svc *adminsvc.Service
+}
+
+func (a *contractFounderAdapter) VerifyFounderToken(ctx context.Context, rawToken string) (*model.User, error) {
+	return a.svc.VerifyFounderToken(ctx, rawToken)
+}
+
+func (a *contractFounderAdapter) FoundersCount() int {
+	return a.svc.GetMe(context.Background(), nil).FoundersCount
+}
+
+func assertRegisteredGinRoutesMatch(t *testing.T, label string, got gin.RoutesInfo, want []routeSpec) {
+	t.Helper()
+	gotSet := make(map[routeSpec]struct{}, len(got))
+	for _, r := range got {
+		gotSet[routeSpec{Method: r.Method, Path: r.Path}] = struct{}{}
+	}
+	wantSet := make(map[routeSpec]struct{}, len(want))
+	for _, r := range want {
+		wantSet[r] = struct{}{}
+		if _, ok := gotSet[r]; !ok {
+			t.Fatalf("%s router is missing frozen contract route %s %s", label, r.Method, r.Path)
+		}
+	}
+	for r := range gotSet {
+		if _, ok := wantSet[r]; !ok {
+			t.Fatalf("%s router registered undocumented route %s %s outside frozen contract", label, r.Method, r.Path)
+		}
+	}
 }
 
 func TestOfflineHTTPContractHarness(t *testing.T) {
-	publicMux := http.NewServeMux()
-	publicMux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		writeJSONEnvelope(w, http.StatusOK, apiresp.Success(map[string]string{"status": "ok"}))
+	gin.SetMode(gin.TestMode)
+
+	const publicSecret = "contract-test-public-jwt-signing-secret-32bytes!"
+	const adminSecret = "contract-test-admin-jwt-signing-secret-32bytes!!"
+
+	tokCfg := config.TokenConfig{Secret: publicSecret}.Normalized(1)
+	publicJWT := jwt.NewManager(jwt.Options{
+		Secret:  publicSecret,
+		Expires: time.Hour,
 	})
-	publicMux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
-		writeJSONEnvelope(w, http.StatusOK, apiresp.Success(map[string]string{"status": "ready"}))
-	})
-	publicMux.HandleFunc("/user/login", func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			DeviceID string `json:"deviceID"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.DeviceID) == "" {
-			writeJSONEnvelope(w, http.StatusOK, apiresp.FromError(errs.NewCodeError(errs.ArgsError, "deviceID required")))
-			return
-		}
-		writeJSONEnvelope(w, http.StatusOK, apiresp.Success(map[string]string{"token": "mock"}))
-	})
-	publicMux.HandleFunc("/meeting/get_meetings", func(w http.ResponseWriter, r *http.Request) {
-		if strings.TrimSpace(r.Header.Get("token")) == "" {
-			writeJSONEnvelope(w, http.StatusOK, apiresp.FromError(errs.NewCodeError(errs.TokenInvalidError, "missing token")))
-			return
-		}
-		writeJSONEnvelope(w, http.StatusOK, apiresp.Success(map[string]any{"meetingDetails": []any{}}))
-	})
-	publicMux.HandleFunc("/ws/events", func(w http.ResponseWriter, r *http.Request) {
-		tok := strings.TrimSpace(r.Header.Get("token"))
-		statusCode, msg := "token_invalid", "invalid or expired token"
-		if tok == "expired" {
-			statusCode, msg = "token_expired", "access token expired"
-		}
-		w.Header().Set("X-Api-Status-Code", statusCode)
-		w.Header().Set("X-Api-Message", msg)
-		writeJSONEnvelope(w, http.StatusUnauthorized, map[string]any{
-			"code":    statusCode,
-			"errCode": errs.TokenInvalidError,
-			"message": msg,
-		})
+	adminJWT := jwt.NewManager(jwt.Options{
+		Secret:  adminSecret,
+		Expires: time.Hour,
 	})
 
-	adminMux := http.NewServeMux()
-	adminMux.HandleFunc("/admin/me", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-store")
-		writeJSONEnvelope(w, http.StatusUnauthorized, apiresp.FromError(errs.NewCodeError(errs.TokenInvalidError, "missing admin token")))
+	authStub := contractStubAuthService{}
+	authMW := mw.NewAuthMiddleware(mw.AuthOptions{
+		JWT:         publicJWT,
+		Validator:   authStub,
+		TokenConfig: tokCfg,
 	})
+
+	reg := metrics.NewRegistry()
+
+	publicEngine := gin.New()
+	publicEngine.Use(gin.Recovery())
+	publicEngine.Use(reg.GinMiddleware("public"))
+	publicEngine.GET("/healthz", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"status": "ok"})
+	})
+	publicEngine.GET("/readyz", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"status": "ok"})
+	})
+	publichttp.RegisterRoutes(publicEngine, publichttp.RouterDeps{
+		Auth:             authMW,
+		AuthService:      authStub,
+		LiveKitAPIKey:    "contract-lk-api-key",
+		LiveKitAPISecret: "contract-lk-api-secret-0123456789abcdef",
+	})
+
+	allExpectedPublic := append(append([]routeSpec(nil), publicBusinessRoutes...), publicProbeRoutes...)
+	assertRegisteredGinRoutesMatch(t, "public(:11102)", publicEngine.Routes(), allExpectedPublic)
+
+	adminCore := adminsvc.NewService(adminsvc.Options{
+		AdminJWT:    adminJWT,
+		OrgFounders: []string{"founder_1"},
+		Metrics:     reg,
+	})
+	founderVerifier := &contractFounderAdapter{svc: adminCore}
+	adminEngine := gin.New()
+	adminEngine.Use(gin.Recovery())
+	adminEngine.Use(reg.GinMiddleware("admin"))
+	adminhttp.RegisterRoutes(adminEngine, adminhttp.RouterDeps{
+		Verifier:              founderVerifier,
+		DisablePublicRegister: true,
+	})
+	assertRegisteredGinRoutesMatch(t, "admin(:11022)", adminEngine.Routes(), adminBusinessRoutes)
 
 	metricsMux := http.NewServeMux()
-	metricsMux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, "# HELP cohavora_up Service liveness gauge.\n# TYPE cohavora_up gauge\ncohavora_up 1\n")
-	})
+	metricsMux.Handle("/metrics", reg.Handler())
 
-	publicSrv := httptest.NewServer(publicMux)
+	publicSrv := httptest.NewServer(publicEngine)
 	defer publicSrv.Close()
-	adminSrv := httptest.NewServer(adminMux)
+	adminSrv := httptest.NewServer(adminEngine)
 	defer adminSrv.Close()
 	metricsSrv := httptest.NewServer(metricsMux)
 	defer metricsSrv.Close()
@@ -343,10 +435,56 @@ func TestOfflineHTTPContractHarness(t *testing.T) {
 	verifyAdminContract(t, client, adminSrv.URL)
 	verifyMetricsContract(t, client, metricsSrv.URL)
 
-	// Verify expired token hint header contract on /ws/events.
-	resp, _ := doRequest(t, client, http.MethodGet, publicSrv.URL+"/ws/events", nil, map[string]string{"token": "expired"})
+	// Verify real CheckTokenWS expired-JWT hint header contract on /ws/events.
+	now := time.Now().UTC()
+	expiredClaims := jwt.AccessClaims{
+		UserID:        "10000",
+		SessionID:     "sess_contract_1",
+		DeviceID:      "dev_contract_1",
+		Platform:      "windows",
+		PlatformGroup: "desktop",
+		TokenVersion:  1,
+		AuthEpoch:     1,
+		TokenType:     "access",
+		RegisteredClaims: jwtv5.RegisteredClaims{
+			ID:        "jti-expired-contract",
+			ExpiresAt: jwtv5.NewNumericDate(now.Add(-2 * time.Minute)),
+			IssuedAt:  jwtv5.NewNumericDate(now.Add(-10 * time.Minute)),
+		},
+	}
+	expiredTok, err := jwtv5.NewWithClaims(jwtv5.SigningMethodHS256, expiredClaims).SignedString([]byte(publicSecret))
+	if err != nil {
+		t.Fatalf("sign expired contract token: %v", err)
+	}
+	resp, _ := doRequest(t, client, http.MethodGet, publicSrv.URL+"/ws/events", nil, map[string]string{"token": expiredTok})
 	if resp.StatusCode != http.StatusUnauthorized || resp.Header.Get("X-Api-Status-Code") != "token_expired" {
-		t.Fatalf("expired /ws/events status=%d hdr=%q", resp.StatusCode, resp.Header.Get("X-Api-Status-Code"))
+		t.Fatalf("expired /ws/events status=%d hdr=%q, want 401 token_expired", resp.StatusCode, resp.Header.Get("X-Api-Status-Code"))
+	}
+
+	// Verify real bindOptionalJSON rejects malformed JSON body on /user/logout with ArgsError instead of swallowing it.
+	validTok, _, _, err := publicJWT.CreateAccessToken(jwt.AccessClaims{
+		UserID:        "10000",
+		SessionID:     "sess_contract_1",
+		DeviceID:      "dev_contract_1",
+		Platform:      "windows",
+		PlatformGroup: "desktop",
+		TokenVersion:  1,
+		AuthEpoch:     1,
+	}, time.Hour)
+	if err != nil {
+		t.Fatalf("CreateAccessToken: %v", err)
+	}
+	badLogoutResp, badLogoutRaw := doRequest(t, client, http.MethodPost, publicSrv.URL+"/user/logout",
+		[]byte(`{"sessionID":`), map[string]string{"token": validTok})
+	if badLogoutResp.StatusCode >= http.StatusInternalServerError {
+		t.Fatalf("POST /user/logout malformed JSON returned 5xx: %d %s", badLogoutResp.StatusCode, badLogoutRaw)
+	}
+	var badLogoutEnv apiEnvelope
+	if err := json.Unmarshal(badLogoutRaw, &badLogoutEnv); err != nil {
+		t.Fatalf("POST /user/logout invalid JSON envelope: %v (%s)", err, badLogoutRaw)
+	}
+	if badLogoutEnv.ErrCode != errs.ArgsError {
+		t.Fatalf("POST /user/logout malformed JSON errCode = %d, want %d (%s)", badLogoutEnv.ErrCode, errs.ArgsError, badLogoutRaw)
 	}
 }
 

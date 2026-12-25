@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 
 	"go.mongodb.org/mongo-driver/mongo"
 
@@ -71,21 +72,39 @@ func (s *meetingStore) TakeWithError(ctx context.Context, meetingID string) (*mo
 	if meetingID == "" {
 		return nil, errs.ErrRecordNotFound.WrapMsg("meeting not found")
 	}
+	if repo.IsInTransaction(ctx) {
+		return s.db.Take(ctx, meetingID)
+	}
 	if s.cache != nil {
 		if m, err := s.cache.GetMeeting(ctx, meetingID); err == nil && m != nil {
 			return m, nil
 		}
 	}
 	return s.meetingGroup.Do(meetingID, func() (*model.MeetingInfo, error) {
-		m, err := s.db.Take(ctx, meetingID)
+		loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		m, err := s.db.Take(loadCtx, meetingID)
 		if err != nil {
 			return nil, err
 		}
 		if s.cache != nil && m != nil {
-			_ = s.cache.SetMeeting(ctx, m)
+			_ = s.cache.SetMeeting(loadCtx, m)
 		}
 		return m, nil
 	})
+}
+
+func (s *meetingStore) normalizeCatalogResult(m *model.MeetingInfo, err error) (*model.MeetingInfo, error) {
+	if err != nil {
+		if errs.ErrRecordNotFound.Is(err) || errors.Is(err, mongo.ErrNoDocuments) {
+			return nil, errs.ErrRecordNotFound.WrapMsg("meeting not found")
+		}
+		return nil, err
+	}
+	if m != nil && m.MeetingType == model.MeetingTypeDirectCall {
+		return nil, errs.ErrRecordNotFound.WrapMsg("meeting not found")
+	}
+	return m, nil
 }
 
 func (s *meetingStore) TakeCatalog(ctx context.Context, meetingID string) (*model.MeetingInfo, error) {
@@ -93,19 +112,16 @@ func (s *meetingStore) TakeCatalog(ctx context.Context, meetingID string) (*mode
 	if meetingID == "" {
 		return nil, errs.ErrRecordNotFound.WrapMsg("meeting not found")
 	}
+	if repo.IsInTransaction(ctx) {
+		m, err := s.db.TakeCatalog(ctx, meetingID)
+		return s.normalizeCatalogResult(m, err)
+	}
 	// Catalog ownership queries must read fresh DB state and never consult or populate session cache.
 	return s.catalogGroup.Do(meetingID, func() (*model.MeetingInfo, error) {
-		m, err := s.db.TakeCatalog(ctx, meetingID)
-		if err != nil {
-			if errs.ErrRecordNotFound.Is(err) || errors.Is(err, mongo.ErrNoDocuments) {
-				return nil, errs.ErrRecordNotFound.WrapMsg("meeting not found")
-			}
-			return nil, err
-		}
-		if m != nil && m.MeetingType == model.MeetingTypeDirectCall {
-			return nil, errs.ErrRecordNotFound.WrapMsg("meeting not found")
-		}
-		return m, nil
+		loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		m, err := s.db.TakeCatalog(loadCtx, meetingID)
+		return s.normalizeCatalogResult(m, err)
 	})
 }
 
@@ -113,6 +129,16 @@ func (s *meetingStore) FindByMeetingIDs(ctx context.Context, meetingIDs []string
 	cleanIDs := deduplicateNonEmpty(meetingIDs)
 	if len(cleanIDs) == 0 {
 		return []*model.MeetingInfo{}, nil
+	}
+	if repo.IsInTransaction(ctx) {
+		loaded, err := s.db.FindByMeetingIDs(ctx, cleanIDs)
+		if err != nil {
+			return nil, err
+		}
+		if loaded == nil {
+			return []*model.MeetingInfo{}, nil
+		}
+		return loaded, nil
 	}
 
 	var hits map[string]*model.MeetingInfo

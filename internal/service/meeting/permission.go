@@ -138,11 +138,7 @@ func canEndOrCancelMeeting(meta *dto.MeetingMetadata, info *model.MeetingInfo, o
 	if operatorID == "" {
 		return false
 	}
-	if resolveParticipantRole(meta, info, operatorID) == RoleHost {
-		return true
-	}
-	creatorID, _, _ := resolveHostIDs(meta, info)
-	return creatorID != "" && operatorID == creatorID
+	return resolveParticipantRole(meta, info, operatorID) == RoleHost
 }
 
 func isDirectCallRoom(_ *dto.MeetingMetadata, info *model.MeetingInfo) bool {
@@ -168,15 +164,9 @@ func buildParticipantMediaGrant(meta *dto.MeetingMetadata, info *model.MeetingIn
 	)
 }
 
-func isCreatorHostOrCoHost(meta *dto.MeetingMetadata, info *model.MeetingInfo, userID string) bool {
-	if userID == "" {
-		return false
-	}
-	creatorID, hostID, coHosts := resolveHostIDs(meta, info)
-	if userID == creatorID || userID == hostID {
-		return true
-	}
-	return slices.Contains(coHosts, userID)
+func isHostOrCoHost(meta *dto.MeetingMetadata, info *model.MeetingInfo, userID string) bool {
+	role := resolveParticipantRole(meta, info, userID)
+	return role == RoleHost || role == RoleCoHost
 }
 
 func isCurrentHost(meta *dto.MeetingMetadata, info *model.MeetingInfo, userID string) bool {
@@ -260,12 +250,11 @@ func redactPasswordIfUnauthorized(detail *dto.MeetingInfoSetting, userID string)
 	if cd.Password != "" {
 		cd.HasPassword = true
 	}
-	creatorID := ""
-	if detail.Info.SystemGenerated != nil {
-		creatorID = detail.Info.SystemGenerated.CreatorUserID
+	effectiveHost := strings.TrimSpace(cd.HostUserID)
+	if effectiveHost == "" && detail.Info.SystemGenerated != nil {
+		effectiveHost = strings.TrimSpace(detail.Info.SystemGenerated.CreatorUserID)
 	}
-	hostID := cd.HostUserID
-	if userID != hostID && userID != creatorID {
+	if userID != effectiveHost {
 		cd.Password = ""
 	}
 }

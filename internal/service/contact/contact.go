@@ -1295,7 +1295,7 @@ func (s *service) HandleContactRequest(ctx context.Context, req *dto.HandleConta
 	if record.ToUserID != opID {
 		return nil, errs.ErrMeetingAuthCheck.WrapMsg("not authorized to handle this contact request")
 	}
-	if record.Status != model.ContactRequestPending && !(req.Accept && record.Status == model.ContactRequestAccepting) {
+	if record.Status != model.ContactRequestPending {
 		return nil, errs.ErrContactRequestAlreadyHandled.WrapMsg("contact request already handled")
 	}
 
@@ -1303,16 +1303,6 @@ func (s *service) HandleContactRequest(ctx context.Context, req *dto.HandleConta
 	newStatus := model.ContactRequestRejected
 	if req.Accept {
 		newStatus = model.ContactRequestAccepted
-		if record.Status == model.ContactRequestPending {
-			claimed, err := s.contacts.UpdateRequestStatus(ctx, reqID, model.ContactRequestPending, model.ContactRequestAccepting, 0)
-			if err != nil {
-				return nil, err
-			}
-			if !claimed {
-				return nil, errs.ErrContactRequestAlreadyHandled.WrapMsg("contact request is being handled")
-			}
-			record.Status = model.ContactRequestAccepting
-		}
 	}
 	users, err := s.users.FindByUserIDs(ctx, []string{record.FromUserID, record.ToUserID})
 	if err != nil {
@@ -1340,23 +1330,40 @@ func (s *service) HandleContactRequest(ctx context.Context, req *dto.HandleConta
 	if err != nil {
 		return nil, err
 	}
+
 	var relTo, relFrom *model.ContactRelation
-	if req.Accept {
-		relTo, err = s.contacts.EnsurePersonalContact(ctx, record.ToUserID, record.FromUserID)
-		if err != nil {
+	runAtomic := func(txCtx context.Context) error {
+		updated, uErr := s.contacts.UpdateRequestStatus(txCtx, reqID, model.ContactRequestPending, newStatus, now)
+		if uErr != nil {
+			return uErr
+		}
+		if !updated {
+			return errs.ErrContactRequestAlreadyHandled.WrapMsg("contact request already handled")
+		}
+		if req.Accept {
+			var relErr error
+			relTo, relErr = s.contacts.EnsurePersonalContact(txCtx, record.ToUserID, record.FromUserID)
+			if relErr != nil {
+				return relErr
+			}
+			relFrom, relErr = s.contacts.EnsurePersonalContact(txCtx, record.FromUserID, record.ToUserID)
+			if relErr != nil {
+				return relErr
+			}
+		}
+		return nil
+	}
+	if s.txRunner != nil {
+		if err := s.txRunner.Transaction(ctx, runAtomic); err != nil {
 			return nil, err
 		}
-		relFrom, err = s.contacts.EnsurePersonalContact(ctx, record.FromUserID, record.ToUserID)
-		if err != nil {
+	} else {
+		if err := runAtomic(ctx); err != nil {
+			if !errs.IsCode(err, errs.ContactRequestAlreadyHandledError) {
+				_, _ = s.contacts.UpdateRequestStatus(context.WithoutCancel(ctx), reqID, newStatus, model.ContactRequestPending, 0)
+			}
 			return nil, err
 		}
-	}
-	updated, err := s.contacts.UpdateRequestStatus(ctx, reqID, record.Status, newStatus, now)
-	if err != nil {
-		return nil, err
-	}
-	if !updated {
-		return nil, errs.ErrContactRequestAlreadyHandled.WrapMsg("contact request already handled")
 	}
 	record.Status = newStatus
 	record.HandledAt = now

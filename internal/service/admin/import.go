@@ -16,6 +16,7 @@ import (
 	"github.com/a980374208/cohavora-server/internal/dto"
 	"github.com/a980374208/cohavora-server/internal/pkg/errs"
 	"github.com/a980374208/cohavora-server/internal/pkg/password"
+	"github.com/a980374208/cohavora-server/internal/pkg/safe"
 	"github.com/a980374208/cohavora-server/internal/pkg/urlguard"
 	"github.com/a980374208/cohavora-server/internal/pkg/xlsx"
 	"github.com/a980374208/cohavora-server/internal/repo"
@@ -417,7 +418,7 @@ func (s *Service) hashImportPasswords(ctx context.Context, items []preparedImpor
 	)
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
-		go func() {
+		safe.Go(poolCtx, s.log, "admin.import_bcrypt_worker", nil, func(context.Context) {
 			defer wg.Done()
 			for idx := range jobs {
 				if poolCtx.Err() != nil {
@@ -433,7 +434,7 @@ func (s *Service) hashImportPasswords(ctx context.Context, items []preparedImpor
 				}
 				items[idx].hashedPassword = hashed
 			}
-		}()
+		})
 	}
 	wg.Wait()
 	if firstErr != nil {
@@ -514,16 +515,20 @@ func (s *Service) createImportedUser(
 		return "", errs.ErrInternalServer.WrapMsg("allocated userID is empty")
 	}
 
-	empNo := strings.TrimSpace(item.row.EmployeeNo)
-	if empNo == "" {
-		empNo, err = s.contacts.AllocateEmployeeNo(ctx)
+	var empNo string
+	var orgCode string
+	if len(deptIDs) > 0 {
+		empNo = strings.TrimSpace(item.row.EmployeeNo)
+		if empNo == "" {
+			empNo, err = s.contacts.AllocateEmployeeNo(ctx)
+			if err != nil {
+				return "", err
+			}
+		}
+		orgCode, err = ensureOrgCode()
 		if err != nil {
 			return "", err
 		}
-	}
-	orgCode, err := ensureOrgCode()
-	if err != nil {
-		return "", err
 	}
 
 	nickname := strings.TrimSpace(item.row.Nickname)
@@ -561,22 +566,21 @@ func (s *Service) createImportedUser(
 		if err := s.contacts.SetUserDepartments(ctx, userID, deptIDs, item.isLeader); err != nil {
 			return "", err
 		}
-	}
-	rec := &model.OrgEmployeeRecord{
-		RecordID:   "emprec_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16],
-		OrgCode:    orgCode,
-		EmployeeNo: empNo,
-		UserID:     userID,
-		Account:    u.Account,
-		Nickname:   u.Nickname,
-		JobTitle:   u.JobTitle,
-		DeptNames:  append([]string(nil), deptNames...),
-		Status:     model.OrgEmployeeStatusActive,
-		JoinedAt:   now,
-	}
-	markDirty()
-	if err := s.contacts.CreateEmployeeRecord(ctx, rec); err != nil {
-		return "", err
+		rec := &model.OrgEmployeeRecord{
+			RecordID:   "emprec_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16],
+			OrgCode:    orgCode,
+			EmployeeNo: empNo,
+			UserID:     userID,
+			Account:    u.Account,
+			Nickname:   u.Nickname,
+			JobTitle:   u.JobTitle,
+			DeptNames:  append([]string(nil), deptNames...),
+			Status:     model.OrgEmployeeStatusActive,
+			JoinedAt:   now,
+		}
+		if err := s.contacts.CreateEmployeeRecord(ctx, rec); err != nil {
+			return "", err
+		}
 	}
 
 	if txEffects != nil {
@@ -627,10 +631,24 @@ func (s *Service) updateImportedUser(
 		updateFields["avatar_url"] = v
 	}
 
-	allocatedNewEmpNo := false
-	if strings.TrimSpace(u.EmployeeNo) == "" {
+	wasInOrg := len(u.PrimaryDeptIDs) > 0
+	if !wasInOrg {
+		if existingMemberships, mErr := s.contacts.ListUserDepartments(ctx, u.UserID); mErr == nil && len(existingMemberships) > 0 {
+			wasInOrg = true
+		}
+	}
+	nowInOrg := wasInOrg || len(deptIDs) > 0
+
+	// Align with org/wal.go employee record state machine:
+	// - Entering or re-entering org (!wasInOrg && len(deptIDs) > 0), or backfilling missing employeeNo for an active org member:
+	//   allocate a brand-new employeeNo (never reusing a removed employee's archived employeeNo) and create a new Active record.
+	// - Staying in org (wasInOrg): refresh the existing Active employee record.
+	// - External non-org user remaining outside org (!wasInOrg && len(deptIDs) == 0): do not allocate employeeNo or create org record.
+	needCreateRecord := false
+	if (!wasInOrg && len(deptIDs) > 0) || (wasInOrg && strings.TrimSpace(u.EmployeeNo) == "") {
+		prevEmpNo := strings.TrimSpace(u.EmployeeNo)
 		empNo := strings.TrimSpace(item.row.EmployeeNo)
-		if empNo == "" {
+		if empNo == "" || (prevEmpNo != "" && empNo == prevEmpNo) {
 			var err error
 			empNo, err = s.contacts.AllocateEmployeeNo(ctx)
 			if err != nil {
@@ -639,7 +657,7 @@ func (s *Service) updateImportedUser(
 		}
 		u.EmployeeNo = empNo
 		updateFields["employee_no"] = empNo
-		allocatedNewEmpNo = true
+		needCreateRecord = true
 	}
 
 	if len(deptIDs) > 0 {
@@ -701,7 +719,7 @@ func (s *Service) updateImportedUser(
 		}
 	}
 
-	if allocatedNewEmpNo {
+	if needCreateRecord {
 		orgCode, err := ensureOrgCode()
 		if err != nil {
 			return "", err
@@ -722,7 +740,7 @@ func (s *Service) updateImportedUser(
 		if err := s.contacts.CreateEmployeeRecord(ctx, rec); err != nil {
 			return "", err
 		}
-	} else {
+	} else if nowInOrg {
 		markDirty()
 		if err := s.contacts.UpdateActiveEmployeeRecord(ctx, u.UserID, u.Nickname, u.JobTitle, deptNames); err != nil {
 			return "", err
