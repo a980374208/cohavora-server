@@ -2,7 +2,7 @@
 
 [English](README.md) · **简体中文**
 
-Cohavora Server 是用 [Go](go.mod) 独立实现的服务端，支持 Windows、Linux、Android 和 HarmonyOS 客户端。一个可执行文件提供登录、联系人、通话、会议控制、实时事件和管理控制台，音视频由 LiveKit 传输。
+Cohavora Server 是参考 OpenMeeting 业务逻辑以 [Go](go.mod) 独立实现的服务端，支持 Windows、Linux、Android 和 HarmonyOS 客户端。一个可执行文件提供登录、联系人、通话、会议控制、实时事件和管理控制台，音视频由 LiveKit 传输。
 
 [快速开始](#快速开始) · [源码运行](#源码运行) · [配置](#配置) · [接口](#接口) · [运维](#运维) · [开发](#开发)
 

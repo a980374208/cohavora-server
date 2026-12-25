@@ -2,7 +2,7 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-Cohavora Server is a clean-room [Go](go.mod) backend for the Cohavora Windows, Linux, Android and HarmonyOS clients. One binary handles sign-in, contacts, calls, meeting controls, real-time events and the admin console. LiveKit carries the audio and video.
+Cohavora Server is a clean-room [Go](go.mod) backend for the Cohavora Windows, Linux, Android and HarmonyOS clients, independently implemented with reference to OpenMeeting's business logic. One binary handles sign-in, contacts, calls, meeting controls, real-time events and the admin console. LiveKit carries the audio and video.
 
 [Quick start](#quick-start) · [Run from source](#run-from-source) · [Configuration](#configuration) · [API](#api) · [Operations](#operations) · [Development](#development)
 
