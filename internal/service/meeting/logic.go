@@ -1330,9 +1330,13 @@ func (s *Service) GetMeetings(ctx context.Context, req *dto.GetMeetingsReq) (*dt
 			}
 		}
 
-		var cachedActiveRoomID string
+		presenceState := events.MeetingPresenceUnknown
+		var activeRoomID string
 		if s.eventHub != nil {
-			cachedActiveRoomID, _ = s.eventHub.GetUserInMeeting(ctx, userID)
+			if state, roomID, stateErr := s.eventHub.GetUserMeetingState(ctx, userID); stateErr == nil {
+				presenceState = state
+				activeRoomID = roomID
+			}
 		}
 
 		rooms, err := s.rtc.GetAllRooms(ctx)
@@ -1356,26 +1360,35 @@ func (s *Service) GetMeetings(ctx context.Context, req *dto.GetMeetingsReq) (*dt
 				roleMatch = cd.HostUserID == userID || slices.Contains(cd.CoHostUserID, userID)
 			}
 			_, inDBVisible := dbInProgByID[mID]
-			sessionBound := false
-			if !roleMatch && !inDBVisible && metadataErr == nil {
-				if cachedActiveRoomID == mID {
-					sessionBound = true
-				} else if sid, _ := s.getParticipantSession(ctx, mID, userID); sid != "" {
-					sessionBound = true
-				}
-			}
 
 			var inRoomChecked bool
 			var inRoom bool
-			if !roleMatch && !inDBVisible && !sessionBound && metadataErr == nil {
-				pInRoom, pErr := isParticipantInRoom(ctx, s.rtc, mID, userID)
-				if pErr != nil {
-					return nil, pErr
-				}
-				inRoomChecked = true
-				inRoom = pInRoom
-				if !inRoom {
+			if !roleMatch && !inDBVisible && metadataErr == nil {
+				switch presenceState {
+				case events.MeetingPresenceConfirmedIdle:
 					continue
+				case events.MeetingPresenceInMeeting:
+					if mID != activeRoomID {
+						continue
+					}
+				default:
+					if room.GetNumParticipants() == 0 {
+						continue
+					}
+					pInRoom, pErr := isParticipantInRoom(ctx, s.rtc, mID, userID)
+					if pErr != nil {
+						logger.FromContext(ctx, s.log).Warn("probe unrelated room participant during GetMeetings failed; skipping room",
+							zap.Error(pErr),
+							zap.String("meetingID", mID),
+							zap.String("userID", userID),
+						)
+						continue
+					}
+					inRoomChecked = true
+					inRoom = pInRoom
+					if !inRoom {
+						continue
+					}
 				}
 			}
 
@@ -1407,11 +1420,17 @@ func (s *Service) GetMeetings(ctx context.Context, req *dto.GetMeetingsReq) (*dt
 						visible = true
 					} else {
 						if !inRoomChecked {
-							var pErr error
-							inRoom, pErr = isParticipantInRoom(ctx, s.rtc, mID, userID)
-							if pErr != nil {
-								return nil, pErr
+							if presenceState == events.MeetingPresenceConfirmedIdle ||
+								(presenceState == events.MeetingPresenceInMeeting && mID != activeRoomID) {
+								inRoom = false
+							} else {
+								var pErr error
+								inRoom, pErr = isParticipantInRoom(ctx, s.rtc, mID, userID)
+								if pErr != nil {
+									return nil, pErr
+								}
 							}
+							inRoomChecked = true
 						}
 						visible = inRoom
 					}
@@ -2372,6 +2391,10 @@ func (s *Service) SetMeetingHostInfo(ctx context.Context, req *dto.SetMeetingHos
 	return &dto.SetMeetingHostInfoResp{}, nil
 }
 
+type userAgentRoomIndexer interface {
+	ListUserAgentRooms(ctx context.Context, ownerUserID string) ([]string, error)
+}
+
 // CleanPreviousMeetings evicts a user from active rooms (session-scoped when provided) and clears push tokens.
 func (s *Service) CleanPreviousMeetings(ctx context.Context, req *dto.CleanPreviousMeetingsReq) error {
 	if s == nil {
@@ -2413,12 +2436,47 @@ func (s *Service) CleanPreviousMeetings(ctx context.Context, req *dto.CleanPrevi
 		}
 	}
 
-	if s.eventHub != nil && !(unbounded && s.agentRevoker != nil) {
-		if state, _, stateErr := s.eventHub.GetUserMeetingState(ctx, userID); stateErr == nil && state == events.MeetingPresenceConfirmedIdle {
-			if unbounded {
-				s.clearUserInMeeting(ctx, userID, "")
+	var (
+		userAgentRooms      []string
+		userAgentRoomsKnown bool
+	)
+	if unbounded && s.agentRevoker != nil {
+		if indexer, ok := s.agentRevoker.(userAgentRoomIndexer); ok {
+			if rooms, idxErr := indexer.ListUserAgentRooms(ctx, userID); idxErr == nil {
+				userAgentRooms = rooms
+				userAgentRoomsKnown = true
+			} else {
+				logger.FromContext(ctx, s.log).Warn("list user agent rooms during CleanPreviousMeetings failed; falling back to room scan",
+					zap.Error(idxErr),
+					zap.String("userID", userID),
+				)
 			}
-			return nil
+		}
+	}
+
+	if s.eventHub != nil {
+		if state, _, stateErr := s.eventHub.GetUserMeetingState(ctx, userID); stateErr == nil && state == events.MeetingPresenceConfirmedIdle {
+			if !unbounded || s.agentRevoker == nil {
+				if unbounded {
+					s.clearUserInMeeting(ctx, userID, "")
+				}
+				return nil
+			}
+			if userAgentRoomsKnown {
+				for _, mID := range userAgentRooms {
+					s.revokeUserAgentsInRoom(ctx, mID, userID)
+				}
+				s.clearUserInMeeting(ctx, userID, "")
+				return nil
+			}
+		}
+	}
+
+	var userAgentRoomSet map[string]struct{}
+	if userAgentRoomsKnown && len(userAgentRooms) > 0 {
+		userAgentRoomSet = make(map[string]struct{}, len(userAgentRooms))
+		for _, mID := range userAgentRooms {
+			userAgentRoomSet[mID] = struct{}{}
 		}
 	}
 
@@ -2445,7 +2503,12 @@ func (s *Service) CleanPreviousMeetings(ctx context.Context, req *dto.CleanPrevi
 			hasBound := sErr == nil && boundSID != ""
 			if !inRoom && !hasBound {
 				if unbounded && s.agentRevoker != nil {
-					s.revokeUserAgentsInRoom(ctx, meetingID, userID)
+					if !userAgentRoomsKnown {
+						s.revokeUserAgentsInRoom(ctx, meetingID, userID)
+					} else if _, hasAgent := userAgentRoomSet[meetingID]; hasAgent {
+						s.revokeUserAgentsInRoom(ctx, meetingID, userID)
+						delete(userAgentRoomSet, meetingID)
+					}
 				}
 				continue
 			}
@@ -2476,6 +2539,13 @@ func (s *Service) CleanPreviousMeetings(ctx context.Context, req *dto.CleanPrevi
 				_ = s.invites.CancelPendingMeetingInvite(ctx, meetingID, userID)
 			}
 			s.revokeUserAgentsInRoom(ctx, meetingID, userID)
+			delete(userAgentRoomSet, meetingID)
+		}
+	}
+
+	if unbounded && s.agentRevoker != nil {
+		for mID := range userAgentRoomSet {
+			s.revokeUserAgentsInRoom(ctx, mID, userID)
 		}
 	}
 

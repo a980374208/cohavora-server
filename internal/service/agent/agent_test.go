@@ -7,6 +7,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -50,19 +53,23 @@ func (f *fakeAgentUsers) FindByUserIDs(_ context.Context, userIDs []string) ([]*
 }
 
 type fakeAgentRTC struct {
-	roomSID      string
-	roomExists   bool
-	room         *lklivekit.Room
-	participants []*lklivekit.ParticipantInfo
-	onlineAgents []OnlineAgentInfo
-	removedIDs   []string
-	kickedIDs    []string
-	kickErr      error
-	lastOpts     *AgentTokenOptions
-	tokenErr     error
+	mu                    sync.Mutex
+	roomSID               string
+	roomExists            bool
+	room                  *lklivekit.Room
+	participants          []*lklivekit.ParticipantInfo
+	onlineAgents          []OnlineAgentInfo
+	removedIDs            []string
+	kickedIDs             []string
+	kickErr               error
+	lastOpts              *AgentTokenOptions
+	tokenErr              error
+	listOnlineAgentsCalls int
 }
 
 func (f *fakeAgentRTC) RoomExists(_ context.Context, _ string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if !f.roomExists {
 		return "", errs.ErrRecordNotFound.WrapMsg("room not found")
 	}
@@ -73,6 +80,8 @@ func (f *fakeAgentRTC) RoomExists(_ context.Context, _ string) (string, error) {
 }
 
 func (f *fakeAgentRTC) GetRoom(_ context.Context, _ string) (*lklivekit.Room, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if !f.roomExists {
 		return nil, errs.ErrRecordNotFound.WrapMsg("room not found")
 	}
@@ -80,14 +89,21 @@ func (f *fakeAgentRTC) GetRoom(_ context.Context, _ string) (*lklivekit.Room, er
 }
 
 func (f *fakeAgentRTC) ListParticipants(_ context.Context, _ string) ([]*lklivekit.ParticipantInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	return f.participants, nil
 }
 
 func (f *fakeAgentRTC) ListOnlineAgents(_ context.Context, _ string) ([]OnlineAgentInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.listOnlineAgentsCalls++
 	return append([]OnlineAgentInfo(nil), f.onlineAgents...), nil
 }
 
 func (f *fakeAgentRTC) GetAgentJoinToken(_ context.Context, opts AgentTokenOptions) (string, string, int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	cp := opts
 	f.lastOpts = &cp
 	if f.tokenErr != nil {
@@ -97,6 +113,8 @@ func (f *fakeAgentRTC) GetAgentJoinToken(_ context.Context, opts AgentTokenOptio
 }
 
 func (f *fakeAgentRTC) RemoveParticipant(_ context.Context, _, userID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.removedIDs = append(f.removedIDs, userID)
 	next := f.onlineAgents[:0]
 	for _, a := range f.onlineAgents {
@@ -109,6 +127,8 @@ func (f *fakeAgentRTC) RemoveParticipant(_ context.Context, _, userID string) er
 }
 
 func (f *fakeAgentRTC) KickParticipant(_ context.Context, _, identity string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if f.kickErr != nil {
 		return f.kickErr
 	}
@@ -131,33 +151,65 @@ func (f *fakeAgentRTC) KickParticipant(_ context.Context, _, identity string) er
 
 type stubAgentRedis struct {
 	goredis.UniversalClient
-	kv       map[string]string
-	setNXErr error
+	mu          sync.Mutex
+	kv          map[string]string
+	hashes      map[string]map[string]string
+	sets        map[string]map[string]struct{}
+	ttls        map[string]time.Duration
+	setNXErr    error
+	evalErr     error
+	setNXCalls  int
+	existsCalls int
 }
 
-func (s *stubAgentRedis) SetNX(_ context.Context, key string, value any, _ time.Duration) *goredis.BoolCmd {
+var errStubWrongType = errors.New("WRONGTYPE Operation against a key holding the wrong kind of value")
+
+func (s *stubAgentRedis) SetNX(_ context.Context, key string, value any, ttl time.Duration) *goredis.BoolCmd {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.setNXCalls++
 	if s.setNXErr != nil {
 		return goredis.NewBoolResult(false, s.setNXErr)
 	}
 	if s.kv == nil {
 		s.kv = make(map[string]string)
 	}
+	if s.ttls == nil {
+		s.ttls = make(map[string]time.Duration)
+	}
 	if _, exists := s.kv[key]; exists {
 		return goredis.NewBoolResult(false, nil)
 	}
 	s.kv[key] = toString(value)
+	s.ttls[key] = ttl
 	return goredis.NewBoolResult(true, nil)
 }
 
-func (s *stubAgentRedis) Set(_ context.Context, key string, value any, _ time.Duration) *goredis.StatusCmd {
+func (s *stubAgentRedis) Set(_ context.Context, key string, value any, ttl time.Duration) *goredis.StatusCmd {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if s.kv == nil {
 		s.kv = make(map[string]string)
 	}
+	if s.ttls == nil {
+		s.ttls = make(map[string]time.Duration)
+	}
+	delete(s.hashes, key)
+	delete(s.sets, key)
 	s.kv[key] = toString(value)
+	s.ttls[key] = ttl
 	return goredis.NewStatusResult("OK", nil)
 }
 
 func (s *stubAgentRedis) Get(_ context.Context, key string) *goredis.StringCmd {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, isHash := s.hashes[key]; isHash {
+		return goredis.NewStringResult("", errStubWrongType)
+	}
+	if _, isSet := s.sets[key]; isSet {
+		return goredis.NewStringResult("", errStubWrongType)
+	}
 	if v, ok := s.kv[key]; ok {
 		return goredis.NewStringResult(v, nil)
 	}
@@ -165,26 +217,312 @@ func (s *stubAgentRedis) Get(_ context.Context, key string) *goredis.StringCmd {
 }
 
 func (s *stubAgentRedis) Del(_ context.Context, keys ...string) *goredis.IntCmd {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	var n int64
 	for _, k := range keys {
+		deleted := false
 		if _, ok := s.kv[k]; ok {
 			delete(s.kv, k)
+			deleted = true
+		}
+		if _, ok := s.hashes[k]; ok {
+			delete(s.hashes, k)
+			deleted = true
+		}
+		if _, ok := s.sets[k]; ok {
+			delete(s.sets, k)
+			deleted = true
+		}
+		if deleted {
+			delete(s.ttls, k)
 			n++
 		}
 	}
 	return goredis.NewIntResult(n, nil)
 }
 
-func (s *stubAgentRedis) EvalSha(_ context.Context, _ string, keys []string, args ...any) *goredis.Cmd {
-	if len(keys) == 1 && len(args) == 1 && s.kv[keys[0]] == toString(args[0]) {
-		delete(s.kv, keys[0])
-		return goredis.NewCmdResult(int64(1), nil)
+func (s *stubAgentRedis) Exists(_ context.Context, keys ...string) *goredis.IntCmd {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.existsCalls++
+	var n int64
+	for _, k := range keys {
+		if _, ok := s.kv[k]; ok {
+			n++
+			continue
+		}
+		if h := s.hashes[k]; len(h) > 0 {
+			n++
+			continue
+		}
+		if st := s.sets[k]; len(st) > 0 {
+			n++
+		}
 	}
-	return goredis.NewCmdResult(int64(0), nil)
+	return goredis.NewIntResult(n, nil)
 }
 
-func (s *stubAgentRedis) Eval(_ context.Context, _ string, keys []string, args ...any) *goredis.Cmd {
-	return s.EvalSha(context.Background(), "", keys, args...)
+func (s *stubAgentRedis) Expire(_ context.Context, key string, expiration time.Duration) *goredis.BoolCmd {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	exists := false
+	if _, ok := s.kv[key]; ok {
+		exists = true
+	} else if len(s.hashes[key]) > 0 {
+		exists = true
+	} else if len(s.sets[key]) > 0 {
+		exists = true
+	}
+	if !exists {
+		return goredis.NewBoolResult(false, nil)
+	}
+	if s.ttls == nil {
+		s.ttls = make(map[string]time.Duration)
+	}
+	s.ttls[key] = expiration
+	return goredis.NewBoolResult(true, nil)
+}
+
+func (s *stubAgentRedis) HSet(_ context.Context, key string, values ...any) *goredis.IntCmd {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, isStr := s.kv[key]; isStr {
+		return goredis.NewIntResult(0, errStubWrongType)
+	}
+	if _, isSet := s.sets[key]; isSet {
+		return goredis.NewIntResult(0, errStubWrongType)
+	}
+	if s.hashes == nil {
+		s.hashes = make(map[string]map[string]string)
+	}
+	if s.hashes[key] == nil {
+		s.hashes[key] = make(map[string]string)
+	}
+	var added int64
+	for i := 0; i+1 < len(values); i += 2 {
+		f := toString(values[i])
+		v := toString(values[i+1])
+		if _, exists := s.hashes[key][f]; !exists {
+			added++
+		}
+		s.hashes[key][f] = v
+	}
+	return goredis.NewIntResult(added, nil)
+}
+
+func (s *stubAgentRedis) HDel(_ context.Context, key string, fields ...string) *goredis.IntCmd {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, isStr := s.kv[key]; isStr {
+		return goredis.NewIntResult(0, errStubWrongType)
+	}
+	h := s.hashes[key]
+	if h == nil {
+		return goredis.NewIntResult(0, nil)
+	}
+	var n int64
+	for _, f := range fields {
+		if _, exists := h[f]; exists {
+			delete(h, f)
+			n++
+		}
+	}
+	if len(h) == 0 {
+		delete(s.hashes, key)
+		delete(s.ttls, key)
+	}
+	return goredis.NewIntResult(n, nil)
+}
+
+func (s *stubAgentRedis) HGetAll(_ context.Context, key string) *goredis.MapStringStringCmd {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, isStr := s.kv[key]; isStr {
+		return goredis.NewMapStringStringResult(nil, errStubWrongType)
+	}
+	out := make(map[string]string, len(s.hashes[key]))
+	for k, v := range s.hashes[key] {
+		out[k] = v
+	}
+	return goredis.NewMapStringStringResult(out, nil)
+}
+
+func (s *stubAgentRedis) SAdd(_ context.Context, key string, members ...any) *goredis.IntCmd {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, isStr := s.kv[key]; isStr {
+		return goredis.NewIntResult(0, errStubWrongType)
+	}
+	if s.sets == nil {
+		s.sets = make(map[string]map[string]struct{})
+	}
+	if s.sets[key] == nil {
+		s.sets[key] = make(map[string]struct{})
+	}
+	var added int64
+	for _, m := range members {
+		val := toString(m)
+		if _, exists := s.sets[key][val]; !exists {
+			s.sets[key][val] = struct{}{}
+			added++
+		}
+	}
+	return goredis.NewIntResult(added, nil)
+}
+
+func (s *stubAgentRedis) SRem(_ context.Context, key string, members ...any) *goredis.IntCmd {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := s.sets[key]
+	if st == nil {
+		return goredis.NewIntResult(0, nil)
+	}
+	var removed int64
+	for _, m := range members {
+		val := toString(m)
+		if _, exists := st[val]; exists {
+			delete(st, val)
+			removed++
+		}
+	}
+	if len(st) == 0 {
+		delete(s.sets, key)
+		delete(s.ttls, key)
+	}
+	return goredis.NewIntResult(removed, nil)
+}
+
+func (s *stubAgentRedis) SMembers(_ context.Context, key string) *goredis.StringSliceCmd {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := s.sets[key]
+	out := make([]string, 0, len(st))
+	for m := range st {
+		out = append(out, m)
+	}
+	return goredis.NewStringSliceResult(out, nil)
+}
+
+func (s *stubAgentRedis) EvalSha(_ context.Context, sha string, keys []string, args ...any) *goredis.Cmd {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.evalErr != nil && sha != luaReleaseAgentLock.Hash() {
+		return goredis.NewCmdResult(nil, s.evalErr)
+	}
+	if len(keys) != 1 {
+		return goredis.NewCmdResult(int64(0), nil)
+	}
+	key := keys[0]
+	switch sha {
+	case luaRecordIssuedAgent.Hash():
+		if len(args) < 4 {
+			return goredis.NewCmdResult(nil, errors.New("luaRecordIssuedAgent missing args"))
+		}
+		field := toString(args[0])
+		val := toString(args[1])
+		ttlSec := parseStubInt64(args[2])
+		nowUnix := parseStubInt64(args[3])
+		if s.hashes == nil {
+			s.hashes = make(map[string]map[string]string)
+		}
+		if s.ttls == nil {
+			s.ttls = make(map[string]time.Duration)
+		}
+		if raw, isStr := s.kv[key]; isStr {
+			delete(s.kv, key)
+			s.hashes[key] = make(map[string]string)
+			var legacy map[string]issuedAgentRecord
+			if json.Unmarshal([]byte(raw), &legacy) == nil {
+				for id, item := range legacy {
+					if item.ExpiresAtUnix > nowUnix {
+						if b, err := json.Marshal(item); err == nil {
+							s.hashes[key][id] = string(b)
+						}
+					}
+				}
+			}
+		}
+		if s.hashes[key] == nil {
+			s.hashes[key] = make(map[string]string)
+		}
+		s.hashes[key][field] = val
+		s.ttls[key] = time.Duration(ttlSec) * time.Second
+		return goredis.NewCmdResult(int64(1), nil)
+	case luaDeleteIssuedAgents.Hash():
+		if len(args) < 2 {
+			return goredis.NewCmdResult(int64(0), nil)
+		}
+		nowUnix := parseStubInt64(args[0])
+		ttlSec := parseStubInt64(args[1])
+		removeSet := make(map[string]struct{}, len(args)-2)
+		for _, a := range args[2:] {
+			removeSet[toString(a)] = struct{}{}
+		}
+		if raw, isStr := s.kv[key]; isStr {
+			delete(s.kv, key)
+			var legacy map[string]issuedAgentRecord
+			if json.Unmarshal([]byte(raw), &legacy) == nil {
+				kept := make(map[string]string)
+				for id, item := range legacy {
+					if _, drop := removeSet[id]; drop {
+						continue
+					}
+					if item.ExpiresAtUnix > nowUnix {
+						if b, err := json.Marshal(item); err == nil {
+							kept[id] = string(b)
+						}
+					}
+				}
+				if len(kept) > 0 {
+					if s.hashes == nil {
+						s.hashes = make(map[string]map[string]string)
+					}
+					if s.ttls == nil {
+						s.ttls = make(map[string]time.Duration)
+					}
+					s.hashes[key] = kept
+					s.ttls[key] = time.Duration(ttlSec) * time.Second
+				}
+			}
+			return goredis.NewCmdResult(int64(1), nil)
+		}
+		if h := s.hashes[key]; h != nil {
+			for id := range removeSet {
+				delete(h, id)
+			}
+			if len(h) == 0 {
+				delete(s.hashes, key)
+				delete(s.ttls, key)
+			}
+		}
+		return goredis.NewCmdResult(int64(1), nil)
+	default:
+		if len(args) == 1 && s.kv[key] == toString(args[0]) {
+			delete(s.kv, key)
+			delete(s.ttls, key)
+			return goredis.NewCmdResult(int64(1), nil)
+		}
+		return goredis.NewCmdResult(int64(0), nil)
+	}
+}
+
+func (s *stubAgentRedis) Eval(ctx context.Context, script string, keys []string, args ...any) *goredis.Cmd {
+	sha := goredis.NewScript(script).Hash()
+	return s.EvalSha(ctx, sha, keys, args...)
+}
+
+func parseStubInt64(v any) int64 {
+	switch x := v.(type) {
+	case int64:
+		return x
+	case int:
+		return int64(x)
+	default:
+		var out int64
+		_, _ = fmt.Sscan(toString(v), &out)
+		return out
+	}
 }
 
 func toString(v any) string {
@@ -194,7 +532,7 @@ func toString(v any) string {
 	case []byte:
 		return string(x)
 	default:
-		return ""
+		return fmt.Sprint(x)
 	}
 }
 
@@ -727,5 +1065,280 @@ func TestRevokeUserAgentsInRoom_KicksOnlinePendingAndPreIssuedAgents(t *testing.
 	}
 	if pending := svc.getPendingAgentClaim(ctx, "m_rev"); pending != nil {
 		t.Fatalf("expected pending claim cleared for att_1, got %+v", pending)
+	}
+	if rooms, err := svc.ListUserAgentRooms(ctx, "att_1"); err != nil || len(rooms) != 0 {
+		t.Fatalf("expected att_1 user agent room index cleared after revoke, got rooms=%v err=%v", rooms, err)
+	}
+}
+
+func TestIssuedAgentsRedisHashConcurrencyAndLegacyWrongTypeFallback(t *testing.T) {
+	ctx := context.Background()
+	rdb := &stubAgentRedis{kv: make(map[string]string)}
+	// Simulate two separate pods sharing Redis without local cache overlap.
+	podA := NewService(&fakeAgentMeetings{}, &fakeAgentUsers{}, &fakeAgentRTC{roomExists: true}, rdb, nil)
+	podB := NewService(&fakeAgentMeetings{}, &fakeAgentUsers{}, &fakeAgentRTC{roomExists: true}, rdb, nil)
+
+	const roomID = "m_hash_concurrent"
+	exp := time.Now().Add(15 * time.Minute).Unix()
+
+	const workers = 16
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			id := fmt.Sprintf("lk-agent-translator-u%d-%02d", i, i)
+			owner := fmt.Sprintf("u%d", i)
+			if i%2 == 0 {
+				podA.recordIssuedAgent(ctx, roomID, id, owner, exp)
+			} else {
+				podB.recordIssuedAgent(ctx, roomID, id, owner, exp)
+			}
+		}()
+	}
+	wg.Wait()
+
+	// Stored strictly as Redis HASH, never JSON STRING; all 16 concurrent writes must survive.
+	key := issuedAgentsRedisKey(roomID)
+	rdb.mu.Lock()
+	if _, isStr := rdb.kv[key]; isStr {
+		rdb.mu.Unlock()
+		t.Fatalf("expected %s stored as Redis HASH, found STRING", key)
+	}
+	hashLen := len(rdb.hashes[key])
+	rdb.mu.Unlock()
+	if hashLen != workers {
+		t.Fatalf("expected %d distinct HASH fields without overwrite, got %d", workers, hashLen)
+	}
+
+	// Concurrently delete even identities on podA while adding new identities on podB.
+	for i := 0; i < workers; i++ {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if i%2 == 0 {
+				podA.deleteIssuedAgents(ctx, roomID, []string{fmt.Sprintf("lk-agent-translator-u%d-%02d", i, i)})
+			} else {
+				extraID := fmt.Sprintf("lk-agent-transcriber-u%d-extra", i)
+				podB.recordIssuedAgent(ctx, roomID, extraID, fmt.Sprintf("u%d", i), exp)
+			}
+		}()
+	}
+	wg.Wait()
+
+	// Odd users must still see both their original and extra identities; even users must be gone.
+	reader := NewService(&fakeAgentMeetings{}, &fakeAgentUsers{}, &fakeAgentRTC{roomExists: true}, rdb, nil)
+	for i := 0; i < workers; i++ {
+		owner := fmt.Sprintf("u%d", i)
+		got := reader.listIssuedAgentsByOwner(ctx, roomID, owner)
+		if i%2 == 0 {
+			if len(got) != 0 {
+				t.Fatalf("expected even owner %s deleted, got %v", owner, got)
+			}
+		} else {
+			if len(got) != 2 {
+				t.Fatalf("expected odd owner %s to retain 2 concurrent records, got %v", owner, got)
+			}
+		}
+	}
+
+	// Legacy JSON STRING (WRONGTYPE) fallback: read, migrate on write, and delete.
+	const legacyRoom = "m_legacy_string"
+	legacyKey := issuedAgentsRedisKey(legacyRoom)
+	legacyPayload, _ := json.Marshal(map[string]issuedAgentRecord{
+		"lk-agent-old-1": {OwnerUserID: "u_old", ExpiresAtUnix: exp},
+	})
+	_ = rdb.Set(ctx, legacyKey, string(legacyPayload), agentIssuedRecordTTL).Err()
+
+	if got := reader.listIssuedAgentsByOwner(ctx, legacyRoom, "u_old"); len(got) != 1 || got[0] != "lk-agent-old-1" {
+		t.Fatalf("WRONGTYPE read fallback = %v, want [lk-agent-old-1]", got)
+	}
+	reader.recordIssuedAgent(ctx, legacyRoom, "lk-agent-new-2", "u_new", exp)
+	rdb.mu.Lock()
+	_, stillStr := rdb.kv[legacyKey]
+	migratedCount := len(rdb.hashes[legacyKey])
+	rdb.mu.Unlock()
+	if stillStr || migratedCount != 2 {
+		t.Fatalf("expected WRONGTYPE auto-migration to HASH with 2 entries, stillStr=%v count=%d", stillStr, migratedCount)
+	}
+	// Legacy STRING delete fallback as well.
+	const legacyDelRoom = "m_legacy_del"
+	legacyDelKey := issuedAgentsRedisKey(legacyDelRoom)
+	legacyDelPayload, _ := json.Marshal(map[string]issuedAgentRecord{
+		"lk-agent-del-1":  {OwnerUserID: "u_del", ExpiresAtUnix: exp},
+		"lk-agent-keep-2": {OwnerUserID: "u_keep", ExpiresAtUnix: exp},
+	})
+	_ = rdb.Set(ctx, legacyDelKey, string(legacyDelPayload), agentIssuedRecordTTL).Err()
+	reader.deleteIssuedAgents(ctx, legacyDelRoom, []string{"lk-agent-del-1"})
+	if got := reader.listIssuedAgentsByOwner(ctx, legacyDelRoom, "u_del"); len(got) != 0 {
+		t.Fatalf("expected lk-agent-del-1 removed on WRONGTYPE delete fallback, got %v", got)
+	}
+	if got := reader.listIssuedAgentsByOwner(ctx, legacyDelRoom, "u_keep"); len(got) != 1 || got[0] != "lk-agent-keep-2" {
+		t.Fatalf("expected lk-agent-keep-2 preserved on WRONGTYPE delete fallback, got %v", got)
+	}
+}
+
+func TestRevokeUserAgentsInRoom_SkipsLockAndRPCWhenNoTrackedAgents(t *testing.T) {
+	ctx := context.Background()
+	rdb := &stubAgentRedis{kv: make(map[string]string)}
+	rtc := &fakeAgentRTC{roomExists: true}
+	svc := NewService(&fakeAgentMeetings{}, &fakeAgentUsers{}, rtc, rdb, nil)
+
+	// Plain room with no tracked issued/pending agents must skip distributed lock and LiveKit RPC.
+	if err := svc.RevokeUserAgentsInRoom(ctx, "m_plain_room", "u_plain"); err != nil {
+		t.Fatalf("RevokeUserAgentsInRoom(m_plain_room) failed: %v", err)
+	}
+	rdb.mu.Lock()
+	lockAttempts := rdb.setNXCalls
+	existsChecks := rdb.existsCalls
+	rdb.mu.Unlock()
+	rtc.mu.Lock()
+	rpcCalls := rtc.listOnlineAgentsCalls
+	rtc.mu.Unlock()
+	if lockAttempts != 0 {
+		t.Fatalf("expected 0 distributed lock SetNX calls for room without agents, got %d", lockAttempts)
+	}
+	if rpcCalls != 0 {
+		t.Fatalf("expected 0 ListOnlineAgents RPC calls for room without agents, got %d", rpcCalls)
+	}
+	if existsChecks == 0 {
+		t.Fatal("expected fast Redis EXISTS pre-check to run")
+	}
+
+	// Verify HasIssuedAgentsForUser / ListUserAgentRooms lifecycle.
+	if has, err := svc.HasIssuedAgentsForUser(ctx, "u_plain"); err != nil || has {
+		t.Fatalf("expected HasIssuedAgentsForUser=false initially, got has=%v err=%v", has, err)
+	}
+	svc.recordIssuedAgent(ctx, "m_with_agent", "lk-agent-translator-u_plain-1", "u_plain", time.Now().Add(10*time.Minute).Unix())
+	if has, err := svc.HasIssuedAgentsForUser(ctx, "u_plain"); err != nil || !has {
+		t.Fatalf("expected HasIssuedAgentsForUser=true after recordIssuedAgent, got has=%v err=%v", has, err)
+	}
+	rooms, err := svc.ListUserAgentRooms(ctx, "u_plain")
+	if err != nil || len(rooms) != 1 || rooms[0] != "m_with_agent" {
+		t.Fatalf("ListUserAgentRooms = (%v, %v), want [m_with_agent]", rooms, err)
+	}
+	if err := svc.RevokeUserAgentsInRoom(ctx, "m_with_agent", "u_plain"); err != nil {
+		t.Fatalf("RevokeUserAgentsInRoom(m_with_agent) failed: %v", err)
+	}
+	if has, err := svc.HasIssuedAgentsForUser(ctx, "u_plain"); err != nil || has {
+		t.Fatalf("expected HasIssuedAgentsForUser=false after revoke, got has=%v err=%v", has, err)
+	}
+	// Verify strings import usage and clean HASH deletion when empty.
+	rdb.mu.Lock()
+	_, hashStillExists := rdb.hashes[issuedAgentsRedisKey("m_with_agent")]
+	rdb.mu.Unlock()
+	if hashStillExists || strings.TrimSpace(issuedAgentsRedisKey("m_with_agent")) == "" {
+		t.Fatalf("expected empty HASH key removed after revoking last agent")
+	}
+}
+
+func TestAgentTrackingFailOpenOnRedisWriteErrorAndStatusRefresh(t *testing.T) {
+	ctx := context.Background()
+	rdb := &stubAgentRedis{kv: make(map[string]string), evalErr: errors.New("redis transient write error")}
+	rtc := &fakeAgentRTC{
+		roomExists: true,
+		onlineAgents: []OnlineAgentInfo{
+			{Identity: "lk-agent-translator-u_err-1", OwnerUserID: "u_err", Role: "translator", State: "listening"},
+		},
+	}
+	svc := NewService(&fakeAgentMeetings{}, &fakeAgentUsers{}, rtc, rdb, nil)
+
+	// Redis write failure during recordIssuedAgent must trigger fail-open degraded tracking.
+	svc.recordIssuedAgent(ctx, "m_degraded", "lk-agent-translator-u_err-1", "u_err", time.Now().Add(10*time.Minute).Unix())
+	if !svc.isTrackingDegraded() {
+		t.Fatal("expected tracking degraded mode after Redis write failure")
+	}
+	if _, err := svc.ListUserAgentRooms(ctx, "u_err"); err == nil {
+		t.Fatal("expected ListUserAgentRooms to return error while tracking is degraded")
+	}
+	// Clear local map to simulate a different pod / empty Redis key while degraded: must still kick live agent!
+	svc.lockMu.Lock()
+	svc.issuedAgents = make(map[string]map[string]issuedAgentRecord)
+	svc.lockMu.Unlock()
+	if err := svc.RevokeUserAgentsInRoom(ctx, "m_degraded", "u_err"); err != nil {
+		t.Fatalf("RevokeUserAgentsInRoom while degraded failed: %v", err)
+	}
+	if len(rtc.kickedIDs) != 1 || rtc.kickedIDs[0] != "lk-agent-translator-u_err-1" {
+		t.Fatalf("expected fail-open kick of live agent while degraded, got %v", rtc.kickedIDs)
+	}
+
+	// Verify GetRoomAgentStatus refreshes/backfills tracking keys for live online agents.
+	rdbOK := &stubAgentRedis{kv: make(map[string]string)}
+	meta := &dto.MeetingMetadata{
+		Detail: &dto.MeetingInfoSetting{
+			Info: &dto.MeetingInfo{
+				SystemGenerated:       &dto.SystemGeneratedMeetingInfo{MeetingID: "m_refresh", CreatorUserID: "u_host"},
+				CreatorDefinedMeeting: &dto.CreatorDefinedMeetingInfo{HostUserID: "u_host"},
+			},
+		},
+	}
+	metaRaw, _ := json.Marshal(meta)
+	rtcOK := &fakeAgentRTC{
+		roomExists: true,
+		room:       &lklivekit.Room{Name: "m_refresh", Sid: "RM_ref", Metadata: string(metaRaw)},
+		participants: []*lklivekit.ParticipantInfo{
+			{Identity: "u_host", State: lklivekit.ParticipantInfo_ACTIVE},
+		},
+		onlineAgents: []OnlineAgentInfo{
+			{Identity: "lk-agent-translator-u_host-99", OwnerUserID: "u_host", Role: "translator", State: "listening"},
+		},
+	}
+	svcOK := NewService(&fakeAgentMeetings{
+		items: map[string]*model.MeetingInfo{
+			"m_refresh": {MeetingID: "m_refresh", CreatorUserID: "u_host", Status: model.MeetingStatusInProgress},
+		},
+	}, &fakeAgentUsers{}, rtcOK, rdbOK, nil)
+	if _, err := svcOK.GetAgentStatus(ctx, &dto.GetAgentStatusReq{MeetingID: "m_refresh", UserID: "u_host"}); err != nil {
+		t.Fatalf("GetAgentStatus failed: %v", err)
+	}
+	if rooms, err := svcOK.ListUserAgentRooms(ctx, "u_host"); err != nil || len(rooms) != 1 || rooms[0] != "m_refresh" {
+		t.Fatalf("expected GetRoomAgentStatus to backfill user_rooms index, got rooms=%v err=%v", rooms, err)
+	}
+}
+
+func TestRequestAgentToken_TakeoverCleansDisplacedOwnerPreIssuedTickets(t *testing.T) {
+	ctx := context.Background()
+	meta := &dto.MeetingMetadata{
+		Detail: &dto.MeetingInfoSetting{
+			Info: &dto.MeetingInfo{
+				SystemGenerated:       &dto.SystemGeneratedMeetingInfo{MeetingID: "m_takeover", CreatorUserID: "u_host"},
+				CreatorDefinedMeeting: &dto.CreatorDefinedMeetingInfo{HostUserID: "u_host"},
+			},
+		},
+	}
+	metaRaw, _ := json.Marshal(meta)
+	rtc := &fakeAgentRTC{
+		roomExists: true,
+		room:       &lklivekit.Room{Name: "m_takeover", Sid: "RM_tk", Metadata: string(metaRaw)},
+		participants: []*lklivekit.ParticipantInfo{
+			{Identity: "u_host", State: lklivekit.ParticipantInfo_ACTIVE},
+			{Identity: "u_guest", State: lklivekit.ParticipantInfo_ACTIVE},
+		},
+		onlineAgents: []OnlineAgentInfo{
+			{Identity: "lk-agent-translator-u_guest-live", OwnerUserID: "u_guest", Role: "translator", State: "listening"},
+		},
+	}
+	rdb := &stubAgentRedis{kv: make(map[string]string)}
+	svc := NewService(&fakeAgentMeetings{
+		items: map[string]*model.MeetingInfo{
+			"m_takeover": {MeetingID: "m_takeover", CreatorUserID: "u_host", Status: model.MeetingStatusInProgress},
+		},
+	}, &fakeAgentUsers{}, rtc, rdb, nil)
+
+	// Displaced owner also has a second pre-issued ticket not yet online.
+	svc.recordIssuedAgent(ctx, "m_takeover", "lk-agent-translator-u_guest-pre", "u_guest", time.Now().Add(10*time.Minute).Unix())
+
+	if _, err := svc.RequestAgentToken(ctx, &dto.RequestAgentTokenReq{
+		MeetingID: "m_takeover", UserID: "u_host", Role: "translator", ForceTakeover: true,
+	}); err != nil {
+		t.Fatalf("RequestAgentToken takeover failed: %v", err)
+	}
+	if left := svc.listIssuedAgentsByOwner(ctx, "m_takeover", "u_guest"); len(left) != 0 {
+		t.Fatalf("expected all pre-issued tickets for displaced owner cleared, got %v", left)
+	}
+	if rooms, err := svc.ListUserAgentRooms(ctx, "u_guest"); err != nil || len(rooms) != 0 {
+		t.Fatalf("expected displaced owner removed from user_rooms, got rooms=%v err=%v", rooms, err)
 	}
 }

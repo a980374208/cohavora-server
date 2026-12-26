@@ -34,10 +34,13 @@ type stubEventsRedis struct {
 	zrangeScores   []goredis.Z
 	zrangeMembers  []string
 	zrangeErr      error
-	pipelineErr    error
-	setCalled      map[string]string
-	expireCalled   map[string]time.Duration
-	hsetCalled     map[string]map[string]string
+	pipelineErr        error
+	setCalled          map[string]string
+	expireCalled       map[string]time.Duration
+	hsetCalled         map[string]map[string]string
+	hsetErr            error
+	onAfterClearMain   func()
+	onBeforeClearIndex func()
 }
 
 type stubEvalCall struct {
@@ -75,31 +78,51 @@ func (s *stubEventsRedis) EvalSha(_ context.Context, script string, keys []strin
 		return goredis.NewCmdResult(int64(0), nil)
 	}
 	if (script == clearInMeetingIndexScript.Hash() || strings.Contains(script, `redis.call("HDEL", KEYS[1], ARGV[1])`)) && len(keys) == 1 && len(args) >= 2 {
+		if s.onBeforeClearIndex != nil {
+			hook := s.onBeforeClearIndex
+			s.onBeforeClearIndex = nil
+			hook()
+		}
 		m := s.hgetAllData[keys[0]]
 		field := fmt.Sprint(args[0])
 		raw, ok := m[field]
 		if !ok {
 			return goredis.NewCmdResult(int64(0), nil)
 		}
-		expected := fmt.Sprint(args[1])
+		expectedMeeting := fmt.Sprint(args[1])
 		mid, _, parsed := parseTrackedMeetingEntry(raw)
-		if expected == "" || !parsed || mid == expected {
-			delete(m, field)
-			return goredis.NewCmdResult(int64(1), nil)
+		if expectedMeeting != "" && parsed && mid != expectedMeeting {
+			return goredis.NewCmdResult(int64(0), nil)
 		}
-		return goredis.NewCmdResult(int64(0), nil)
+		expectedRaw := ""
+		if len(args) >= 3 {
+			expectedRaw = fmt.Sprint(args[2])
+		}
+		if expectedRaw != "" && raw != expectedRaw {
+			return goredis.NewCmdResult(int64(0), nil)
+		}
+		delete(m, field)
+		return goredis.NewCmdResult(int64(1), nil)
 	}
 	if s.evalReturn != nil {
+		clearedMain := false
 		if len(keys) == 1 && (script == clearMeetingScript.Hash() || strings.Contains(script, `redis.call("DEL", KEYS[1])`)) {
 			if n, ok := s.evalReturn.(int64); ok && n == 1 && s.getData != nil {
 				delete(s.getData, keys[0])
+				clearedMain = true
 			}
 		}
 		if len(keys) == 2 {
 			if n, ok := s.evalReturn.(int64); ok && n == 1 && s.getData != nil {
 				delete(s.getData, keys[0])
 				s.getData[keys[1]] = "1"
+				clearedMain = true
 			}
+		}
+		if clearedMain && s.onAfterClearMain != nil {
+			hook := s.onAfterClearMain
+			s.onAfterClearMain = nil
+			hook()
 		}
 		return goredis.NewCmdResult(s.evalReturn, nil)
 	}
@@ -174,6 +197,9 @@ func (s *stubEventsRedis) Del(_ context.Context, keys ...string) *goredis.IntCmd
 }
 
 func (s *stubEventsRedis) HSet(_ context.Context, key string, values ...any) *goredis.IntCmd {
+	if s.hsetErr != nil {
+		return goredis.NewIntResult(0, s.hsetErr)
+	}
 	if s.hsetCalled == nil {
 		s.hsetCalled = make(map[string]map[string]string)
 	}
@@ -1006,4 +1032,150 @@ func TestClusterPresenceKeysShareHashTagSlot(t *testing.T) {
 			t.Fatalf("cluster key %q missing expected hash tag %q", k, wantTag)
 		}
 	}
+}
+
+func TestSameRoomRapidReentryPreservesInMeetingIndexAndSurfacesHSetError(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("ClearUserInMeeting preserves index on same-room reentry after DEL", func(t *testing.T) {
+		rdb := &stubEventsRedis{
+			getData:     make(map[string]string),
+			hgetAllData: make(map[string]map[string]string),
+		}
+		hub := NewHub(rdb)
+		if err := hub.SetUserInMeeting(ctx, "u1", "m_same"); err != nil {
+			t.Fatalf("initial SetUserInMeeting failed: %v", err)
+		}
+		oldRaw := rdb.hgetAllData[presenceInMeetingIndexKey]["u1"]
+		if oldRaw == "" {
+			t.Fatal("expected initial index entry")
+		}
+
+		var reentryRaw string
+		rdb.evalReturn = int64(1)
+		rdb.onAfterClearMain = func() {
+			if err := hub.SetUserInMeeting(ctx, "u1", "m_same"); err != nil {
+				t.Errorf("concurrent same-room SetUserInMeeting failed: %v", err)
+			}
+			reentryRaw = rdb.hgetAllData[presenceInMeetingIndexKey]["u1"]
+		}
+
+		if err := hub.ClearUserInMeeting(ctx, "u1", "m_same"); err != nil {
+			t.Fatalf("ClearUserInMeeting failed: %v", err)
+		}
+		if got := rdb.getData[presenceMeetingKey("u1")]; got != "m_same" {
+			t.Fatalf("expected active meeting key preserved after reentry, got %q", got)
+		}
+		gotRaw := rdb.hgetAllData[presenceInMeetingIndexKey]["u1"]
+		if gotRaw == "" || gotRaw != reentryRaw || gotRaw == oldRaw {
+			t.Fatalf("expected fresh reentry index preserved (old=%q reentry=%q got=%q)", oldRaw, reentryRaw, gotRaw)
+		}
+	})
+
+	t.Run("ClearUserInMeeting epoch CAS preserves index even when reentry races right before HDEL", func(t *testing.T) {
+		rdb := &stubEventsRedis{
+			getData:     make(map[string]string),
+			hgetAllData: make(map[string]map[string]string),
+		}
+		hub := NewHub(rdb)
+		if err := hub.SetUserInMeeting(ctx, "u1", "m_same"); err != nil {
+			t.Fatalf("initial SetUserInMeeting failed: %v", err)
+		}
+		oldRaw := rdb.hgetAllData[presenceInMeetingIndexKey]["u1"]
+
+		// Inject reentry right before clearInMeetingIndexScript executes (after GetUserInMeeting already saw empty).
+		var reentryRaw string
+		rdb.evalReturn = int64(1)
+		rdb.onBeforeClearIndex = func() {
+			if err := hub.SetUserInMeeting(ctx, "u1", "m_same"); err != nil {
+				t.Errorf("late same-room SetUserInMeeting failed: %v", err)
+			}
+			reentryRaw = rdb.hgetAllData[presenceInMeetingIndexKey]["u1"]
+		}
+
+		if err := hub.ClearUserInMeeting(ctx, "u1", "m_same"); err != nil {
+			t.Fatalf("ClearUserInMeeting failed: %v", err)
+		}
+		gotRaw := rdb.hgetAllData[presenceInMeetingIndexKey]["u1"]
+		if gotRaw == "" || gotRaw != reentryRaw || gotRaw == oldRaw {
+			t.Fatalf("epoch CAS must not delete fresh same-room index (old=%q reentry=%q got=%q)", oldRaw, reentryRaw, gotRaw)
+		}
+		mid, ts, ok := parseTrackedMeetingEntry(gotRaw)
+		if !ok || mid != "m_same" || ts <= 0 {
+			t.Fatalf("parseTrackedMeetingEntry(%q) = (%q, %d, %v)", gotRaw, mid, ts, ok)
+		}
+	})
+
+	t.Run("ClearUserInMeetingAndMarkIdle preserves index on same-room reentry", func(t *testing.T) {
+		rdb := &stubEventsRedis{
+			getData:     make(map[string]string),
+			hgetAllData: make(map[string]map[string]string),
+		}
+		hub := NewHub(rdb)
+		if err := hub.SetUserInMeeting(ctx, "u2", "m_same"); err != nil {
+			t.Fatalf("initial SetUserInMeeting failed: %v", err)
+		}
+		oldRaw := rdb.hgetAllData[presenceInMeetingIndexKey]["u2"]
+
+		var reentryRaw string
+		rdb.evalReturn = int64(1)
+		rdb.onBeforeClearIndex = func() {
+			if err := hub.SetUserInMeeting(ctx, "u2", "m_same"); err != nil {
+				t.Errorf("concurrent same-room SetUserInMeeting failed: %v", err)
+			}
+			reentryRaw = rdb.hgetAllData[presenceInMeetingIndexKey]["u2"]
+		}
+
+		if err := hub.ClearUserInMeetingAndMarkIdle(ctx, "u2", "m_same"); err != nil {
+			t.Fatalf("ClearUserInMeetingAndMarkIdle failed: %v", err)
+		}
+		if gotRaw := rdb.hgetAllData[presenceInMeetingIndexKey]["u2"]; gotRaw != reentryRaw || gotRaw == oldRaw {
+			t.Fatalf("expected fresh index preserved on ClearUserInMeetingAndMarkIdle (old=%q reentry=%q got=%q)", oldRaw, reentryRaw, gotRaw)
+		}
+		state, activeRoom, err := hub.GetUserMeetingState(ctx, "u2")
+		if err != nil || state != MeetingPresenceInMeeting || activeRoom != "m_same" {
+			t.Fatalf("state after reentry = (%v, %q, %v), want InMeeting(m_same)", state, activeRoom, err)
+		}
+	})
+
+	t.Run("SetUserInMeeting surfaces HSet error without silently discarding", func(t *testing.T) {
+		rdb := &stubEventsRedis{
+			getData:     make(map[string]string),
+			hgetAllData: make(map[string]map[string]string),
+			hsetErr:     fmt.Errorf("index hash write failed"),
+		}
+		hub := NewHub(rdb)
+		err := hub.SetUserInMeeting(ctx, "u3", "m_err")
+		if err == nil || !strings.Contains(err.Error(), "index hash write failed") {
+			t.Fatalf("expected SetUserInMeeting to surface HSet error, got %v", err)
+		}
+		if got := rdb.getData[presenceMeetingKey("u3")]; got != "m_err" {
+			t.Fatalf("primary meeting key should still be written, got %q", got)
+		}
+		if len(rdb.published) == 0 {
+			t.Fatal("expected presence change still published even when index HSet fails")
+		}
+	})
+
+	t.Run("parseTrackedMeetingEntry accepts legacy and epoched formats", func(t *testing.T) {
+		for _, tc := range []struct {
+			raw    string
+			wantID string
+			wantTS int64
+			wantOK bool
+		}{
+			{raw: "m_legacy|0", wantID: "m_legacy", wantTS: 0, wantOK: true},
+			{raw: "000000711|1700000000000", wantID: "000000711", wantTS: 1700000000000, wantOK: true},
+			{raw: "m_epoch|1700000000123|e1a2b3c4d5e6f708", wantID: "m_epoch", wantTS: 1700000000123, wantOK: true},
+			{raw: "corrupted", wantOK: false},
+			{raw: "|123|e1a2b", wantOK: false},
+			{raw: "m_bad|notanumber|e1a2b", wantOK: false},
+		} {
+			gotID, gotTS, gotOK := parseTrackedMeetingEntry(tc.raw)
+			if gotOK != tc.wantOK || gotID != tc.wantID || gotTS != tc.wantTS {
+				t.Fatalf("parseTrackedMeetingEntry(%q) = (%q, %d, %v), want (%q, %d, %v)",
+					tc.raw, gotID, gotTS, gotOK, tc.wantID, tc.wantTS, tc.wantOK)
+			}
+		}
+	})
 }

@@ -31,6 +31,7 @@ import (
 	"github.com/a980374208/cohavora-server/internal/pkg/reqctx"
 	"github.com/a980374208/cohavora-server/internal/repo/model"
 	rediskeys "github.com/a980374208/cohavora-server/internal/repo/redis"
+	agentsvc "github.com/a980374208/cohavora-server/internal/service/agent"
 	"github.com/a980374208/cohavora-server/internal/service/auth"
 	"github.com/a980374208/cohavora-server/internal/service/call"
 	"github.com/a980374208/cohavora-server/internal/wire/meetingnotify"
@@ -40,6 +41,7 @@ var (
 	_ auth.MeetingCleaner     = (*Service)(nil)
 	_ call.CallMeetingCreator = (*Service)(nil)
 	_ InviteCoordinator       = (*call.Service)(nil)
+	_ userAgentRoomIndexer    = (*agentsvc.Service)(nil)
 )
 
 // --- In-memory test doubles ---
@@ -407,8 +409,9 @@ type fakeMeetingRTC struct {
 	updateMetaErr        error
 	updateMetaFailTimes  int
 	updateMetaHook       func(info *dto.MeetingMetadata) error
-	getParticipantsCalls int
+	getParticipantsCalls       int
 	getParticipantsErr         error
+	getParticipantsErrByRoom   map[string]error
 	getRoomDataErr             error
 	updateMetaCount            int
 	laggingParticipantCountMap map[string]bool
@@ -819,6 +822,9 @@ func (f *fakeMeetingRTC) GetParticipantUserIDs(_ context.Context, roomID string)
 	f.getParticipantsCalls++
 	hook := f.onGetParticipants
 	err := f.getParticipantsErr
+	if err == nil && f.getParticipantsErrByRoom != nil {
+		err = f.getParticipantsErrByRoom[roomID]
+	}
 	var out []string
 	var missing bool
 	if err == nil {
@@ -943,6 +949,7 @@ type memMeetingRedis struct {
 	mu      sync.Mutex
 	kv      map[string]string
 	hashes  map[string]map[string]string
+	sets    map[string]map[string]struct{}
 	ttls    map[string]time.Duration
 	pubLog  []string
 	setErr  error
@@ -953,6 +960,7 @@ func newMemMeetingRedis() *memMeetingRedis {
 	return &memMeetingRedis{
 		kv:     make(map[string]string),
 		hashes: make(map[string]map[string]string),
+		sets:   make(map[string]map[string]struct{}),
 		ttls:   make(map[string]time.Duration),
 	}
 }
@@ -988,6 +996,17 @@ func (m *memMeetingRedis) HSetNX(_ context.Context, key, field string, value any
 	return goredis.NewBoolResult(true, nil)
 }
 
+func (m *memMeetingRedis) HGet(_ context.Context, key, field string) *goredis.StringCmd {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if h := m.hashes[key]; h != nil {
+		if v, exists := h[field]; exists {
+			return goredis.NewStringResult(v, nil)
+		}
+	}
+	return goredis.NewStringResult("", goredis.Nil)
+}
+
 func (m *memMeetingRedis) HDel(_ context.Context, key string, fields ...string) *goredis.IntCmd {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1002,6 +1021,10 @@ func (m *memMeetingRedis) HDel(_ context.Context, key string, fields ...string) 
 			n++
 		}
 	}
+	if len(h) == 0 {
+		delete(m.hashes, key)
+		delete(m.ttls, key)
+	}
 	return goredis.NewIntResult(n, nil)
 }
 
@@ -1015,11 +1038,64 @@ func (m *memMeetingRedis) HGetAll(_ context.Context, key string) *goredis.MapStr
 	return goredis.NewMapStringStringResult(out, nil)
 }
 
+func (m *memMeetingRedis) SAdd(_ context.Context, key string, members ...any) *goredis.IntCmd {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.sets == nil {
+		m.sets = make(map[string]map[string]struct{})
+	}
+	if m.sets[key] == nil {
+		m.sets[key] = make(map[string]struct{})
+	}
+	var added int64
+	for _, item := range members {
+		s := fmt.Sprint(item)
+		if _, exists := m.sets[key][s]; !exists {
+			m.sets[key][s] = struct{}{}
+			added++
+		}
+	}
+	return goredis.NewIntResult(added, nil)
+}
+
+func (m *memMeetingRedis) SRem(_ context.Context, key string, members ...any) *goredis.IntCmd {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st := m.sets[key]
+	if st == nil {
+		return goredis.NewIntResult(0, nil)
+	}
+	var removed int64
+	for _, item := range members {
+		s := fmt.Sprint(item)
+		if _, exists := st[s]; exists {
+			delete(st, s)
+			removed++
+		}
+	}
+	if len(st) == 0 {
+		delete(m.sets, key)
+		delete(m.ttls, key)
+	}
+	return goredis.NewIntResult(removed, nil)
+}
+
+func (m *memMeetingRedis) SMembers(_ context.Context, key string) *goredis.StringSliceCmd {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st := m.sets[key]
+	out := make([]string, 0, len(st))
+	for item := range st {
+		out = append(out, item)
+	}
+	return goredis.NewStringSliceResult(out, nil)
+}
+
 func (m *memMeetingRedis) Expire(_ context.Context, key string, expiration time.Duration) *goredis.BoolCmd {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if _, ok := m.kv[key]; !ok {
-		if _, hok := m.hashes[key]; !hok {
+		if len(m.hashes[key]) == 0 && len(m.sets[key]) == 0 {
 			return goredis.NewBoolResult(false, nil)
 		}
 	}
@@ -1067,8 +1143,20 @@ func (m *memMeetingRedis) Del(_ context.Context, keys ...string) *goredis.IntCmd
 	defer m.mu.Unlock()
 	var n int64
 	for _, k := range keys {
+		deleted := false
 		if _, ok := m.kv[k]; ok {
 			delete(m.kv, k)
+			deleted = true
+		}
+		if _, ok := m.hashes[k]; ok {
+			delete(m.hashes, k)
+			deleted = true
+		}
+		if _, ok := m.sets[k]; ok {
+			delete(m.sets, k)
+			deleted = true
+		}
+		if deleted {
 			delete(m.ttls, k)
 			n++
 		}
@@ -1082,6 +1170,14 @@ func (m *memMeetingRedis) Exists(_ context.Context, keys ...string) *goredis.Int
 	var n int64
 	for _, k := range keys {
 		if _, ok := m.kv[k]; ok {
+			n++
+			continue
+		}
+		if len(m.hashes[k]) > 0 {
+			n++
+			continue
+		}
+		if len(m.sets[k]) > 0 {
 			n++
 		}
 	}
@@ -1203,20 +1299,43 @@ func (m *memMeetingRedis) Eval(_ context.Context, script string, keys []string, 
 			return goredis.NewCmdResult(int64(0), nil)
 		}
 		expected := fmt.Sprint(args[1])
-		idx := strings.LastIndex(raw, "|")
+		base := raw
+		if tailIdx := strings.LastIndex(base, "|"); tailIdx > 0 && tailIdx < len(base)-1 {
+			tail := base[tailIdx+1:]
+			if len(tail) >= 2 && tail[0] == 'e' {
+				isHex := true
+				for i := 1; i < len(tail); i++ {
+					c := tail[i]
+					if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+						isHex = false
+						break
+					}
+				}
+				if isHex {
+					base = base[:tailIdx]
+				}
+			}
+		}
+		idx := strings.LastIndex(base, "|")
 		mid := ""
 		parsed := false
-		if idx > 0 && idx < len(raw)-1 {
-			if _, perr := strconv.ParseInt(raw[idx+1:], 10, 64); perr == nil {
-				mid = raw[:idx]
+		if idx > 0 && idx < len(base)-1 {
+			if _, perr := strconv.ParseInt(base[idx+1:], 10, 64); perr == nil {
+				mid = base[:idx]
 				parsed = true
 			}
 		}
-		if expected == "" || !parsed || mid == expected {
-			delete(h, field)
-			return goredis.NewCmdResult(int64(1), nil)
+		if expected != "" && parsed && mid != expected {
+			return goredis.NewCmdResult(int64(0), nil)
 		}
-		return goredis.NewCmdResult(int64(0), nil)
+		if len(args) >= 3 {
+			expectedRaw := fmt.Sprint(args[2])
+			if expectedRaw != "" && raw != expectedRaw {
+				return goredis.NewCmdResult(int64(0), nil)
+			}
+		}
+		delete(h, field)
+		return goredis.NewCmdResult(int64(1), nil)
 	}
 	if len(keys) == 1 && len(args) >= 1 {
 		cur, ok := m.kv[keys[0]]
@@ -4988,5 +5107,287 @@ func TestCleanupClosedMeetingAndEndMeetingClearAdHocParticipants(t *testing.T) {
 	}
 	if val, _ := rdb.Get(ctx, "om:presence:meeting:adhoc_patrol").Result(); val != "" {
 		t.Fatalf("expected adhoc_patrol cleared by patrol cleanup, got %q", val)
+	}
+}
+
+type testMeetingAgentRTCAdapter struct {
+	rtc *fakeMeetingRTC
+}
+
+func (a *testMeetingAgentRTCAdapter) RoomExists(ctx context.Context, roomID string) (string, error) {
+	return a.rtc.RoomExists(ctx, roomID)
+}
+
+func (a *testMeetingAgentRTCAdapter) GetRoom(ctx context.Context, roomID string) (*lklivekit.Room, error) {
+	return a.rtc.GetRoom(ctx, roomID)
+}
+
+func (a *testMeetingAgentRTCAdapter) ListParticipants(ctx context.Context, roomID string) ([]*lklivekit.ParticipantInfo, error) {
+	return a.rtc.ListParticipants(ctx, roomID)
+}
+
+func (a *testMeetingAgentRTCAdapter) ListOnlineAgents(ctx context.Context, roomID string) ([]agentsvc.OnlineAgentInfo, error) {
+	src, err := a.rtc.ListOnlineAgents(ctx, roomID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]agentsvc.OnlineAgentInfo, 0, len(src))
+	for _, item := range src {
+		out = append(out, agentsvc.OnlineAgentInfo{
+			Identity:       item.Identity,
+			Name:           item.Name,
+			OwnerUserID:    item.OwnerUserID,
+			Role:           item.Role,
+			State:          item.State,
+			TargetLanguage: item.TargetLanguage,
+		})
+	}
+	return out, nil
+}
+
+func (a *testMeetingAgentRTCAdapter) GetAgentJoinToken(ctx context.Context, opts agentsvc.AgentTokenOptions) (string, string, int64, error) {
+	return a.rtc.GetAgentJoinToken(ctx, livekit.AgentTokenOptions{
+		RoomID:         opts.RoomID,
+		AgentIdentity:  opts.AgentIdentity,
+		DisplayName:    opts.DisplayName,
+		OwnerUserID:    opts.OwnerUserID,
+		Role:           opts.Role,
+		SourceLanguage: opts.SourceLanguage,
+		TargetLanguage: opts.TargetLanguage,
+		TTLSeconds:     opts.TTLSeconds,
+	})
+}
+
+func (a *testMeetingAgentRTCAdapter) RemoveParticipant(ctx context.Context, roomID, userID string) error {
+	return a.rtc.RemoveParticipant(ctx, roomID, userID)
+}
+
+func (a *testMeetingAgentRTCAdapter) KickParticipant(ctx context.Context, roomID, identity string) error {
+	return a.rtc.KickParticipant(ctx, roomID, identity)
+}
+
+func TestGetMeetingsPresenceFastPathsAndUnknownDegradation(t *testing.T) {
+	svc, meetings, _, rtc, rdb, _, _ := newTestMeetingEnv(t)
+	ctx := context.Background()
+
+	seedLive := func(roomID, creatorID, hostID string, participants ...string) {
+		_ = meetings.Create(ctx, []*model.MeetingInfo{{
+			MeetingID:     roomID,
+			Title:         "Room " + roomID,
+			CreatorUserID: creatorID,
+			Status:        model.MeetingStatusInProgress,
+		}})
+		rtc.seedRoom(roomID, &dto.MeetingMetadata{
+			Detail: &dto.MeetingInfoSetting{
+				Info: &dto.MeetingInfo{
+					SystemGenerated:       &dto.SystemGeneratedMeetingInfo{MeetingID: roomID, CreatorUserID: creatorID, Status: model.MeetingStatusInProgress},
+					CreatorDefinedMeeting: &dto.CreatorDefinedMeetingInfo{HostUserID: hostID},
+				},
+			},
+		}, participants...)
+	}
+
+	const (
+		ownRoom         = "000012001"
+		unrelatedPop1   = "000012002"
+		unrelatedPop2   = "000012003"
+		unrelatedEmpty  = "000012004"
+		transferredRoom = "000012005"
+		adhocActiveRoom = "000012006"
+	)
+
+	seedLive(ownRoom, "member", "member", "member")
+	seedLive(unrelatedPop1, "host", "host", "host", "cohost")
+	seedLive(unrelatedPop2, "cohost", "cohost", "cohost", "outsider")
+	seedLive(unrelatedEmpty, "host", "host")
+	seedLive(transferredRoom, "member", "host", "host")
+	seedLive(adhocActiveRoom, "host", "host", "host", "member")
+
+	// 1. ConfirmedIdle user must incur 0 LiveKit ListParticipants (GetParticipantUserIDs) calls
+	// even with multiple populated unrelated rooms and a transferred ex-creator room.
+	if err := svc.eventHub.MarkUserMeetingIdle(ctx, "member"); err != nil {
+		t.Fatal(err)
+	}
+	rtc.mu.Lock()
+	rtc.getParticipantsCalls = 0
+	rtc.mu.Unlock()
+
+	idleResp, err := svc.GetMeetings(ctxWithUserAndSession("member", "s_m"), &dto.GetMeetingsReq{
+		UserID: "member",
+		Status: []string{model.MeetingStatusInProgress},
+	})
+	if err != nil {
+		t.Fatalf("GetMeetings(ConfirmedIdle) failed: %v", err)
+	}
+	rtc.mu.Lock()
+	idleParticipantCalls := rtc.getParticipantsCalls
+	rtc.mu.Unlock()
+	if idleParticipantCalls != 0 {
+		t.Fatalf("expected ConfirmedIdle GetMeetings to issue 0 ListParticipants calls, got %d", idleParticipantCalls)
+	}
+	if len(idleResp.MeetingDetails) != 1 || idleResp.MeetingDetails[0].Info.SystemGenerated.MeetingID != ownRoom {
+		t.Fatalf("unexpected ConfirmedIdle meetings: %+v", idleResp.MeetingDetails)
+	}
+
+	// 2. InMeeting user only probes their activeRoomID, skipping all unrelated populated rooms.
+	if err := svc.eventHub.SetUserInMeeting(ctx, "member", adhocActiveRoom); err != nil {
+		t.Fatal(err)
+	}
+	var probedRooms []string
+	rtc.mu.Lock()
+	rtc.getParticipantsCalls = 0
+	rtc.onGetParticipants = func(roomID string) {
+		probedRooms = append(probedRooms, roomID)
+	}
+	rtc.mu.Unlock()
+
+	inMeetingResp, err := svc.GetMeetings(ctxWithUserAndSession("member", "s_m"), &dto.GetMeetingsReq{
+		UserID: "member",
+		Status: []string{model.MeetingStatusInProgress},
+	})
+	if err != nil {
+		t.Fatalf("GetMeetings(InMeeting) failed: %v", err)
+	}
+	rtc.mu.Lock()
+	rtc.onGetParticipants = nil
+	inMeetingCalls := rtc.getParticipantsCalls
+	rtc.mu.Unlock()
+	if inMeetingCalls != 1 || !slices.Equal(probedRooms, []string{adhocActiveRoom}) {
+		t.Fatalf("expected InMeeting GetMeetings to probe only %s, got calls=%d rooms=%v", adhocActiveRoom, inMeetingCalls, probedRooms)
+	}
+	var gotIDs []string
+	for _, d := range inMeetingResp.MeetingDetails {
+		gotIDs = append(gotIDs, d.Info.SystemGenerated.MeetingID)
+	}
+	slices.Sort(gotIDs)
+	if !slices.Equal(gotIDs, []string{ownRoom, adhocActiveRoom}) {
+		t.Fatalf("unexpected InMeeting rooms = %v, want [%s %s]", gotIDs, ownRoom, adhocActiveRoom)
+	}
+
+	// 3. Unknown presence skips NumParticipants==0 rooms and degrades transient RPC errors
+	// on unrelated populated rooms without breaking the user's lobby list.
+	_ = rdb.Del(ctx, "om:presence:meeting:member", "om:presence:meeting_idle:member").Err()
+	probedRooms = nil
+	rtc.mu.Lock()
+	rtc.getParticipantsCalls = 0
+	rtc.getParticipantsErrByRoom = map[string]error{
+		unrelatedPop1: errors.New("transient livekit timeout on unrelated room"),
+	}
+	rtc.onGetParticipants = func(roomID string) {
+		probedRooms = append(probedRooms, roomID)
+	}
+	rtc.mu.Unlock()
+
+	unknownResp, err := svc.GetMeetings(ctxWithUserAndSession("member", "s_m"), &dto.GetMeetingsReq{
+		UserID: "member",
+		Status: []string{model.MeetingStatusInProgress},
+	})
+	if err != nil {
+		t.Fatalf("GetMeetings(Unknown) should degrade unrelated room RPC failure, got err=%v", err)
+	}
+	rtc.mu.Lock()
+	rtc.onGetParticipants = nil
+	rtc.getParticipantsErrByRoom = nil
+	rtc.mu.Unlock()
+	if slices.Contains(probedRooms, unrelatedEmpty) {
+		t.Fatalf("expected Unknown GetMeetings to skip NumParticipants==0 room %s, probed=%v", unrelatedEmpty, probedRooms)
+	}
+	gotIDs = gotIDs[:0]
+	for _, d := range unknownResp.MeetingDetails {
+		gotIDs = append(gotIDs, d.Info.SystemGenerated.MeetingID)
+	}
+	slices.Sort(gotIDs)
+	if !slices.Equal(gotIDs, []string{ownRoom, adhocActiveRoom}) {
+		t.Fatalf("unexpected Unknown rooms = %v, want [%s %s]", gotIDs, ownRoom, adhocActiveRoom)
+	}
+}
+
+func TestCleanPreviousMeetingsConfirmedIdleWithAgentRevokerSkipsRoomScan(t *testing.T) {
+	svc, meetings, users, rtc, rdb, _, _ := newTestMeetingEnv(t)
+	ctx := context.Background()
+
+	agentSvc := agentsvc.NewService(meetings, users, &testMeetingAgentRTCAdapter{rtc: rtc}, rdb, nil)
+	svc.SetAgentRevoker(agentSvc)
+
+	const (
+		roomOther1 = "000026001"
+		roomOther2 = "000026002"
+		roomAgent  = "000026003"
+	)
+	for _, id := range []string{roomOther1, roomOther2, roomAgent} {
+		_ = meetings.Create(ctx, []*model.MeetingInfo{{
+			MeetingID:     id,
+			CreatorUserID: "host",
+			Status:        model.MeetingStatusInProgress,
+		}})
+		rtc.seedRoom(id, &dto.MeetingMetadata{
+			Detail: &dto.MeetingInfoSetting{
+				Info: &dto.MeetingInfo{
+					SystemGenerated:       &dto.SystemGeneratedMeetingInfo{MeetingID: id, CreatorUserID: "host", Status: model.MeetingStatusInProgress},
+					CreatorDefinedMeeting: &dto.CreatorDefinedMeetingInfo{HostUserID: "host"},
+				},
+			},
+		}, "host", "member")
+	}
+
+	// 1. ConfirmedIdle user with NO active agent rooms: unbounded CleanPreviousMeetings returns O(1)
+	// with 0 GetAllRooms and 0 GetParticipantUserIDs calls even when s.agentRevoker != nil.
+	if err := svc.eventHub.MarkUserMeetingIdle(ctx, "outsider"); err != nil {
+		t.Fatal(err)
+	}
+	rtc.mu.Lock()
+	beforeRooms := rtc.getAllRoomsCalls
+	beforeParts := rtc.getParticipantsCalls
+	rtc.mu.Unlock()
+
+	if err := svc.CleanPreviousMeetings(ctx, &dto.CleanPreviousMeetingsReq{UserID: "outsider"}); err != nil {
+		t.Fatalf("CleanPreviousMeetings(ConfirmedIdle, no agents) failed: %v", err)
+	}
+	rtc.mu.Lock()
+	afterRooms := rtc.getAllRoomsCalls
+	afterParts := rtc.getParticipantsCalls
+	rtc.mu.Unlock()
+	if afterRooms != beforeRooms || afterParts != beforeParts {
+		t.Fatalf("expected 0 room/participant scans for ConfirmedIdle user without agents, got rooms %d->%d parts %d->%d",
+			beforeRooms, afterRooms, beforeParts, afterParts)
+	}
+
+	// 2. ConfirmedIdle user WITH an issued agent in roomAgent: unbounded CleanPreviousMeetings still
+	// skips cluster-wide GetAllRooms and revokes ONLY roomAgent directly via the per-user agent index.
+	tokResp, err := agentSvc.RequestAgentToken(ctxWithUserAndSession("member", "s_m"), &dto.RequestAgentTokenReq{
+		MeetingID: roomAgent,
+		UserID:    "member",
+		Role:      "translator",
+	})
+	if err != nil || tokResp.AgentIdentity == "" {
+		t.Fatalf("RequestAgentToken failed: resp=%+v err=%v", tokResp, err)
+	}
+	if err := svc.eventHub.MarkUserMeetingIdle(ctx, "member"); err != nil {
+		t.Fatal(err)
+	}
+	rtc.mu.Lock()
+	beforeRooms = rtc.getAllRoomsCalls
+	beforeParts = rtc.getParticipantsCalls
+	rtc.kickedUsers = nil
+	rtc.mu.Unlock()
+
+	if err := svc.CleanPreviousMeetings(ctx, &dto.CleanPreviousMeetingsReq{UserID: "member"}); err != nil {
+		t.Fatalf("CleanPreviousMeetings(ConfirmedIdle, with agent) failed: %v", err)
+	}
+	rtc.mu.Lock()
+	afterRooms = rtc.getAllRoomsCalls
+	afterParts = rtc.getParticipantsCalls
+	kicked := append([]string(nil), rtc.kickedUsers...)
+	rtc.mu.Unlock()
+	if afterRooms != beforeRooms || afterParts != beforeParts {
+		t.Fatalf("expected targeted agent revocation without GetAllRooms scan, got rooms %d->%d parts %d->%d",
+			beforeRooms, afterRooms, beforeParts, afterParts)
+	}
+	wantKick := roomAgent + ":" + tokResp.AgentIdentity
+	if !slices.Contains(kicked, wantKick) {
+		t.Fatalf("expected issued agent %s revoked directly, got kicked=%v", wantKick, kicked)
+	}
+	if has, err := agentSvc.HasIssuedAgentsForUser(ctx, "member"); err != nil || has {
+		t.Fatalf("expected member user agent room index empty after cleanup, got has=%v err=%v", has, err)
 	}
 }
