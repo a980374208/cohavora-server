@@ -33,9 +33,10 @@ import (
 )
 
 const (
-	participantSessionTTL   = 24 * time.Hour
-	defaultPatrolInterval   = 60 * time.Second
-	patrolLockTTL           = 50 * time.Second
+	participantSessionTTL           = 24 * time.Hour
+	defaultPatrolInterval           = 60 * time.Second
+	defaultMeetingPresenceJoinGrace = 45 * time.Second
+	patrolLockTTL                   = 50 * time.Second
 	patrolListRoomsTimeout  = 10 * time.Second
 	patrolRoomRPCTimeout    = 5 * time.Second
 	roomMetaLockTTL         = 15 * time.Second
@@ -85,6 +86,7 @@ type Options struct {
 	Metrics            *metrics.Registry
 	Logger             *zap.Logger
 	PatrolInterval     time.Duration
+	PresenceJoinGrace  time.Duration
 }
 
 // Service implements meeting lifecycle, room admission, media moderation, and patrol operations.
@@ -103,6 +105,7 @@ type Service struct {
 	log                *zap.Logger
 	catalog            *CatalogService
 	patrolInterval     time.Duration
+	presenceJoinGrace  time.Duration
 
 	soloMu      sync.Mutex
 	soloSince   map[string]int64
@@ -137,6 +140,10 @@ func NewService(opts Options) *Service {
 	if patrolInterval <= 0 {
 		patrolInterval = defaultPatrolInterval
 	}
+	presenceJoinGrace := opts.PresenceJoinGrace
+	if presenceJoinGrace <= 0 {
+		presenceJoinGrace = defaultMeetingPresenceJoinGrace
+	}
 	return &Service{
 		meetings:           opts.Meetings,
 		users:              opts.Users,
@@ -152,6 +159,7 @@ func NewService(opts Options) *Service {
 		log:                log,
 		catalog:            NewCatalogService(opts.Meetings, opts.Users, opts.RTC, log),
 		patrolInterval:     patrolInterval,
+		presenceJoinGrace:  presenceJoinGrace,
 		soloSince:          make(map[string]int64),
 		dirtyMeta:          make(map[string]struct{}),
 		memSessions:        make(map[string]string),

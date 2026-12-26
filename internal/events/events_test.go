@@ -50,7 +50,7 @@ type stubPublishCall struct {
 	raw     string
 }
 
-func (s *stubEventsRedis) EvalSha(_ context.Context, _ string, keys []string, args ...any) *goredis.Cmd {
+func (s *stubEventsRedis) EvalSha(_ context.Context, script string, keys []string, args ...any) *goredis.Cmd {
 	s.evalCalls = append(s.evalCalls, stubEvalCall{
 		keys: append([]string(nil), keys...),
 		args: append([]any(nil), args...),
@@ -58,7 +58,43 @@ func (s *stubEventsRedis) EvalSha(_ context.Context, _ string, keys []string, ar
 	if s.evalErr != nil {
 		return goredis.NewCmdResult(nil, s.evalErr)
 	}
+	if (script == renewMeetingScript.Hash() || strings.Contains(script, `redis.call("EXPIRE", KEYS[1], tonumber(ARGV[2]))`)) && len(keys) == 1 && len(args) >= 2 {
+		cur, ok := s.getData[keys[0]]
+		if !ok {
+			return goredis.NewCmdResult(int64(0), nil)
+		}
+		target := fmt.Sprint(args[0])
+		if target == "" || cur == target {
+			sec, _ := strconv.ParseInt(fmt.Sprint(args[1]), 10, 64)
+			if s.expireCalled == nil {
+				s.expireCalled = make(map[string]time.Duration)
+			}
+			s.expireCalled[keys[0]] = time.Duration(sec) * time.Second
+			return goredis.NewCmdResult(int64(1), nil)
+		}
+		return goredis.NewCmdResult(int64(0), nil)
+	}
+	if (script == clearInMeetingIndexScript.Hash() || strings.Contains(script, `redis.call("HDEL", KEYS[1], ARGV[1])`)) && len(keys) == 1 && len(args) >= 2 {
+		m := s.hgetAllData[keys[0]]
+		field := fmt.Sprint(args[0])
+		raw, ok := m[field]
+		if !ok {
+			return goredis.NewCmdResult(int64(0), nil)
+		}
+		expected := fmt.Sprint(args[1])
+		mid, _, parsed := parseTrackedMeetingEntry(raw)
+		if expected == "" || !parsed || mid == expected {
+			delete(m, field)
+			return goredis.NewCmdResult(int64(1), nil)
+		}
+		return goredis.NewCmdResult(int64(0), nil)
+	}
 	if s.evalReturn != nil {
+		if len(keys) == 1 && (script == clearMeetingScript.Hash() || strings.Contains(script, `redis.call("DEL", KEYS[1])`)) {
+			if n, ok := s.evalReturn.(int64); ok && n == 1 && s.getData != nil {
+				delete(s.getData, keys[0])
+			}
+		}
 		if len(keys) == 2 {
 			if n, ok := s.evalReturn.(int64); ok && n == 1 && s.getData != nil {
 				delete(s.getData, keys[0])
@@ -70,8 +106,8 @@ func (s *stubEventsRedis) EvalSha(_ context.Context, _ string, keys []string, ar
 	return goredis.NewCmdResult(int64(7), nil)
 }
 
-func (s *stubEventsRedis) Eval(_ context.Context, _ string, keys []string, args ...any) *goredis.Cmd {
-	return s.EvalSha(context.Background(), "", keys, args...)
+func (s *stubEventsRedis) Eval(_ context.Context, script string, keys []string, args ...any) *goredis.Cmd {
+	return s.EvalSha(context.Background(), script, keys, args...)
 }
 
 func (s *stubEventsRedis) Publish(_ context.Context, channel string, message any) *goredis.IntCmd {
@@ -135,6 +171,54 @@ func (s *stubEventsRedis) Del(_ context.Context, keys ...string) *goredis.IntCmd
 		}
 	}
 	return goredis.NewIntResult(deleted, nil)
+}
+
+func (s *stubEventsRedis) HSet(_ context.Context, key string, values ...any) *goredis.IntCmd {
+	if s.hsetCalled == nil {
+		s.hsetCalled = make(map[string]map[string]string)
+	}
+	if s.hsetCalled[key] == nil {
+		s.hsetCalled[key] = make(map[string]string)
+	}
+	if s.hgetAllData == nil {
+		s.hgetAllData = make(map[string]map[string]string)
+	}
+	if s.hgetAllData[key] == nil {
+		s.hgetAllData[key] = make(map[string]string)
+	}
+	var added int64
+	for i := 0; i+1 < len(values); i += 2 {
+		f := fmt.Sprint(values[i])
+		v := fmt.Sprint(values[i+1])
+		if _, exists := s.hgetAllData[key][f]; !exists {
+			added++
+		}
+		s.hsetCalled[key][f] = v
+		s.hgetAllData[key][f] = v
+	}
+	return goredis.NewIntResult(added, nil)
+}
+
+func (s *stubEventsRedis) HSetNX(_ context.Context, key, field string, value any) *goredis.BoolCmd {
+	if s.hgetAllData == nil {
+		s.hgetAllData = make(map[string]map[string]string)
+	}
+	if s.hgetAllData[key] == nil {
+		s.hgetAllData[key] = make(map[string]string)
+	}
+	if _, exists := s.hgetAllData[key][field]; exists {
+		return goredis.NewBoolResult(false, nil)
+	}
+	v := fmt.Sprint(value)
+	s.hgetAllData[key][field] = v
+	if s.hsetCalled == nil {
+		s.hsetCalled = make(map[string]map[string]string)
+	}
+	if s.hsetCalled[key] == nil {
+		s.hsetCalled[key] = make(map[string]string)
+	}
+	s.hsetCalled[key][field] = v
+	return goredis.NewBoolResult(true, nil)
 }
 
 func (s *stubEventsRedis) HGet(_ context.Context, key, field string) *goredis.StringCmd {
@@ -605,7 +689,7 @@ func TestPresencePriorityMergeAndHubLifecycle(t *testing.T) {
 		t.Fatalf("GetOnlineSessionIDs failed: sids=%+v err=%v", sids, err)
 	}
 
-	// Refresh without changing manualState should preserve sessionId, renew meeting TTL, and not re-publish.
+	// Refresh without changing manualState should preserve sessionId, NOT blindly renew meeting TTL, and not re-publish.
 	pubCountBefore := len(rdb.published)
 	rec, changed, err := hub.RefreshConnectionWithSession(ctx, "u1", "conn1", "", PresenceOnline)
 	if err != nil || changed || rec.Status != PresenceOnline {
@@ -614,11 +698,28 @@ func TestPresencePriorityMergeAndHubLifecycle(t *testing.T) {
 	if len(rdb.published) != pubCountBefore {
 		t.Fatalf("expected no presence publish when manualState unchanged")
 	}
-	if rdb.expireCalled[presenceMeetingKey("u1")] != PresenceMeetingTTL {
-		t.Fatalf("expected meeting TTL renewal %v, got %v", PresenceMeetingTTL, rdb.expireCalled[presenceMeetingKey("u1")])
+	if _, renewed := rdb.expireCalled[presenceMeetingKey("u1")]; renewed {
+		t.Fatalf("expected WS heartbeat NOT to renew meeting TTL unconditionally")
+	}
+
+	// Legacy in_meeting key (without index entry) is backfilled on RefreshConnectionWithSession and GetPresenceBatch.
+	rdb.getData[presenceMeetingKey("u_legacy")] = "m_legacy"
+	if _, _, err := hub.RefreshConnectionWithSession(ctx, "u_legacy", "c_leg", "s_leg", PresenceOnline); err != nil {
+		t.Fatalf("RefreshConnectionWithSession legacy backfill failed: %v", err)
+	}
+	if got := rdb.hgetAllData[presenceInMeetingIndexKey]["u_legacy"]; got != "m_legacy|0" {
+		t.Fatalf("expected legacy backfill entry m_legacy|0 on heartbeat, got %q", got)
+	}
+	rdb.getData[presenceMeetingKey("u_legacy_off")] = "m_legacy_off"
+	if _, err := hub.GetPresenceBatch(ctx, []string{"u_legacy_off"}); err != nil {
+		t.Fatalf("GetPresenceBatch legacy backfill failed: %v", err)
+	}
+	if got := rdb.hgetAllData[presenceInMeetingIndexKey]["u_legacy_off"]; got != "m_legacy_off|0" {
+		t.Fatalf("expected legacy backfill entry m_legacy_off|0 on watch batch, got %q", got)
 	}
 
 	// Refresh switching to away publishes transition.
+	pubCountBefore = len(rdb.published)
 	rec, changed, err = hub.RefreshConnectionWithSession(ctx, "u1", "conn1", "", PresenceAway)
 	if err != nil || !changed || rec.Status != PresenceAway {
 		t.Fatalf("RefreshConnectionWithSession away transition failed: rec=%+v changed=%v err=%v", rec, changed, err)
@@ -627,11 +728,24 @@ func TestPresencePriorityMergeAndHubLifecycle(t *testing.T) {
 		t.Fatalf("expected presence publish on state change")
 	}
 
-	// SetUserInMeeting / GetUserInMeeting / ClearUserInMeeting CAS.
+	// SetUserInMeeting / RenewUserInMeeting / GetUserInMeeting / ClearUserInMeeting CAS + index lifecycle.
 	if err := hub.SetUserInMeeting(ctx, "u1", "m_100"); err != nil {
 		t.Fatalf("SetUserInMeeting failed: %v", err)
 	}
 	rdb.getData[presenceMeetingKey("u1")] = "m_100"
+	idxMid, idxTs, ok := parseTrackedMeetingEntry(rdb.hgetAllData[presenceInMeetingIndexKey]["u1"])
+	if !ok || idxMid != "m_100" || idxTs <= 0 {
+		t.Fatalf("expected indexed entry for u1/m_100 with timestamp, got %q", rdb.hgetAllData[presenceInMeetingIndexKey]["u1"])
+	}
+	if renewed, err := hub.RenewUserInMeeting(ctx, "u1", "m_other"); err != nil || renewed {
+		t.Fatalf("expected RenewUserInMeeting mismatch to return false, got renewed=%v err=%v", renewed, err)
+	}
+	if renewed, err := hub.RenewUserInMeeting(ctx, "u1", "m_100"); err != nil || !renewed {
+		t.Fatalf("expected RenewUserInMeeting match to return true, got renewed=%v err=%v", renewed, err)
+	}
+	if rdb.expireCalled[presenceMeetingKey("u1")] != PresenceMeetingTTL {
+		t.Fatalf("expected RenewUserInMeeting TTL %v, got %v", PresenceMeetingTTL, rdb.expireCalled[presenceMeetingKey("u1")])
+	}
 	gotMeeting, err := hub.GetUserInMeeting(ctx, "u1")
 	if err != nil || gotMeeting != "m_100" {
 		t.Fatalf("GetUserInMeeting = %q, err=%v", gotMeeting, err)
@@ -645,9 +759,18 @@ func TestPresencePriorityMergeAndHubLifecycle(t *testing.T) {
 	if err := hub.ClearUserInMeeting(ctx, "u1", "m_100"); err != nil {
 		t.Fatalf("ClearUserInMeeting failed: %v", err)
 	}
-	lastEval := rdb.evalCalls[len(rdb.evalCalls)-1]
-	if lastEval.keys[0] != presenceMeetingKey("u1") || lastEval.args[0] != "m_100" {
-		t.Fatalf("unexpected CAS script args: keys=%v args=%v", lastEval.keys, lastEval.args)
+	if _, exists := rdb.hgetAllData[presenceInMeetingIndexKey]["u1"]; exists {
+		t.Fatalf("expected u1 removed from in_meeting index after clear")
+	}
+	foundClearMain := false
+	for _, call := range rdb.evalCalls {
+		if len(call.keys) == 1 && call.keys[0] == presenceMeetingKey("u1") && len(call.args) == 1 && call.args[0] == "m_100" {
+			foundClearMain = true
+			break
+		}
+	}
+	if !foundClearMain {
+		t.Fatalf("expected CAS clear call on %s with m_100, got %+v", presenceMeetingKey("u1"), rdb.evalCalls)
 	}
 
 	if err := hub.ClearConnection(ctx, "u1", "conn1"); err != nil {
@@ -700,6 +823,9 @@ func TestPresencePriorityMergeAndHubLifecycle(t *testing.T) {
 	}
 	if rdbIdle.getData[presenceMeetingIdleKey("u2")] != "1" {
 		t.Fatalf("expected idle key written when CAS deleted=1")
+	}
+	if _, exists := rdbIdle.hgetAllData[presenceInMeetingIndexKey]["u2"]; exists {
+		t.Fatalf("expected u2 removed from in_meeting index after ClearUserInMeetingAndMarkIdle")
 	}
 	// SetUserInMeeting failure engages idleBypassUntil so stale idle markers return Unknown.
 	rdbIdle.pipelineErr = fmt.Errorf("redis write failed")

@@ -314,7 +314,8 @@ Singleton metadata, sequence counters, settings, and WAL journal collection (no 
 | `om:evt:seq:<userID>` *(Cluster: `om:evt:{<hex(userID)>}:seq`)* | `int64` counter (`INCR`) | `7d` | Per-user monotonic durable event sequence |
 | `om:evt:inbox:<userID>` *(Cluster: `om:evt:{<hex(userID)>}:inbox`)* | `ZSET` (score=`seq`, member=JSON `Envelope`) | `7d` | Bounded 500-event durable sync inbox (`ZREMRANGEBYRANK 0 (-501)`) |
 | `om:presence:conns:<userID>` | `HASH` (`connID` -> JSON `{gatewayId, sessionId, manualState, updatedMs}`) | `45s` | Active WS connection presence entries (stale > `55s`) |
-| `om:presence:meeting:<userID>` | Active `meetingID` string (Lua CAS clear) | `4h` | Active `in_meeting` presence override (renewed on WS `ping`) |
+| `om:presence:meeting:<userID>` | Active `meetingID` string (Lua CAS clear & renew) | `4h` | Active `in_meeting` presence override (renewed and reconciled against LiveKit by `PatrolOnce`, never blindly renewed on WS `ping`) |
+| `om:presence:in_meeting_index` | `HASH` (`userID` -> `"<meetingID>\|<updatedMs>"`, single-key Lua CAS clear) | none | Tracks active/legacy `in_meeting` users for `PatrolOnce` reconciliation and non-invited participant cleanup |
 
 ### 2.2 Redis Pub/Sub Channels (Including 16-Shard User Event Bus)
 

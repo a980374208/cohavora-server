@@ -37,6 +37,7 @@ import (
 type miniRedis struct {
 	mu      sync.Mutex
 	kv      map[string]string
+	hashes  map[string]map[string]string
 	ver     map[string]int64
 	scripts map[string]string
 	pubLog  []string
@@ -51,6 +52,7 @@ func startMiniRedis(t *testing.T) (*miniRedis, goredis.UniversalClient) {
 	}
 	m := &miniRedis{
 		kv:      make(map[string]string),
+		hashes:  make(map[string]map[string]string),
 		ver:     make(map[string]int64),
 		scripts: make(map[string]string),
 		ln:      ln,
@@ -185,8 +187,64 @@ func (m *miniRedis) execLocked(args []string) string {
 		return respArr(respBulk("proto"), respInt(2))
 	case "CLIENT":
 		return "+OK\r\n"
+	case "HSET":
+		if len(args) < 4 {
+			return "-ERR wrong number of arguments\r\n"
+		}
+		if m.hashes[args[1]] == nil {
+			m.hashes[args[1]] = make(map[string]string)
+		}
+		added := 0
+		for i := 2; i+1 < len(args); i += 2 {
+			if _, exists := m.hashes[args[1]][args[i]]; !exists {
+				added++
+			}
+			m.hashes[args[1]][args[i]] = args[i+1]
+		}
+		return fmt.Sprintf(":%d\r\n", added)
+	case "HSETNX":
+		if len(args) < 4 {
+			return "-ERR wrong number of arguments\r\n"
+		}
+		if m.hashes[args[1]] == nil {
+			m.hashes[args[1]] = make(map[string]string)
+		}
+		if _, exists := m.hashes[args[1]][args[2]]; exists {
+			return ":0\r\n"
+		}
+		m.hashes[args[1]][args[2]] = args[3]
+		return ":1\r\n"
+	case "HDEL":
+		if len(args) < 3 {
+			return "-ERR wrong number of arguments\r\n"
+		}
+		h := m.hashes[args[1]]
+		if h == nil {
+			return ":0\r\n"
+		}
+		n := 0
+		for _, f := range args[2:] {
+			if _, exists := h[f]; exists {
+				delete(h, f)
+				n++
+			}
+		}
+		return fmt.Sprintf(":%d\r\n", n)
 	case "HGETALL":
-		return "*0\r\n"
+		if len(args) < 2 {
+			return "-ERR wrong number of arguments\r\n"
+		}
+		h := m.hashes[args[1]]
+		if len(h) == 0 {
+			return "*0\r\n"
+		}
+		parts := make([]string, 0, len(h)*2)
+		for k, v := range h {
+			parts = append(parts, respBulk(k), respBulk(v))
+		}
+		return respArr(parts...)
+	case "EXPIRE":
+		return ":1\r\n"
 	case "GET":
 		if len(args) < 2 {
 			return "-ERR wrong number of arguments\r\n"
@@ -275,6 +333,35 @@ func (m *miniRedis) evalScriptLocked(script string, rest []string) string {
 	keys := rest[1 : 1+nkeys]
 	argv := rest[1+nkeys:]
 	switch {
+	case strings.Contains(script, `redis.call("EXPIRE", KEYS[1], tonumber(ARGV[2]))`):
+		cur, ok := m.kv[keys[0]]
+		if !ok {
+			return ":0\r\n"
+		}
+		if argv[0] == "" || cur == argv[0] {
+			return ":1\r\n"
+		}
+		return ":0\r\n"
+	case strings.Contains(script, `redis.call("HDEL", KEYS[1], ARGV[1])`):
+		h := m.hashes[keys[0]]
+		raw, ok := h[argv[0]]
+		if !ok {
+			return ":0\r\n"
+		}
+		idx := strings.LastIndex(raw, "|")
+		mid := ""
+		parsed := false
+		if idx > 0 && idx < len(raw)-1 {
+			if _, perr := strconv.ParseInt(raw[idx+1:], 10, 64); perr == nil {
+				mid = raw[:idx]
+				parsed = true
+			}
+		}
+		if argv[1] == "" || !parsed || mid == argv[1] {
+			delete(h, argv[0])
+			return ":1\r\n"
+		}
+		return ":0\r\n"
 	case strings.Contains(script, "lock1 = KEYS[1]") && strings.Contains(script, "lock2 = KEYS[2]"):
 		if _, ok := m.kv[keys[0]]; ok {
 			return ":0\r\n"
@@ -1105,6 +1192,24 @@ func TestHandleLiveKitWebhookEvent_AgentFilterDedupAndOrdering(t *testing.T) {
 	}
 	if svc.allowWebhookEvent(ctx, "evt_4", "participant_joined", "r1", "u_1", 99) {
 		t.Fatal("older timestamp event must be rejected")
+	}
+
+	// 3. room_finished clears ad-hoc tracked participants even when meeting record is absent.
+	if _, err := svc.HandleLiveKitWebhookEvent(ctx, &dto.LiveKitWebhookEventReq{
+		EventID: "evt_5", CreatedAt: 101, Event: "participant_joined", RoomName: "r_adhoc", ParticipantIdentity: "u_adhoc",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if mID, _ := hub.GetUserInMeeting(ctx, "u_adhoc"); mID != "r_adhoc" {
+		t.Fatalf("expected u_adhoc in_meeting r_adhoc, got %q", mID)
+	}
+	if _, err := svc.HandleLiveKitWebhookEvent(ctx, &dto.LiveKitWebhookEventReq{
+		EventID: "evt_6", CreatedAt: 102, Event: "room_finished", RoomName: "r_adhoc",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if mID, _ := hub.GetUserInMeeting(ctx, "u_adhoc"); mID != "" {
+		t.Fatalf("expected room_finished to clear ad-hoc user u_adhoc, got %q", mID)
 	}
 }
 

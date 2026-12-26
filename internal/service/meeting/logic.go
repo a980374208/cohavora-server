@@ -1644,6 +1644,15 @@ func (s *Service) EndMeeting(ctx context.Context, req *dto.EndMeetingReq) (*dto.
 				}
 			}
 		}
+		if s.eventHub != nil {
+			if trackedUsers, tErr := s.eventHub.ListTrackedUsersForMeeting(ctx, meetingID); tErr == nil {
+				for _, uid := range trackedUsers {
+					if uid != "" {
+						usersToClear[uid] = struct{}{}
+					}
+				}
+			}
+		}
 		if s.rtc != nil {
 			if pIDs, pErr := s.rtc.GetParticipantUserIDs(ctx, meetingID); pErr == nil {
 				for _, pid := range filterNonAgentIdentities(pIDs) {

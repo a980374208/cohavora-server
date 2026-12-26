@@ -942,6 +942,7 @@ type memMeetingRedis struct {
 	goredis.UniversalClient
 	mu      sync.Mutex
 	kv      map[string]string
+	hashes  map[string]map[string]string
 	ttls    map[string]time.Duration
 	pubLog  []string
 	setErr  error
@@ -950,9 +951,80 @@ type memMeetingRedis struct {
 
 func newMemMeetingRedis() *memMeetingRedis {
 	return &memMeetingRedis{
-		kv:   make(map[string]string),
-		ttls: make(map[string]time.Duration),
+		kv:     make(map[string]string),
+		hashes: make(map[string]map[string]string),
+		ttls:   make(map[string]time.Duration),
 	}
+}
+
+func (m *memMeetingRedis) HSet(_ context.Context, key string, values ...any) *goredis.IntCmd {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.hashes[key] == nil {
+		m.hashes[key] = make(map[string]string)
+	}
+	var added int64
+	for i := 0; i+1 < len(values); i += 2 {
+		f := fmt.Sprint(values[i])
+		v := fmt.Sprint(values[i+1])
+		if _, exists := m.hashes[key][f]; !exists {
+			added++
+		}
+		m.hashes[key][f] = v
+	}
+	return goredis.NewIntResult(added, nil)
+}
+
+func (m *memMeetingRedis) HSetNX(_ context.Context, key, field string, value any) *goredis.BoolCmd {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.hashes[key] == nil {
+		m.hashes[key] = make(map[string]string)
+	}
+	if _, exists := m.hashes[key][field]; exists {
+		return goredis.NewBoolResult(false, nil)
+	}
+	m.hashes[key][field] = fmt.Sprint(value)
+	return goredis.NewBoolResult(true, nil)
+}
+
+func (m *memMeetingRedis) HDel(_ context.Context, key string, fields ...string) *goredis.IntCmd {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	h := m.hashes[key]
+	if h == nil {
+		return goredis.NewIntResult(0, nil)
+	}
+	var n int64
+	for _, f := range fields {
+		if _, exists := h[f]; exists {
+			delete(h, f)
+			n++
+		}
+	}
+	return goredis.NewIntResult(n, nil)
+}
+
+func (m *memMeetingRedis) HGetAll(_ context.Context, key string) *goredis.MapStringStringCmd {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[string]string)
+	for k, v := range m.hashes[key] {
+		out[k] = v
+	}
+	return goredis.NewMapStringStringResult(out, nil)
+}
+
+func (m *memMeetingRedis) Expire(_ context.Context, key string, expiration time.Duration) *goredis.BoolCmd {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.kv[key]; !ok {
+		if _, hok := m.hashes[key]; !hok {
+			return goredis.NewBoolResult(false, nil)
+		}
+	}
+	m.ttls[key] = expiration
+	return goredis.NewBoolResult(true, nil)
 }
 
 func (m *memMeetingRedis) Get(_ context.Context, key string) *goredis.StringCmd {
@@ -1110,6 +1182,42 @@ func (m *memMeetingRedis) Eval(_ context.Context, script string, keys []string, 
 		}
 		return goredis.NewCmdResult(int64(1), nil)
 	}
+	if len(keys) == 1 && len(args) >= 2 && strings.Contains(script, `redis.call("EXPIRE", KEYS[1], tonumber(ARGV[2]))`) {
+		cur, ok := m.kv[keys[0]]
+		if !ok {
+			return goredis.NewCmdResult(int64(0), nil)
+		}
+		target := fmt.Sprint(args[0])
+		if target == "" || cur == target {
+			sec, _ := strconv.ParseInt(fmt.Sprint(args[1]), 10, 64)
+			m.ttls[keys[0]] = time.Duration(sec) * time.Second
+			return goredis.NewCmdResult(int64(1), nil)
+		}
+		return goredis.NewCmdResult(int64(0), nil)
+	}
+	if len(keys) == 1 && len(args) >= 2 && strings.Contains(script, `redis.call("HDEL", KEYS[1], ARGV[1])`) {
+		h := m.hashes[keys[0]]
+		field := fmt.Sprint(args[0])
+		raw, ok := h[field]
+		if !ok {
+			return goredis.NewCmdResult(int64(0), nil)
+		}
+		expected := fmt.Sprint(args[1])
+		idx := strings.LastIndex(raw, "|")
+		mid := ""
+		parsed := false
+		if idx > 0 && idx < len(raw)-1 {
+			if _, perr := strconv.ParseInt(raw[idx+1:], 10, 64); perr == nil {
+				mid = raw[:idx]
+				parsed = true
+			}
+		}
+		if expected == "" || !parsed || mid == expected {
+			delete(h, field)
+			return goredis.NewCmdResult(int64(1), nil)
+		}
+		return goredis.NewCmdResult(int64(0), nil)
+	}
 	if len(keys) == 1 && len(args) >= 1 {
 		cur, ok := m.kv[keys[0]]
 		if !ok {
@@ -1193,8 +1301,18 @@ type memMeetingPipeline struct {
 	cmds   []func()
 }
 
-func (p *memMeetingPipeline) HGetAll(_ context.Context, _ string) *goredis.MapStringStringCmd {
-	return goredis.NewMapStringStringResult(map[string]string{}, nil)
+func (p *memMeetingPipeline) HGetAll(_ context.Context, key string) *goredis.MapStringStringCmd {
+	cmd := goredis.NewMapStringStringResult(map[string]string{}, nil)
+	p.cmds = append(p.cmds, func() {
+		p.parent.mu.Lock()
+		out := make(map[string]string)
+		for k, v := range p.parent.hashes[key] {
+			out[k] = v
+		}
+		p.parent.mu.Unlock()
+		cmd.SetVal(out)
+	})
+	return cmd
 }
 
 func (p *memMeetingPipeline) Get(_ context.Context, key string) *goredis.StringCmd {
@@ -4743,5 +4861,132 @@ func TestAuthoritativeMongoSettingAndConfirmedIdleSkipsCleanScan(t *testing.T) {
 	rtc.mu.Unlock()
 	if afterDirect-beforeDirect != 1 {
 		t.Fatalf("expected CreateDirectCallMeeting cold-cache scan to call GetAllRooms once, got %d", afterDirect-beforeDirect)
+	}
+}
+
+func TestPatrolOnceReconcilesStaleInMeetingPresence(t *testing.T) {
+	svc, meetings, _, rtc, rdb, _, _ := newTestMeetingEnv(t)
+	ctx := context.Background()
+	now := time.Now()
+	nowMs := now.UnixMilli()
+	const (
+		liveRoom    = "000000711"
+		missingRoom = "000000712"
+	)
+
+	_ = meetings.Create(ctx, []*model.MeetingInfo{
+		{MeetingID: liveRoom, CreatorUserID: "host", Status: model.MeetingStatusInProgress, StartTime: now.Unix() - 120},
+	})
+	rtc.seedRoom(liveRoom, &dto.MeetingMetadata{}, "host")
+
+	// Seed users:
+	// - u_gone_room: room no longer exists, grace elapsed -> cleared
+	// - u_absent_room: room exists, user not in participants, grace elapsed -> cleared
+	// - u_grace: room exists, user not yet joined, within grace -> kept
+	// - host: room exists, still in participants -> renewed
+	// - u_legacy: pre-upgrade key without index, discovered via GetPresenceBatch -> cleared on next patrol
+	// - u_orphan: main key already expired, only index entry left -> index cleaned
+	_ = rdb.Set(ctx, "om:presence:meeting:u_gone_room", missingRoom, 4*time.Hour)
+	_ = rdb.HSet(ctx, "om:presence:in_meeting_index", "u_gone_room", fmt.Sprintf("%s|%d", missingRoom, nowMs-60000))
+
+	_ = rdb.Set(ctx, "om:presence:meeting:u_absent_room", liveRoom, 4*time.Hour)
+	_ = rdb.HSet(ctx, "om:presence:in_meeting_index", "u_absent_room", fmt.Sprintf("%s|%d", liveRoom, nowMs-60000))
+
+	_ = rdb.Set(ctx, "om:presence:meeting:u_grace", liveRoom, 4*time.Hour)
+	_ = rdb.HSet(ctx, "om:presence:in_meeting_index", "u_grace", fmt.Sprintf("%s|%d", liveRoom, nowMs-5000))
+
+	_ = rdb.Set(ctx, "om:presence:meeting:host", liveRoom, 10*time.Minute)
+	_ = rdb.HSet(ctx, "om:presence:in_meeting_index", "host", fmt.Sprintf("%s|%d", liveRoom, nowMs-120000))
+
+	_ = rdb.Set(ctx, "om:presence:meeting:u_legacy", missingRoom, 4*time.Hour)
+	if _, err := svc.eventHub.GetPresenceBatch(ctx, []string{"u_legacy"}); err != nil {
+		t.Fatal(err)
+	}
+
+	_ = rdb.HSet(ctx, "om:presence:in_meeting_index", "u_orphan", fmt.Sprintf("%s|%d", missingRoom, nowMs-120000))
+
+	// Transient LiveKit error must spare stale users.
+	rtc.mu.Lock()
+	rtc.getParticipantsErr = errors.New("sfu timeout")
+	rtc.mu.Unlock()
+	if err := svc.PatrolOnce(ctx); err != nil {
+		t.Fatalf("PatrolOnce with transient participant error failed: %v", err)
+	}
+	if val, _ := rdb.Get(ctx, "om:presence:meeting:u_absent_room").Result(); val != liveRoom {
+		t.Fatalf("expected u_absent_room spared on transient SFU error, got %q", val)
+	}
+	rtc.mu.Lock()
+	rtc.getParticipantsErr = nil
+	rtc.mu.Unlock()
+	_ = rdb.Del(ctx, rediskeys.MeetingPatrolLockKey())
+
+	if err := svc.PatrolOnce(ctx); err != nil {
+		t.Fatalf("PatrolOnce reconciliation failed: %v", err)
+	}
+	for _, uid := range []string{"u_gone_room", "u_absent_room", "u_legacy"} {
+		if val, _ := rdb.Get(ctx, "om:presence:meeting:"+uid).Result(); val != "" {
+			t.Fatalf("expected stale user %s cleared by PatrolOnce, got %q", uid, val)
+		}
+		if _, stillIndexed := rdb.hashes["om:presence:in_meeting_index"][uid]; stillIndexed {
+			t.Fatalf("expected stale user %s removed from index", uid)
+		}
+	}
+	if _, stillIndexed := rdb.hashes["om:presence:in_meeting_index"]["u_orphan"]; stillIndexed {
+		t.Fatalf("expected orphan index entry u_orphan removed")
+	}
+	if val, _ := rdb.Get(ctx, "om:presence:meeting:u_grace").Result(); val != liveRoom {
+		t.Fatalf("expected in-grace user u_grace preserved, got %q", val)
+	}
+	if val, _ := rdb.Get(ctx, "om:presence:meeting:host").Result(); val != liveRoom {
+		t.Fatalf("expected active host preserved, got %q", val)
+	}
+	if rdb.ttls["om:presence:meeting:host"] != events.PresenceMeetingTTL {
+		t.Fatalf("expected active host TTL renewed to %v, got %v", events.PresenceMeetingTTL, rdb.ttls["om:presence:meeting:host"])
+	}
+	if len(rdb.pubLog) == 0 {
+		t.Fatalf("expected presence transition published when clearing stale users")
+	}
+}
+
+func TestCleanupClosedMeetingAndEndMeetingClearAdHocParticipants(t *testing.T) {
+	svc, meetings, _, rtc, rdb, _, _ := newTestMeetingEnv(t)
+	ctx := ctxWithUserAndSession("host", "sess_host")
+	const (
+		mEnd    = "000000721"
+		mPatrol = "000000722"
+	)
+
+	// 1. EndMeeting clears an ad-hoc participant tracked in om:presence:in_meeting_index even if no longer in room.
+	_ = meetings.Create(ctx, []*model.MeetingInfo{
+		{MeetingID: mEnd, CreatorUserID: "host", Status: model.MeetingStatusInProgress, StartTime: time.Now().Unix() - 60},
+	})
+	rtc.seedRoom(mEnd, &dto.MeetingMetadata{}, "host")
+	if err := svc.eventHub.SetUserInMeeting(ctx, "adhoc_end", mEnd); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.EndMeeting(ctx, &dto.EndMeetingReq{
+		MeetingID: mEnd,
+		UserID:    "host",
+		EndType:   dto.Int32Ptr(dto.MeetingEndNormal),
+	}); err != nil {
+		t.Fatalf("EndMeeting failed: %v", err)
+	}
+	if val, _ := rdb.Get(ctx, "om:presence:meeting:adhoc_end").Result(); val != "" {
+		t.Fatalf("expected adhoc_end cleared by EndMeeting, got %q", val)
+	}
+
+	// 2. Patrol closing a missing room clears an ad-hoc participant tracked in om:presence:in_meeting_index.
+	_ = meetings.Create(ctx, []*model.MeetingInfo{
+		{MeetingID: mPatrol, CreatorUserID: "host", Status: model.MeetingStatusInProgress, StartTime: time.Now().Unix() - 60},
+	})
+	if err := svc.eventHub.SetUserInMeeting(ctx, "adhoc_patrol", mPatrol); err != nil {
+		t.Fatal(err)
+	}
+	_ = rdb.Del(ctx, rediskeys.MeetingPatrolLockKey())
+	if err := svc.PatrolOnce(ctx); err != nil {
+		t.Fatalf("PatrolOnce failed: %v", err)
+	}
+	if val, _ := rdb.Get(ctx, "om:presence:meeting:adhoc_patrol").Result(); val != "" {
+		t.Fatalf("expected adhoc_patrol cleared by patrol cleanup, got %q", val)
 	}
 }

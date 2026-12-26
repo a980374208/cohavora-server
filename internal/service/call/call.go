@@ -1994,39 +1994,53 @@ func (s *Service) HandleLiveKitWebhookEvent(ctx context.Context, req *dto.LiveKi
 		}
 		return &dto.LiveKitWebhookEventResp{Handled: true}, nil
 	case "room_finished":
-		if roomName != "" && s.meetings != nil {
-			info, err := s.meetings.TakeWithError(ctx, roomName)
-			if err != nil {
-				if !isNotFoundError(err) {
-					s.rollbackWebhookEventDedup(ctx, eventID)
-					return nil, err
+		if roomName != "" {
+			seenUsers := make(map[string]struct{})
+			var cleanupErr error
+			clearUser := func(uid string) {
+				uid = strings.TrimSpace(uid)
+				if uid == "" {
+					return
 				}
-			} else if info != nil {
-				seenUsers := make(map[string]struct{}, 3+len(info.InviteeUserIDs))
-				var cleanupErr error
-				clearUser := func(uid string) {
-					uid = strings.TrimSpace(uid)
-					if uid == "" {
-						return
+				if _, dup := seenUsers[uid]; dup {
+					return
+				}
+				seenUsers[uid] = struct{}{}
+				if cErr := s.eventHub.ClearUserInMeetingAndMarkIdle(ctx, uid, roomName); cErr != nil && cleanupErr == nil {
+					cleanupErr = cErr
+				}
+			}
+			if s.meetings != nil {
+				info, err := s.meetings.TakeWithError(ctx, roomName)
+				if err != nil {
+					if !isNotFoundError(err) {
+						s.rollbackWebhookEventDedup(ctx, eventID)
+						return nil, err
 					}
-					if _, dup := seenUsers[uid]; dup {
-						return
+				} else if info != nil {
+					clearUser(info.CreatorUserID)
+					clearUser(info.DirectCallerUserID)
+					clearUser(info.DirectCalleeUserID)
+					for _, uid := range info.InviteeUserIDs {
+						clearUser(uid)
 					}
-					seenUsers[uid] = struct{}{}
-					if cErr := s.eventHub.ClearUserInMeetingAndMarkIdle(ctx, uid, roomName); cErr != nil && cleanupErr == nil {
-						cleanupErr = cErr
+				}
+			}
+			if s.eventHub != nil {
+				trackedUsers, tErr := s.eventHub.ListTrackedUsersForMeeting(ctx, roomName)
+				if tErr != nil {
+					if cleanupErr == nil {
+						cleanupErr = tErr
+					}
+				} else {
+					for _, uid := range trackedUsers {
+						clearUser(uid)
 					}
 				}
-				clearUser(info.CreatorUserID)
-				clearUser(info.DirectCallerUserID)
-				clearUser(info.DirectCalleeUserID)
-				for _, uid := range info.InviteeUserIDs {
-					clearUser(uid)
-				}
-				if cleanupErr != nil {
-					s.rollbackWebhookEventDedup(ctx, eventID)
-					return nil, cleanupErr
-				}
+			}
+			if cleanupErr != nil {
+				s.rollbackWebhookEventDedup(ctx, eventID)
+				return nil, cleanupErr
 			}
 		}
 		logger.FromContext(ctx, s.log).Debug("livekit webhook room_finished processed", zap.String("room", roomName))

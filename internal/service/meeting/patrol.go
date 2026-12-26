@@ -108,6 +108,7 @@ func (s *Service) PatrolOnce(ctx context.Context) (sweepErr error) {
 	if err := s.reconcileInProgressMeetings(ctx, now, liveRooms); err != nil {
 		return err
 	}
+	s.reconcileInMeetingPresence(ctx, now, liveRooms)
 	return nil
 }
 
@@ -572,6 +573,130 @@ func (s *Service) clearSoloSince(ctx context.Context, meetingID string) {
 	s.soloMu.Unlock()
 }
 
+func (s *Service) reconcileInMeetingPresence(ctx context.Context, now time.Time, liveRooms map[string]*lklivekit.Room) {
+	if s == nil || s.rtc == nil || s.eventHub == nil {
+		return
+	}
+	tracked, err := s.eventHub.ListTrackedInMeetingUsers(ctx)
+	if err != nil {
+		logger.FromContext(ctx, s.log).Warn("list tracked in-meeting users failed during patrol", zap.Error(err))
+		return
+	}
+	if len(tracked) == 0 {
+		return
+	}
+	joinGrace := s.presenceJoinGrace
+	if joinGrace <= 0 {
+		joinGrace = defaultMeetingPresenceJoinGrace
+	}
+	nowMs := now.UnixMilli()
+	roomHumans := make(map[string]map[string]struct{})
+	roomChecked := make(map[string]bool)
+	roomMissing := make(map[string]bool)
+	roomFailed := make(map[string]bool)
+
+	for _, entry := range tracked {
+		if ctx.Err() != nil {
+			return
+		}
+		if entry.UserID == "" {
+			continue
+		}
+		if entry.MeetingID == "" {
+			_ = s.eventHub.ClearTrackedInMeetingIndex(ctx, entry.UserID, "")
+			continue
+		}
+		curMeetingID, gErr := s.eventHub.GetUserInMeeting(ctx, entry.UserID)
+		if gErr != nil {
+			continue
+		}
+		if curMeetingID == "" {
+			_ = s.eventHub.ClearTrackedInMeetingIndex(ctx, entry.UserID, entry.MeetingID)
+			continue
+		}
+		if curMeetingID != entry.MeetingID {
+			continue
+		}
+		graceElapsed := entry.UpdatedMs <= 0 || nowMs-entry.UpdatedMs >= joinGrace.Milliseconds()
+
+		_, inLiveSnapshot := liveRooms[curMeetingID]
+		if !inLiveSnapshot {
+			if !graceElapsed {
+				continue
+			}
+			if roomFailed[curMeetingID] {
+				continue
+			}
+			if !roomMissing[curMeetingID] && !roomChecked[curMeetingID] {
+				rpcCtx, rpcCancel := context.WithTimeout(ctx, patrolRoomRPCTimeout)
+				_, rErr := s.rtc.RoomExists(rpcCtx, curMeetingID)
+				rpcCancel()
+				if rErr != nil {
+					if isNotFoundError(rErr) {
+						roomMissing[curMeetingID] = true
+					} else {
+						roomFailed[curMeetingID] = true
+						logger.FromContext(ctx, s.log).Warn("recheck room existence for presence failed; keeping state",
+							zap.Error(rErr),
+							zap.String("meetingID", curMeetingID),
+						)
+						continue
+					}
+				}
+			}
+			if roomMissing[curMeetingID] {
+				s.clearUserInMeetingAndMarkIdle(ctx, entry.UserID, curMeetingID)
+				s.clearParticipantSession(ctx, curMeetingID, entry.UserID)
+				continue
+			}
+		}
+
+		if roomFailed[curMeetingID] {
+			continue
+		}
+		if !roomChecked[curMeetingID] {
+			rpcCtx, rpcCancel := context.WithTimeout(ctx, patrolRoomRPCTimeout)
+			pIDs, pErr := s.rtc.GetParticipantUserIDs(rpcCtx, curMeetingID)
+			rpcCancel()
+			if pErr != nil {
+				if isNotFoundError(pErr) {
+					roomMissing[curMeetingID] = true
+					roomChecked[curMeetingID] = true
+				} else {
+					roomFailed[curMeetingID] = true
+					logger.FromContext(ctx, s.log).Warn("list room participants for presence failed; keeping state",
+						zap.Error(pErr),
+						zap.String("meetingID", curMeetingID),
+					)
+					continue
+				}
+			} else {
+				humans := make(map[string]struct{}, len(pIDs))
+				for _, uid := range filterNonAgentIdentities(pIDs) {
+					humans[uid] = struct{}{}
+				}
+				roomHumans[curMeetingID] = humans
+				roomChecked[curMeetingID] = true
+			}
+		}
+
+		if roomMissing[curMeetingID] {
+			if graceElapsed {
+				s.clearUserInMeetingAndMarkIdle(ctx, entry.UserID, curMeetingID)
+				s.clearParticipantSession(ctx, curMeetingID, entry.UserID)
+			}
+			continue
+		}
+		if _, present := roomHumans[curMeetingID][entry.UserID]; present {
+			_, _ = s.eventHub.RenewUserInMeeting(ctx, entry.UserID, curMeetingID)
+			continue
+		}
+		if graceElapsed {
+			s.clearUserInMeetingAndMarkIdle(ctx, entry.UserID, curMeetingID)
+		}
+	}
+}
+
 func (s *Service) cleanupClosedMeetingState(ctx context.Context, m *model.MeetingInfo, activeHumans []string) {
 	s.clearSoloSince(ctx, m.MeetingID)
 	s.clearMeetingMetaDirty(ctx, m.MeetingID)
@@ -596,6 +721,15 @@ func (s *Service) cleanupClosedMeetingState(ctx context.Context, m *model.Meetin
 	for _, uid := range activeHumans {
 		if uid != "" {
 			users[uid] = struct{}{}
+		}
+	}
+	if s.eventHub != nil {
+		if trackedUsers, err := s.eventHub.ListTrackedUsersForMeeting(ctx, m.MeetingID); err == nil {
+			for _, uid := range trackedUsers {
+				if uid != "" {
+					users[uid] = struct{}{}
+				}
+			}
 		}
 	}
 	for uid := range users {

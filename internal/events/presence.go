@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -29,6 +30,8 @@ const (
 	PresenceConnTTL        = 45 * time.Second
 	PresenceMeetingTTL     = 4 * time.Hour
 	PresenceMeetingIdleTTL = 5 * time.Minute
+
+	presenceInMeetingIndexKey = "om:presence:in_meeting_index"
 
 	userJoinLockKeyPrefix   = "om:meeting:user_join_lock:"
 	userJoinLockTTL         = 15 * time.Second
@@ -177,6 +180,33 @@ type PresenceRecord struct {
 	Status      string `json:"status"` // offline | online | away | in_meeting
 	MeetingID   string `json:"meetingID,omitempty"`
 	UpdatedAtMs int64  `json:"updatedAtMs"`
+}
+
+// TrackedMeetingPresence represents an indexed active meeting presence entry used by patrol reconciliation.
+type TrackedMeetingPresence struct {
+	UserID    string
+	MeetingID string
+	UpdatedMs int64
+}
+
+func formatTrackedMeetingEntry(meetingID string, updatedMs int64) string {
+	return fmt.Sprintf("%s|%d", meetingID, updatedMs)
+}
+
+func parseTrackedMeetingEntry(raw string) (meetingID string, updatedMs int64, ok bool) {
+	idx := strings.LastIndex(raw, "|")
+	if idx <= 0 || idx == len(raw)-1 {
+		return "", 0, false
+	}
+	meetingID = raw[:idx]
+	if meetingID == "" {
+		return "", 0, false
+	}
+	ts, err := strconv.ParseInt(raw[idx+1:], 10, 64)
+	if err != nil {
+		return "", 0, false
+	}
+	return meetingID, ts, true
 }
 
 func presenceConnsKey(userID string) string {
@@ -387,14 +417,15 @@ func (h *Hub) RefreshConnectionWithSession(ctx context.Context, userID, connID, 
 	pipe := h.rdb.Pipeline()
 	pipe.HSet(ctx, key, connID, string(nextRaw))
 	pipe.Expire(ctx, key, PresenceConnTTL)
-	// Renew long-meeting presence TTL so meetings exceeding 4h stay in_meeting.
-	pipe.Expire(ctx, h.userPresenceMeetingKey(userID), PresenceMeetingTTL)
 	if _, err := pipe.Exec(ctx); err != nil {
 		return PresenceRecord{}, false, err
 	}
 	rec, err := h.GetPresence(ctx, userID)
 	if err != nil {
 		return PresenceRecord{}, false, err
+	}
+	if rec.Status == PresenceInMeeting && rec.MeetingID != "" {
+		h.backfillInMeetingIndex(ctx, userID, rec.MeetingID)
 	}
 	if changed {
 		_ = h.publishPresence(ctx, rec)
@@ -434,6 +465,7 @@ func (h *Hub) SetUserInMeeting(ctx context.Context, userID, meetingID string) er
 		}
 		return err
 	}
+	_ = h.rdb.HSet(ctx, presenceInMeetingIndexKey, userID, formatTrackedMeetingEntry(meetingID, time.Now().UnixMilli())).Err()
 	rec, err := h.GetPresence(ctx, userID)
 	if err == nil {
 		_ = h.publishPresence(ctx, rec)
@@ -481,6 +513,117 @@ end
 return 0
 `)
 
+var renewMeetingScript = goredis.NewScript(`
+local cur = redis.call("GET", KEYS[1])
+if not cur then
+    return 0
+end
+if ARGV[1] == "" or cur == ARGV[1] then
+    redis.call("EXPIRE", KEYS[1], tonumber(ARGV[2]))
+    return 1
+end
+return 0
+`)
+
+var clearInMeetingIndexScript = goredis.NewScript(`
+local raw = redis.call("HGET", KEYS[1], ARGV[1])
+if not raw then
+    return 0
+end
+local mid = string.match(raw, "^(.*)|%d+$")
+if ARGV[2] == "" or not mid or mid == ARGV[2] then
+    return redis.call("HDEL", KEYS[1], ARGV[1])
+end
+return 0
+`)
+
+func (h *Hub) backfillInMeetingIndex(ctx context.Context, userID, meetingID string) {
+	if h == nil || h.rdb == nil || userID == "" || meetingID == "" {
+		return
+	}
+	_ = h.rdb.HSetNX(ctx, presenceInMeetingIndexKey, userID, formatTrackedMeetingEntry(meetingID, 0)).Err()
+}
+
+func (h *Hub) clearInMeetingIndex(ctx context.Context, userID, meetingID string) error {
+	if h == nil || h.rdb == nil || userID == "" {
+		return nil
+	}
+	return clearInMeetingIndexScript.Run(ctx, h.rdb, []string{presenceInMeetingIndexKey}, userID, meetingID).Err()
+}
+
+// RenewUserInMeeting extends the TTL of om:presence:meeting:<userID> only when it still matches meetingID.
+func (h *Hub) RenewUserInMeeting(ctx context.Context, userID, meetingID string) (bool, error) {
+	if h == nil || h.rdb == nil || userID == "" || meetingID == "" {
+		return false, nil
+	}
+	renewed, err := renewMeetingScript.Run(
+		ctx,
+		h.rdb,
+		[]string{h.userPresenceMeetingKey(userID)},
+		meetingID,
+		int(PresenceMeetingTTL.Seconds()),
+	).Int()
+	if err != nil {
+		return false, err
+	}
+	return renewed > 0, nil
+}
+
+// ListTrackedInMeetingUsers returns all entries from the single-key in_meeting reconciliation index.
+func (h *Hub) ListTrackedInMeetingUsers(ctx context.Context) ([]TrackedMeetingPresence, error) {
+	if h == nil || h.rdb == nil {
+		return nil, nil
+	}
+	rawEntries, err := h.rdb.HGetAll(ctx, presenceInMeetingIndexKey).Result()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]TrackedMeetingPresence, 0, len(rawEntries))
+	for userID, raw := range rawEntries {
+		if userID == "" {
+			continue
+		}
+		meetingID, updatedMs, ok := parseTrackedMeetingEntry(raw)
+		if !ok {
+			out = append(out, TrackedMeetingPresence{
+				UserID:    userID,
+				MeetingID: "",
+				UpdatedMs: 0,
+			})
+			continue
+		}
+		out = append(out, TrackedMeetingPresence{
+			UserID:    userID,
+			MeetingID: meetingID,
+			UpdatedMs: updatedMs,
+		})
+	}
+	return out, nil
+}
+
+// ListTrackedUsersForMeeting returns all indexed userIDs currently mapped to meetingID.
+func (h *Hub) ListTrackedUsersForMeeting(ctx context.Context, meetingID string) ([]string, error) {
+	if h == nil || h.rdb == nil || meetingID == "" {
+		return nil, nil
+	}
+	entries, err := h.ListTrackedInMeetingUsers(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, entry := range entries {
+		if entry.MeetingID == meetingID {
+			out = append(out, entry.UserID)
+		}
+	}
+	return out, nil
+}
+
+// ClearTrackedInMeetingIndex removes an orphan index entry when it matches meetingID (or is corrupted).
+func (h *Hub) ClearTrackedInMeetingIndex(ctx context.Context, userID, meetingID string) error {
+	return h.clearInMeetingIndex(ctx, userID, meetingID)
+}
+
 func (h *Hub) clearUserInMeetingCount(ctx context.Context, userID, meetingID string) (int, error) {
 	if h == nil || h.rdb == nil || userID == "" {
 		return 0, nil
@@ -490,6 +633,7 @@ func (h *Hub) clearUserInMeetingCount(ctx context.Context, userID, meetingID str
 		return 0, err
 	}
 	if deleted > 0 {
+		_ = h.clearInMeetingIndex(ctx, userID, meetingID)
 		rec, err := h.GetPresence(ctx, userID)
 		if err == nil {
 			_ = h.publishPresence(ctx, rec)
@@ -534,6 +678,7 @@ func (h *Hub) ClearUserInMeetingAndMarkIdle(ctx context.Context, userID, meeting
 		return err
 	}
 	if deleted > 0 {
+		_ = h.clearInMeetingIndex(ctx, userID, meetingID)
 		rec, err := h.GetPresence(ctx, userID)
 		if err == nil {
 			_ = h.publishPresence(ctx, rec)
@@ -626,7 +771,11 @@ func (h *Hub) GetPresenceBatch(ctx context.Context, userIDs []string) (map[strin
 		if mErr == goredis.Nil {
 			mID = ""
 		}
-		out[id] = SynthesizePresenceFromConns(id, cMap, mID, now)
+		rec := SynthesizePresenceFromConns(id, cMap, mID, now)
+		if rec.Status == PresenceInMeeting && rec.MeetingID != "" {
+			h.backfillInMeetingIndex(ctx, id, rec.MeetingID)
+		}
+		out[id] = rec
 	}
 	return out, nil
 }

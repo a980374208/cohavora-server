@@ -356,7 +356,7 @@ Endpoints accepting partial updates or tri-state controls (`UpdateMeetingRequest
 
 ### 8.2 Inbound Client JSON Frames
 - `{"type": "ping", "manualStatus": "online"|"away"}`:
-  - Refreshes `om:presence:conns:<userID>` TTL (`45s`) and extends `om:presence:meeting:<userID>` TTL (`4h`).
+  - Refreshes `om:presence:conns:<userID>` TTL (`45s`) and backfills legacy `om:presence:meeting:<userID>` keys into `om:presence:in_meeting_index` via `HSETNX`; it does **not** renew `om:presence:meeting:<userID>` TTL (long meetings are renewed and stale overrides are cleared by `PatrolOnce` against LiveKit).
   - Every 3rd ping (`pingCount % 3 == 0`), validates session state against Redis/DB; if revoked/disabled/epoch-changed/expired, sends `session.kicked` and closes with `4001`.
   - Replies with `{"type": "pong", "timestampMs": ..., "payload": {"serverTimeMs": ..., "selfPresence": ...}}`.
 - `{"type": "presence.watch", "fixedUserIDs": [...], "userIDs": [...]}`:

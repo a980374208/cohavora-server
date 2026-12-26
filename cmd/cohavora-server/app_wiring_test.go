@@ -1547,6 +1547,10 @@ func (s *wiringRedis) serveConn(conn net.Conn) {
 				s.kv[args[1]] = strconv.FormatInt(n, 10)
 			}
 			_, _ = w.WriteString(fmt.Sprintf(":%d\r\n", n))
+		case "HSET", "HDEL":
+			_, _ = w.WriteString(":1\r\n")
+		case "HSETNX":
+			_, _ = w.WriteString(":1\r\n")
 		case "HGETALL":
 			_, _ = w.WriteString("*0\r\n")
 		case "PUBLISH":
