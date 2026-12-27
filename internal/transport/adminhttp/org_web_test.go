@@ -91,6 +91,41 @@ func TestEmbeddedWebAssetsAndStaticRoutes(t *testing.T) {
 		}
 	}
 
+	expectedLocales := []string{
+		"en", "zh-CN", "zh-TW", "ja", "de", "es", "fr", "it", "ko",
+		"pt-BR", "ru", "tr", "pl", "cs", "ar", "vi", "id",
+	}
+	indexRaw, err := fs.ReadFile(staticFS, "index.html")
+	if err != nil {
+		t.Fatalf("read embedded index.html: %v", err)
+	}
+	indexText := string(indexRaw)
+	if !strings.Contains(indexText, `<option value="system"`) {
+		t.Fatalf("embedded index.html missing system language option")
+	}
+	if !strings.Contains(indexText, `dir="ltr"`) {
+		t.Fatalf("embedded index.html missing explicit dir=\"ltr\"")
+	}
+	for _, code := range expectedLocales {
+		wantOpt := fmt.Sprintf(`<option value="%s"`, code)
+		if count := strings.Count(indexText, wantOpt); count != 2 {
+			t.Fatalf("embedded index.html option %q count = %d, want 2 (login + app pickers)", wantOpt, count)
+		}
+	}
+	localeRaw, err := fs.ReadFile(staticFS, "locale.js")
+	if err != nil {
+		t.Fatalf("read embedded locale.js: %v", err)
+	}
+	localeText := string(localeRaw)
+	for _, code := range expectedLocales {
+		if !strings.Contains(localeText, fmt.Sprintf(`"%s"`, code)) {
+			t.Fatalf("embedded locale.js missing locale code %q", code)
+		}
+		if code != "zh-CN" && !strings.Contains(localeText, fmt.Sprintf(`"%s": {`, code)) {
+			t.Fatalf("embedded locale.js missing dictionary block for %q", code)
+		}
+	}
+
 	r := gin.New()
 	RegisterStaticUIRoutes(r)
 
