@@ -58,7 +58,7 @@ auth:
       web: 2
 
 mongo:
-  # Required via authenticated COHAVORA_MONGO_URI (or username + password).
+  # Required via authenticated COHAVORA_MONGO_URI (with replicaSet=rs0 for transactions).
   uri: ""
   address:
     - "mongo:27017"

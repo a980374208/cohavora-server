@@ -54,7 +54,7 @@ Keep these settings in the environment used for future Compose runs. To stop the
 For staging or production environments, use the split production stack [docker-compose.prod.yml](deployments/docker-compose.prod.yml) together with [server.prod.example.yml](config/server.prod.example.yml) and [.env.prod.example](deployments/.env.prod.example):
 
 - Sets `COHAVORA_ENV=production` (`server.environment: "production"`), which enforces distinct public/admin JWT secrets, rejects known development placeholder secrets, requires a `>= 32`-byte LiveKit API secret, and requires MongoDB and Redis authentication at startup.
-- Runs MongoDB (`--auth`) and Redis (`--requirepass`) on an internal-only Docker network with **no host ports published**.
+- Runs MongoDB as an authenticated single-node replica set (`--auth --replSet rs0 --keyFile`, auto-initialized on first boot for multi-document organization transactions; include `replicaSet=rs0` in `COHAVORA_MONGO_URI`) and Redis (`--requirepass`) on an internal-only Docker network with **no host ports published**.
 - Keeps container internal listeners on `0.0.0.0` for container-to-container bridge networking while binding Admin (`11022`) and Prometheus metrics (`21100`) strictly to host `127.0.0.1` and disabling public self-registration (`COHAVORA_ALLOW_PUBLIC_REGISTER=false`).
 - Keeps LiveKit raw port `7880` internal so clients connect exclusively through the protected signaling proxy (`17880`).
 

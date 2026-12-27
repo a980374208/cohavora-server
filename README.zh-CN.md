@@ -54,7 +54,7 @@ docker compose -f deployments/docker-compose.yml up -d cohavora-server
 预发布或生产环境请使用拆分后的生产编排 [docker-compose.prod.yml](deployments/docker-compose.prod.yml)，并配合 [server.prod.example.yml](config/server.prod.example.yml) 与 [.env.prod.example](deployments/.env.prod.example)：
 
 - 启用 `COHAVORA_ENV=production`（`server.environment: "production"`），启动阶段强制校验公开与管理 JWT 密钥互相独立、拒绝内置开发默认密钥、要求 LiveKit API Secret 至少 32 字节，并要求 MongoDB 与 Redis 均启用认证。
-- MongoDB（`--auth`）与 Redis（`--requirepass`）仅挂载在 `internal: true` 内部网络，**不向宿主机暴露端口**。
+- MongoDB 以带鉴权的单节点副本集运行（`--auth --replSet rs0 --keyFile`，首次启动自动完成副本集初始化以满足组织多文档事务要求；`COHAVORA_MONGO_URI` 需包含 `replicaSet=rs0`），Redis 启用 `--requirepass`，两者仅挂载在 `internal: true` 内部网络，**不向宿主机暴露端口**。
 - 容器内部仍监听 `0.0.0.0` 以保证 Docker 网桥间通信与健康检查正常；宿主机侧将管理端口（`11022`）与指标端口（`21100`）严格绑定到 `127.0.0.1`，且默认关闭公开注册（`COHAVORA_ALLOW_PUBLIC_REGISTER=false`）。
 - LiveKit 原始信令端口 `7880` 不暴露到宿主机，客户端统一经过受保护的信令准入代理（`17880`）。
 

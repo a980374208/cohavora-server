@@ -297,8 +297,15 @@ func TestProdExampleAndComposeManifestSecurity(t *testing.T) {
 
 	var compose struct {
 		Services map[string]struct {
-			Ports []string `yaml:"ports"`
+			Entrypoint  []string `yaml:"entrypoint"`
+			Command     []string `yaml:"command"`
+			Ports       []string `yaml:"ports"`
+			Volumes     []string `yaml:"volumes"`
+			Healthcheck struct {
+				Test []string `yaml:"test"`
+			} `yaml:"healthcheck"`
 		} `yaml:"services"`
+		Volumes  map[string]any `yaml:"volumes"`
 		Networks map[string]struct {
 			Internal bool `yaml:"internal"`
 		} `yaml:"networks"`
@@ -306,8 +313,42 @@ func TestProdExampleAndComposeManifestSecurity(t *testing.T) {
 	if err := yaml.Unmarshal(rawCompose, &compose); err != nil {
 		t.Fatalf("unmarshal docker-compose.prod.yml failed: %v", err)
 	}
-	if len(compose.Services["mongo"].Ports) != 0 {
-		t.Fatalf("prod mongo must not publish host ports: %v", compose.Services["mongo"].Ports)
+	mongoSvc := compose.Services["mongo"]
+	if len(mongoSvc.Ports) != 0 {
+		t.Fatalf("prod mongo must not publish host ports: %v", mongoSvc.Ports)
+	}
+	mongoLaunch := strings.Join(append(append([]string(nil), mongoSvc.Entrypoint...), mongoSvc.Command...), "\n")
+	for _, flag := range []string{"--auth", "--replSet", "--keyFile", "--bind_ip_all"} {
+		if !strings.Contains(mongoLaunch, flag) {
+			t.Fatalf("prod mongo entrypoint/command missing %q: %s", flag, mongoLaunch)
+		}
+	}
+	var sawMongoConfigDB bool
+	for _, v := range mongoSvc.Volumes {
+		if v == "cohavora-mongo-prod-configdb:/data/configdb" {
+			sawMongoConfigDB = true
+		}
+	}
+	if !sawMongoConfigDB {
+		t.Fatalf("prod mongo must mount cohavora-mongo-prod-configdb:/data/configdb for replica set keyfile, got %v", mongoSvc.Volumes)
+	}
+	if _, ok := compose.Volumes["cohavora-mongo-prod-configdb"]; !ok {
+		t.Fatal("prod compose must declare top-level volume cohavora-mongo-prod-configdb")
+	}
+	mongoHC := strings.Join(mongoSvc.Healthcheck.Test, "\n")
+	if !strings.Contains(mongoHC, "isWritablePrimary") || !strings.Contains(mongoHC, "rs.initiate") {
+		t.Fatalf("prod mongo healthcheck must auto-initialize replica set and wait for isWritablePrimary, got: %s", mongoHC)
+	}
+	envExamplePath := filepath.Join("..", "..", "deployments", ".env.prod.example")
+	rawEnvExample, err := os.ReadFile(envExamplePath)
+	if err != nil {
+		t.Fatalf("read %s failed: %v", envExamplePath, err)
+	}
+	envExampleText := string(rawEnvExample)
+	for _, required := range []string{"replicaSet=rs0", "COHAVORA_MONGO_REPLICA_SET"} {
+		if !strings.Contains(envExampleText, required) {
+			t.Fatalf("deployments/.env.prod.example missing %q", required)
+		}
 	}
 	if len(compose.Services["redis"].Ports) != 0 {
 		t.Fatalf("prod redis must not publish host ports: %v", compose.Services["redis"].Ports)

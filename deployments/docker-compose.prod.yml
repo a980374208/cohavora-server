@@ -7,8 +7,9 @@
 #   docker compose --env-file deployments/.env.prod -f deployments/docker-compose.prod.yml up -d --build
 #
 # Security design:
-# - MongoDB and Redis run with authentication enabled on an internal-only Docker
-#   network and publish NO host ports.
+# - MongoDB runs as an authenticated single-node replica set (--auth --replSet rs0 --keyFile,
+#   auto-initialized on first boot for multi-document organization transactions) and Redis
+#   runs with --requirepass; both stay on an internal-only Docker network with NO host ports.
 # - LiveKit does NOT publish raw signaling port 7880 to the host; clients connect
 #   exclusively through cohavora-server's signaling admission proxy (:17880).
 # - Admin (:11022) and Prometheus metrics (:21100) bind strictly to host 127.0.0.1,
@@ -21,24 +22,56 @@ services:
     restart: unless-stopped
     expose:
       - "27017"
-    command:
-      - mongod
-      - --auth
-      - --bind_ip_all
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        umask 077
+        keyfile="/data/configdb/mongo-rs.key"
+        if [ -n "$$MONGO_REPLICA_SET_KEY" ]; then
+          printf '%s\n' "$$MONGO_REPLICA_SET_KEY" > "$$keyfile"
+        elif [ ! -s "$$keyfile" ]; then
+          head -c 512 /dev/urandom | base64 > "$$keyfile"
+        fi
+        chown mongodb:mongodb "$$keyfile"
+        chmod 400 "$$keyfile"
+        exec docker-entrypoint.sh mongod \
+          --auth \
+          --replSet "$${MONGO_REPLICA_SET_NAME:-rs0}" \
+          --keyFile "$$keyfile" \
+          --bind_ip_all
     environment:
       MONGO_INITDB_ROOT_USERNAME: "${COHAVORA_MONGO_ROOT_USERNAME:?COHAVORA_MONGO_ROOT_USERNAME is required}"
       MONGO_INITDB_ROOT_PASSWORD: "${COHAVORA_MONGO_ROOT_PASSWORD:?COHAVORA_MONGO_ROOT_PASSWORD is required}"
       MONGO_INITDB_DATABASE: "${COHAVORA_MONGO_DATABASE:-openmeeting_v1}"
+      MONGO_REPLICA_SET_NAME: "${COHAVORA_MONGO_REPLICA_SET:-rs0}"
+      MONGO_REPLICA_SET_KEY: "${COHAVORA_MONGO_REPLICA_SET_KEY:-}"
       TZ: UTC
     volumes:
       - cohavora-mongo-prod-data:/data/db
+      - cohavora-mongo-prod-configdb:/data/configdb
     healthcheck:
       test:
         - CMD-SHELL
-        - 'mongosh --quiet -u "$$MONGO_INITDB_ROOT_USERNAME" -p "$$MONGO_INITDB_ROOT_PASSWORD" --authenticationDatabase admin --eval "db.adminCommand(\"ping\").ok" | grep -q 1'
-      interval: 10s
-      timeout: 5s
-      retries: 5
+        - |
+          mongosh --quiet -u "$$MONGO_INITDB_ROOT_USERNAME" -p "$$MONGO_INITDB_ROOT_PASSWORD" --authenticationDatabase admin --eval '
+            const rsName = (process.env.MONGO_REPLICA_SET_NAME || "rs0").trim() || "rs0";
+            if (db.hello().isWritablePrimary) { quit(0); }
+            try {
+              rs.status();
+            } catch (e) {
+              if (e.code === 94 || e.codeName === "NotYetInitialized") {
+                rs.initiate({ _id: rsName, members: [{ _id: 0, host: "mongo:27017" }] });
+              } else {
+                throw e;
+              }
+            }
+            quit(db.hello().isWritablePrimary ? 0 : 1);
+          '
+      interval: 5s
+      timeout: 10s
+      retries: 10
       start_period: 15s
     networks:
       - cohavora_internal
@@ -130,7 +163,7 @@ services:
       COHAVORA_ENV: "production"
       COHAVORA_PUBLIC_TOKEN_SECRET: "${COHAVORA_PUBLIC_TOKEN_SECRET:?COHAVORA_PUBLIC_TOKEN_SECRET is required (>=32 bytes, distinct from admin secret)}"
       COHAVORA_ADMIN_TOKEN_SECRET: "${COHAVORA_ADMIN_TOKEN_SECRET:?COHAVORA_ADMIN_TOKEN_SECRET is required (>=32 bytes, distinct from public secret)}"
-      COHAVORA_MONGO_URI: "${COHAVORA_MONGO_URI:?COHAVORA_MONGO_URI is required (authenticated mongodb:// URI)}"
+      COHAVORA_MONGO_URI: "${COHAVORA_MONGO_URI:?COHAVORA_MONGO_URI is required (authenticated mongodb:// URI with replicaSet=rs0)}"
       COHAVORA_REDIS_ADDR: "redis:6379"
       COHAVORA_REDIS_PASSWORD: "${COHAVORA_REDIS_PASSWORD:?COHAVORA_REDIS_PASSWORD is required}"
       COHAVORA_LIVEKIT_URL: "${COHAVORA_LIVEKIT_URL:?COHAVORA_LIVEKIT_URL is required (public wss:// signaling proxy URL)}"
@@ -163,6 +196,7 @@ services:
 
 volumes:
   cohavora-mongo-prod-data:
+  cohavora-mongo-prod-configdb:
   cohavora-redis-prod-data:
   cohavora-logs-prod:
 
