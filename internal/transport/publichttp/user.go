@@ -23,6 +23,7 @@ import (
 // AuthService defines session authentication and credential lifecycle operations consumed by UserHandler.
 type AuthService interface {
 	LoginWithSession(ctx context.Context, req *dto.LoginWithSessionReq) (*dto.LoginWithSessionResp, error)
+	GuestLoginWithSession(ctx context.Context, req *dto.GuestLoginReq) (*dto.LoginWithSessionResp, error)
 	RefreshToken(ctx context.Context, req *dto.RefreshTokenReq) (*dto.RefreshTokenResp, error)
 	ListUserSessions(ctx context.Context, req *dto.ListUserSessionsReq) (*dto.ListUserSessionsResp, error)
 	RevokeSession(ctx context.Context, req *dto.RevokeSessionReq) (*dto.RevokeSessionResp, error)
@@ -110,6 +111,30 @@ func (h *UserHandler) Login(c *gin.Context) {
 	}
 	req.ClientIP = c.ClientIP()
 	resp, err := h.auth.LoginWithSession(RequestContext(c), &req)
+	if err != nil {
+		apiresp.GinError(c, err)
+		return
+	}
+	apiresp.GinSuccess(c, resp)
+}
+
+// GuestLogin handles POST /user/guest_login with a 64 KiB body cap and client IP attribution.
+func (h *UserHandler) GuestLogin(c *gin.Context) {
+	if h == nil || h.auth == nil {
+		apiresp.GinError(c, errs.ErrInternalServer.WrapMsg("session service unavailable"))
+		return
+	}
+	var req dto.GuestLoginReq
+	if err := readLimitedJSON(c, maxAuthRequestBodyBytes, &req); err != nil {
+		apiresp.GinError(c, err)
+		return
+	}
+	if strings.TrimSpace(req.DeviceID) == "" {
+		apiresp.GinError(c, errs.ErrArgs.WrapMsg("deviceID required"))
+		return
+	}
+	req.ClientIP = c.ClientIP()
+	resp, err := h.auth.GuestLoginWithSession(RequestContext(c), &req)
 	if err != nil {
 		apiresp.GinError(c, err)
 		return

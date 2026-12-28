@@ -56,7 +56,7 @@ docker compose -f deployments/docker-compose.yml up -d cohavora-server
 - 启用 `COHAVORA_ENV=production`（`server.environment: "production"`），启动阶段强制校验公开与管理 JWT 密钥互相独立、拒绝内置开发默认密钥、要求 LiveKit API Secret 至少 32 字节，并要求 MongoDB 与 Redis 均启用认证。
 - MongoDB 以带鉴权的单节点副本集运行（`--auth --replSet rs0 --keyFile`，首次启动自动完成副本集初始化以满足组织多文档事务要求；`COHAVORA_MONGO_URI` 需包含 `replicaSet=rs0`），Redis 启用 `--requirepass`，两者仅挂载在 `internal: true` 内部网络，**不向宿主机暴露端口**。
 - 容器内部仍监听 `0.0.0.0` 以保证 Docker 网桥间通信与健康检查正常；宿主机侧将管理端口（`11022`）与指标端口（`21100`）严格绑定到 `127.0.0.1`，且默认关闭公开注册（`COHAVORA_ALLOW_PUBLIC_REGISTER=false`）。
-- LiveKit 原始信令端口 `7880` 不暴露到宿主机，客户端统一经过受保护的信令准入代理（`17880`）。
+- LiveKit 原始信令端口 `7880` 不暴露到宿主机，客户端统一经过受保护的信令准入代理（`17880`）；媒体传输采用单端口 UDP Mux 多路复用（`COHAVORA_LIVEKIT_UDP_PORT`，默认 `7882/udp`）与 TCP ICE 回退端口（`COHAVORA_LIVEKIT_TCP_PORT`，默认 `7881/tcp`），宿主机与容器 `1:1` 同端口映射以保持 ICE 候选端口一致。
 
 ```bash
 cp deployments/.env.prod.example deployments/.env.prod
@@ -66,7 +66,7 @@ docker compose --env-file deployments/.env.prod -f deployments/docker-compose.pr
 
 ## 源码运行
 
-已有 MongoDB、Redis 和 LiveKit 时，可以直接运行 Go 服务端。需要 [Go 1.22.7 或更高版本](go.mod)。以下命令使用 Bash。如果已经启动完整的 Compose 环境，请先停止它，或为本地进程配置不同的监听端口。
+已有 MongoDB、Redis 和 LiveKit 时，可以直接运行 Go 服务端。组织多文档事务要求 MongoDB 运行在副本集模式：本地单机 `mongod` 须附带 `--replSet rs0` 启动并执行一次 `mongosh --eval 'rs.initiate()'` 初始化单节点副本集，同时在 `mongo.uri` 中附带 `replicaSet=rs0`。需要 [Go 1.22.7 或更高版本](go.mod)。以下命令使用 Bash。如果已经启动完整的 Compose 环境，请先停止它，或为本地进程配置不同的监听端口。
 
 1. 如果还没有本地配置，将[配置模板](config/server.example.yml) 复制到 `config/server.yml`。Git 已忽略这个路径。
 

@@ -66,7 +66,7 @@ func unavailableWSAuth() gin.HandlerFunc {
 	}
 }
 
-// RegisterRoutes mounts CORS, operationID parsing, and all 45 public business HTTP/WS routes on engine.
+// RegisterRoutes mounts CORS, operationID parsing, and all 46 public business HTTP/WS routes on engine.
 // Health probes (/healthz, /readyz) are owned by server.Runtime and are intentionally not registered here.
 func RegisterRoutes(engine *gin.Engine, deps RouterDeps) {
 	if engine == nil {
@@ -95,9 +95,11 @@ func RegisterRoutes(engine *gin.Engine, deps RouterDeps) {
 	engine.Use(mw.ParseOperationID())
 
 	checkToken := unavailableHTTPAuth()
+	checkAccountToken := unavailableHTTPAuth()
 	checkTokenWS := unavailableWSAuth()
 	if deps.Auth != nil {
 		checkToken = deps.Auth.CheckToken()
+		checkAccountToken = deps.Auth.CheckAccountToken()
 		checkTokenWS = deps.Auth.CheckTokenWS()
 	}
 
@@ -161,24 +163,25 @@ func RegisterRoutes(engine *gin.Engine, deps RouterDeps) {
 		WithCreateRateLimiter(meetingCreateLimiter)
 	webhookHandler := NewLiveKitWebhookHandler(deps.LiveKitAPIKey, deps.LiveKitAPISecret, webhookSvc, deps.Logger)
 
-	// /user group (11 routes)
+	// /user group (12 routes)
 	userGroup := engine.Group("/user")
 	{
 		userGroup.POST("/login", loginLimiter.Middleware(), userHandler.Login)
+		userGroup.POST("/guest_login", loginLimiter.Middleware(), userHandler.GuestLogin)
 		userGroup.POST("/refresh_token", userHandler.RefreshToken)
-		userGroup.POST("/sessions", checkToken, userHandler.ListSessions)
-		userGroup.POST("/revoke_session", checkToken, userHandler.RevokeSession)
+		userGroup.POST("/sessions", checkAccountToken, userHandler.ListSessions)
+		userGroup.POST("/revoke_session", checkAccountToken, userHandler.RevokeSession)
 		userGroup.POST("/get_users_info", checkToken, userHandler.GetUsersInfo)
-		userGroup.POST("/update_user_password", checkToken, userHandler.UpdateUserPassword)
+		userGroup.POST("/update_user_password", checkAccountToken, userHandler.UpdateUserPassword)
 		userGroup.POST("/logout", checkToken, userHandler.Logout)
-		userGroup.POST("/get_profile", checkToken, contactHandler.GetUserProfile)
-		userGroup.POST("/update_profile", checkToken, contactHandler.UpdateUserProfile)
-		userGroup.POST("/register_push_token", checkToken, callHandler.RegisterPushToken)
-		userGroup.POST("/unregister_push_token", checkToken, callHandler.UnregisterPushToken)
+		userGroup.POST("/get_profile", checkAccountToken, contactHandler.GetUserProfile)
+		userGroup.POST("/update_profile", checkAccountToken, contactHandler.UpdateUserProfile)
+		userGroup.POST("/register_push_token", checkAccountToken, callHandler.RegisterPushToken)
+		userGroup.POST("/unregister_push_token", checkAccountToken, callHandler.UnregisterPushToken)
 	}
 
 	// /directory group (3 routes)
-	dirGroup := engine.Group("/directory", checkToken)
+	dirGroup := engine.Group("/directory", checkAccountToken)
 	{
 		dirGroup.POST("/search", contactHandler.SearchDirectory)
 		dirGroup.POST("/get_org_tree", contactHandler.GetOrgTree)
@@ -186,7 +189,7 @@ func RegisterRoutes(engine *gin.Engine, deps RouterDeps) {
 	}
 
 	// /contact group (7 routes)
-	contactGroup := engine.Group("/contact", checkToken)
+	contactGroup := engine.Group("/contact", checkAccountToken)
 	{
 		contactGroup.POST("/sync_snapshot", contactHandler.SyncContactSnapshot)
 		contactGroup.POST("/upsert_relation", contactHandler.UpsertContactRelation)
@@ -198,7 +201,7 @@ func RegisterRoutes(engine *gin.Engine, deps RouterDeps) {
 	}
 
 	// /call group (5 routes)
-	callGroup := engine.Group("/call", checkToken)
+	callGroup := engine.Group("/call", checkAccountToken)
 	{
 		callGroup.POST("/start", callHandler.StartCall)
 		callGroup.POST("/accept", callHandler.AcceptCall)
@@ -218,24 +221,24 @@ func RegisterRoutes(engine *gin.Engine, deps RouterDeps) {
 	engine.POST("/webhook/livekit", webhookHandler.HandleWebhook)
 
 	// /meeting group (17 routes)
-	meetingGroup := engine.Group("/meeting", checkToken)
+	meetingGroup := engine.Group("/meeting")
 	{
-		meetingGroup.POST("/book_meeting", meetingHandler.BookMeeting)
-		meetingGroup.POST("/create_immediate_meeting", meetingHandler.CreateImmediateMeeting)
-		meetingGroup.POST("/join_meeting", meetingHandler.JoinMeeting)
-		meetingGroup.POST("/get_meeting_token", meetingHandler.GetMeetingToken)
-		meetingGroup.POST("/request_agent_token", meetingHandler.RequestAgentToken)
-		meetingGroup.POST("/get_agent_status", meetingHandler.GetAgentStatus)
-		meetingGroup.POST("/update_meeting", meetingHandler.UpdateMeeting)
-		meetingGroup.POST("/get_meeting", meetingHandler.GetMeeting)
-		meetingGroup.POST("/get_meetings", meetingHandler.GetMeetings)
-		meetingGroup.POST("/leave_meeting", meetingHandler.LeaveMeeting)
-		meetingGroup.POST("/end_meeting", meetingHandler.EndMeeting)
-		meetingGroup.POST("/set_personal_setting", meetingHandler.SetPersonalMeetingSettings)
-		meetingGroup.POST("/get_personal_setting", meetingHandler.GetPersonalMeetingSettings)
-		meetingGroup.POST("/operate_meeting_all_stream", meetingHandler.OperateMeetingAllStream)
-		meetingGroup.POST("/modify_meeting_participant_name", meetingHandler.ModifyMeetingParticipantNickName)
-		meetingGroup.POST("/remove_participants", meetingHandler.RemoveMeetingParticipants)
-		meetingGroup.POST("/set_meeting_host_info", meetingHandler.SetMeetingHostInfo)
+		meetingGroup.POST("/book_meeting", checkAccountToken, meetingHandler.BookMeeting)
+		meetingGroup.POST("/create_immediate_meeting", checkToken, meetingHandler.CreateImmediateMeeting)
+		meetingGroup.POST("/join_meeting", checkToken, meetingHandler.JoinMeeting)
+		meetingGroup.POST("/get_meeting_token", checkToken, meetingHandler.GetMeetingToken)
+		meetingGroup.POST("/request_agent_token", checkAccountToken, meetingHandler.RequestAgentToken)
+		meetingGroup.POST("/get_agent_status", checkToken, meetingHandler.GetAgentStatus)
+		meetingGroup.POST("/update_meeting", checkToken, meetingHandler.UpdateMeeting)
+		meetingGroup.POST("/get_meeting", checkToken, meetingHandler.GetMeeting)
+		meetingGroup.POST("/get_meetings", checkToken, meetingHandler.GetMeetings)
+		meetingGroup.POST("/leave_meeting", checkToken, meetingHandler.LeaveMeeting)
+		meetingGroup.POST("/end_meeting", checkToken, meetingHandler.EndMeeting)
+		meetingGroup.POST("/set_personal_setting", checkToken, meetingHandler.SetPersonalMeetingSettings)
+		meetingGroup.POST("/get_personal_setting", checkToken, meetingHandler.GetPersonalMeetingSettings)
+		meetingGroup.POST("/operate_meeting_all_stream", checkToken, meetingHandler.OperateMeetingAllStream)
+		meetingGroup.POST("/modify_meeting_participant_name", checkToken, meetingHandler.ModifyMeetingParticipantNickName)
+		meetingGroup.POST("/remove_participants", checkToken, meetingHandler.RemoveMeetingParticipants)
+		meetingGroup.POST("/set_meeting_host_info", checkToken, meetingHandler.SetMeetingHostInfo)
 	}
 }

@@ -741,6 +741,9 @@ func (s *Service) StartCall(ctx context.Context, req *dto.StartCallReq) (*dto.St
 	if callerID == "" || calleeID == "" || callerID == calleeID {
 		return nil, errs.ErrArgs.WrapMsg("invalid callerUserID or calleeUserID")
 	}
+	if reqctx.FromContext(ctx).IsGuest || model.IsGuestUserID(callerID) || model.IsGuestUserID(calleeID) {
+		return nil, errs.ErrCallPermissionDenied.WrapMsg("guest users cannot make or receive calls")
+	}
 	mode := strings.TrimSpace(req.Mode)
 	if mode == "" {
 		mode = dto.CallModeDirect
@@ -1979,6 +1982,27 @@ func (s *Service) HandleLiveKitWebhookEvent(ctx context.Context, req *dto.LiveKi
 	switch eventName {
 	case "participant_joined":
 		if identity != "" && roomName != "" {
+			if s.meetings != nil {
+				info, err := s.meetings.TakeWithError(ctx, roomName)
+				if err != nil {
+					if isNotFoundError(err) {
+						logger.FromContext(ctx, s.log).Debug("livekit webhook participant_joined ignored for missing meeting",
+							zap.String("room", roomName),
+							zap.String("userID", identity),
+						)
+						return &dto.LiveKitWebhookEventResp{Handled: true}, nil
+					}
+					s.rollbackWebhookEventDedup(ctx, eventID)
+					return nil, err
+				}
+				if info == nil || info.Status == model.MeetingStatusCompleted {
+					logger.FromContext(ctx, s.log).Debug("livekit webhook participant_joined ignored for completed meeting",
+						zap.String("room", roomName),
+						zap.String("userID", identity),
+					)
+					return &dto.LiveKitWebhookEventResp{Handled: true}, nil
+				}
+			}
 			if err := s.eventHub.SetUserInMeeting(ctx, identity, roomName); err != nil {
 				s.rollbackWebhookEventDedup(ctx, eventID)
 				return nil, err

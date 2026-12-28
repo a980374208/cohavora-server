@@ -26,6 +26,7 @@ type MeetingInfo struct {
 	MeetingDuration                 int64    `bson:"meeting_duration" json:"meetingDuration"`
 	Password                        string   `bson:"password" json:"password"`
 	CreatorUserID                   string   `bson:"creator_user_id" json:"creatorUserID"`
+	CreatorNickname                 string   `bson:"creator_nickname,omitempty" json:"creatorNickname,omitempty"`
 	Status                          string   `bson:"status" json:"status"`
 	StartTime                       int64    `bson:"start_time" json:"startTime"`
 	TimeZone                        string   `bson:"time_zone" json:"timeZone"`

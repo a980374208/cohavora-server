@@ -46,6 +46,8 @@ type UserSession struct {
 	AppVersion           string    `bson:"app_version,omitempty"`
 	Platform             string    `bson:"platform"`
 	PlatformGroup        string    `bson:"platform_group"`
+	IsGuest              bool      `bson:"is_guest,omitempty"`
+	GuestNickname        string    `bson:"guest_nickname,omitempty"`
 	LegacySingleToken    bool      `bson:"legacy_single_token,omitempty"`
 	RefreshTokenHash     string    `bson:"refresh_token_hash,omitempty"`
 	PrevRefreshTokenHash string    `bson:"prev_refresh_token_hash,omitempty"`

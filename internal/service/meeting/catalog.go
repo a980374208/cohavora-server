@@ -135,7 +135,7 @@ func (s *CatalogService) BuildMeetingDetailWithMetadata(
 	if userMap != nil {
 		creator = userMap[info.CreatorUserID]
 	}
-	if creator == nil && s != nil && s.users != nil && info.CreatorUserID != "" {
+	if creator == nil && s != nil && s.users != nil && info.CreatorUserID != "" && !model.IsGuestUserID(info.CreatorUserID) {
 		users, err := s.users.FindByUserIDs(ctx, []string{info.CreatorUserID})
 		if err != nil {
 			logger.FromContext(ctx, s.log).Error("get user info failed", zap.Error(err), zap.String("userID", info.CreatorUserID))
@@ -146,9 +146,16 @@ func (s *CatalogService) BuildMeetingDetailWithMetadata(
 		}
 		creator = users[0]
 	}
-	creatorNickname := ""
-	if creator != nil {
+	creatorNickname := strings.TrimSpace(info.CreatorNickname)
+	if creator != nil && strings.TrimSpace(creator.Nickname) != "" {
 		creatorNickname = creator.Nickname
+	}
+	if creatorNickname == "" && metaData != nil && metaData.Detail != nil &&
+		metaData.Detail.Info != nil && metaData.Detail.Info.SystemGenerated != nil {
+		creatorNickname = strings.TrimSpace(metaData.Detail.Info.SystemGenerated.CreatorNickname)
+	}
+	if creatorNickname == "" && model.IsGuestUserID(info.CreatorUserID) {
+		creatorNickname = "Guest"
 	}
 
 	systemInfo := &dto.SystemGeneratedMeetingInfo{

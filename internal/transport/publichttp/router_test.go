@@ -25,8 +25,9 @@ import (
 )
 
 type fakeAuthAndValidator struct {
-	lastLoginReq    *dto.LoginWithSessionReq
-	lastRefreshReq  *dto.RefreshTokenReq
+	lastLoginReq      *dto.LoginWithSessionReq
+	lastGuestLoginReq *dto.GuestLoginReq
+	lastRefreshReq    *dto.RefreshTokenReq
 	lastListReq     *dto.ListUserSessionsReq
 	lastRevokeReq   *dto.RevokeSessionReq
 	lastLogoutReq   *dto.LogoutSessionReq
@@ -64,6 +65,23 @@ func (f *fakeAuthAndValidator) LoginWithSession(ctx context.Context, req *dto.Lo
 	f.lastLoginReq = &cp
 	f.lastOpID = reqctx.FromContext(ctx).OperationID
 	return &dto.LoginWithSessionResp{UserID: "u_pub_1", SessionID: "sess_1"}, nil
+}
+
+func (f *fakeAuthAndValidator) GuestLoginWithSession(ctx context.Context, req *dto.GuestLoginReq) (*dto.LoginWithSessionResp, error) {
+	cp := *req
+	f.lastGuestLoginReq = &cp
+	f.lastOpID = reqctx.FromContext(ctx).OperationID
+	nick := strings.TrimSpace(req.Nickname)
+	if nick == "" {
+		nick = "Guest"
+	}
+	return &dto.LoginWithSessionResp{
+		UserID:      "guest_abcdef0123456789",
+		SessionID:   "sess_guest_1",
+		AccessToken: "guest_jwt",
+		Nickname:    nick,
+		IsGuest:     true,
+	}, nil
 }
 
 func (f *fakeAuthAndValidator) RefreshToken(ctx context.Context, req *dto.RefreshTokenReq) (*dto.RefreshTokenResp, error) {
@@ -254,15 +272,16 @@ func newPublicTestRouter(t *testing.T) (*gin.Engine, string, *fakeAuthAndValidat
 	return engine, tok, authSvc, userSvc, meetingSvc, wsGW
 }
 
-func TestPublicRouter_RegistersExact45BusinessRoutesWithoutHealthProbes(t *testing.T) {
+func TestPublicRouter_RegistersExact46BusinessRoutesWithoutHealthProbes(t *testing.T) {
 	engine, _, _, _, _, _ := newPublicTestRouter(t)
 	routes := engine.Routes()
-	if len(routes) != 45 {
-		t.Fatalf("registered route count = %d, want 45", len(routes))
+	if len(routes) != 46 {
+		t.Fatalf("registered route count = %d, want 46", len(routes))
 	}
 
 	want := map[string]string{
 		"POST /user/login":                            "",
+		"POST /user/guest_login":                      "",
 		"POST /user/refresh_token":                    "",
 		"POST /user/sessions":                         "",
 		"POST /user/revoke_session":                   "",
@@ -631,5 +650,117 @@ func TestPublicRouter_Stage2RateLimiting(t *testing.T) {
 		if w.Code != http.StatusTooManyRequests {
 			t.Fatalf("%s 3rd attempt status = %d, want 429 (body=%s)", tc.path, w.Code, w.Body.String())
 		}
+	}
+}
+
+func TestPublicRouter_GuestLoginAndAccountOnlyRouteGuards(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	jwtMgr := jwt.NewManager(jwt.Options{
+		Secret:  "public-router-guest-secret-0123456789",
+		Expires: time.Hour,
+	})
+	guestTok, _, _, err := jwtMgr.CreateAccessToken(jwt.AccessClaims{
+		UserID:        "guest_0123456789abcdef",
+		SessionID:     "sess_guest_1",
+		DeviceID:      "dev_guest_1",
+		Platform:      "android",
+		PlatformGroup: "mobile",
+		TokenVersion:  1,
+		IsGuest:       true,
+		Nickname:      "GuestAlice",
+	}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authSvc := &fakeAuthAndValidator{
+		validateResp: &dto.ValidateAccessTokenResp{
+			UserID:        "guest_0123456789abcdef",
+			SessionID:     "sess_guest_1",
+			DeviceID:      "dev_guest_1",
+			Platform:      "android",
+			PlatformGroup: "mobile",
+			TokenVersion:  1,
+			IsGuest:       true,
+			Nickname:      "GuestAlice",
+		},
+	}
+	meetingSvc := &fakeMeetingAndAgentService{}
+	authMW := mw.NewAuthMiddleware(mw.AuthOptions{JWT: jwtMgr, Validator: authSvc})
+	engine := gin.New()
+	RegisterRoutes(engine, RouterDeps{
+		Auth:           authMW,
+		AuthService:    authSvc,
+		UserService:    &fakeUserAccountService{},
+		ContactService: &fakeContactService{},
+		CallService:    &fakeCallService{},
+		MeetingService: meetingSvc,
+		AgentService:   meetingSvc,
+		WSGateway:      &fakeWSGateway{},
+	})
+
+	doPost := func(path, body, tokenHeader string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("operationID", "op-guest-guard")
+		if tokenHeader != "" {
+			req.Header.Set("token", tokenHeader)
+		}
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, req)
+		return w
+	}
+
+	// 1. Guest login succeeds without existing token when deviceID is supplied.
+	wLogin := doPost("/user/guest_login", `{"nickname":"GuestAlice","deviceID":"dev_guest_1","platform":"android"}`, "")
+	if wLogin.Code != http.StatusOK || !strings.Contains(wLogin.Body.String(), `"errCode":0`) || authSvc.lastGuestLoginReq == nil {
+		t.Fatalf("guest_login failed: code=%d body=%s", wLogin.Code, wLogin.Body.String())
+	}
+
+	// 2. Guest token is allowed on quick meeting, join meeting, get_meeting_token, leave_meeting, and logout.
+	for _, allowed := range []struct {
+		path string
+		body string
+	}{
+		{"/meeting/create_immediate_meeting", `{}`},
+		{"/meeting/join_meeting", `{"meetingID":"123456789"}`},
+		{"/meeting/get_meeting_token", `{"meetingID":"123456789"}`},
+		{"/meeting/leave_meeting", `{"meetingID":"123456789"}`},
+		{"/user/logout", `{}`},
+	} {
+		w := doPost(allowed.path, allowed.body, guestTok)
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"errCode":0`) {
+			t.Fatalf("expected guest allowed on %s, got code=%d body=%s", allowed.path, w.Code, w.Body.String())
+		}
+	}
+
+	// 3. Guest token is rejected with ErrNoPermission (1002) on book_meeting, directory, contact, call, profile, and sessions.
+	for _, blocked := range []struct {
+		path string
+		body string
+	}{
+		{"/meeting/book_meeting", `{}`},
+		{"/meeting/request_agent_token", `{"meetingID":"123456789"}`},
+		{"/directory/search", `{"keyword":"a"}`},
+		{"/directory/get_org_tree", `{}`},
+		{"/contact/sync_snapshot", `{}`},
+		{"/call/start", `{"calleeUserID":"10000"}`},
+		{"/user/sessions", `{}`},
+		{"/user/get_profile", `{}`},
+		{"/user/update_user_password", `{"currentPassword":"a","password":"b"}`},
+	} {
+		w := doPost(blocked.path, blocked.body, guestTok)
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"errCode":1002`) {
+			t.Fatalf("expected guest rejected (1002) on %s, got code=%d body=%s", blocked.path, w.Code, w.Body.String())
+		}
+	}
+
+	// 4. Guest token is rejected on account WebSocket stream GET /ws/events with 403 no_permission.
+	wsReq := httptest.NewRequest(http.MethodGet, "/ws/events", nil)
+	wsReq.Header.Set("token", guestTok)
+	wWS := httptest.NewRecorder()
+	engine.ServeHTTP(wWS, wsReq)
+	if wWS.Code != http.StatusForbidden || wWS.Header().Get("X-Api-Status-Code") != "no_permission" {
+		t.Fatalf("expected guest rejected (403 no_permission) on /ws/events, got code=%d hdr=%q body=%s",
+			wWS.Code, wWS.Header().Get("X-Api-Status-Code"), wWS.Body.String())
 	}
 }

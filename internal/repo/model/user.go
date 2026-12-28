@@ -13,7 +13,15 @@ import (
 const (
 	UserStatusActive   int32 = 0
 	UserStatusDisabled int32 = 1
+
+	GuestUserIDPrefix = "guest_"
 )
+
+// IsGuestUserID reports whether userID carries the reserved ephemeral guest prefix.
+func IsGuestUserID(userID string) bool {
+	trimmed := strings.TrimSpace(userID)
+	return strings.HasPrefix(trimmed, GuestUserIDPrefix) && len(trimmed) > len(GuestUserIDPrefix)
+}
 
 // User represents a persistent user document in the `user` collection.
 type User struct {

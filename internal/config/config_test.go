@@ -345,10 +345,13 @@ func TestProdExampleAndComposeManifestSecurity(t *testing.T) {
 		t.Fatalf("read %s failed: %v", envExamplePath, err)
 	}
 	envExampleText := string(rawEnvExample)
-	for _, required := range []string{"replicaSet=rs0", "COHAVORA_MONGO_REPLICA_SET"} {
+	for _, required := range []string{"replicaSet=rs0", "COHAVORA_MONGO_REPLICA_SET", "COHAVORA_LIVEKIT_UDP_PORT", "COHAVORA_LIVEKIT_TCP_PORT"} {
 		if !strings.Contains(envExampleText, required) {
 			t.Fatalf("deployments/.env.prod.example missing %q", required)
 		}
+	}
+	if strings.Contains(envExampleText, "COHAVORA_LIVEKIT_UDP_PORT_RANGE") {
+		t.Fatal("deployments/.env.prod.example must use single-port UDP mux COHAVORA_LIVEKIT_UDP_PORT instead of legacy COHAVORA_LIVEKIT_UDP_PORT_RANGE")
 	}
 	if len(compose.Services["redis"].Ports) != 0 {
 		t.Fatalf("prod redis must not publish host ports: %v", compose.Services["redis"].Ports)
@@ -356,10 +359,23 @@ func TestProdExampleAndComposeManifestSecurity(t *testing.T) {
 	if !compose.Networks["cohavora_internal"].Internal {
 		t.Fatal("prod cohavora_internal network must set internal: true")
 	}
+	var sawLiveKitTCPMux, sawLiveKitUDPMux bool
 	for _, p := range compose.Services["livekit"].Ports {
 		if strings.Contains(p, "7880") {
 			t.Fatalf("prod livekit must not publish raw signaling port 7880: %q", p)
 		}
+		if strings.Contains(p, "50000-50100") || strings.Contains(p, "UDP_PORT_RANGE") {
+			t.Fatalf("prod livekit must not use legacy 101-port range mapping: %q", p)
+		}
+		if p == "${COHAVORA_LIVEKIT_TCP_PORT:-7881}:${COHAVORA_LIVEKIT_TCP_PORT:-7881}/tcp" {
+			sawLiveKitTCPMux = true
+		}
+		if p == "${COHAVORA_LIVEKIT_UDP_PORT:-7882}:${COHAVORA_LIVEKIT_UDP_PORT:-7882}/udp" {
+			sawLiveKitUDPMux = true
+		}
+	}
+	if !sawLiveKitTCPMux || !sawLiveKitUDPMux {
+		t.Fatalf("prod livekit must map 1:1 configurable TCP and single-port UDP mux ports, got %v", compose.Services["livekit"].Ports)
 	}
 	var sawAdminLoopback, sawMetricsLoopback bool
 	for _, p := range compose.Services["cohavora-server"].Ports {
@@ -385,6 +401,20 @@ func TestProdExampleAndComposeManifestSecurity(t *testing.T) {
 	}
 	if _, hasKeys := lkDoc["keys"]; hasKeys {
 		t.Fatal("livekit.prod.yaml must not embed static keys")
+	}
+	roomSection, _ := lkDoc["room"].(map[string]any)
+	if autoCreate, ok := roomSection["auto_create"].(bool); !ok || autoCreate {
+		t.Fatalf("livekit.prod.yaml room.auto_create must be explicitly false, got %v", roomSection["auto_create"])
+	}
+	rtcSection, _ := lkDoc["rtc"].(map[string]any)
+	if rtcSection["udp_port"] != 7882 || rtcSection["tcp_port"] != 7881 {
+		t.Fatalf("livekit.prod.yaml rtc must configure single-port mux tcp_port=7881 and udp_port=7882, got %v", rtcSection)
+	}
+	if _, hasStart := rtcSection["port_range_start"]; hasStart {
+		t.Fatalf("livekit.prod.yaml rtc must not set legacy port_range_start: %v", rtcSection)
+	}
+	if _, hasEnd := rtcSection["port_range_end"]; hasEnd {
+		t.Fatalf("livekit.prod.yaml rtc must not set legacy port_range_end: %v", rtcSection)
 	}
 	whSection, _ := lkDoc["webhook"].(map[string]any)
 	whKey, _ := whSection["api_key"].(string)

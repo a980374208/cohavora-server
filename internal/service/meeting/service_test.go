@@ -5166,6 +5166,36 @@ func (a *testMeetingAgentRTCAdapter) KickParticipant(ctx context.Context, roomID
 	return a.rtc.KickParticipant(ctx, roomID, identity)
 }
 
+func (a *testMeetingAgentRTCAdapter) EvictParticipantSession(ctx context.Context, roomID, identity string) error {
+	return a.rtc.EvictParticipantSession(ctx, roomID, identity)
+}
+
+func (a *testMeetingAgentRTCAdapter) ClearParticipantBlock(ctx context.Context, roomID, identity string) error {
+	return a.rtc.ClearParticipantBlock(ctx, roomID, identity)
+}
+
+type fakeUserAgentRevoker struct {
+	mu               sync.Mutex
+	revokedUserCalls []string
+	revokedRooms     []string
+}
+
+var _ UserAgentRevoker = (*fakeUserAgentRevoker)(nil)
+
+func (f *fakeUserAgentRevoker) RevokeUserAgentsInRoom(_ context.Context, meetingID, ownerUserID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.revokedUserCalls = append(f.revokedUserCalls, meetingID+":"+ownerUserID)
+	return nil
+}
+
+func (f *fakeUserAgentRevoker) RevokeRoomAgents(_ context.Context, meetingID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.revokedRooms = append(f.revokedRooms, meetingID)
+	return nil
+}
+
 func TestGetMeetingsPresenceFastPathsAndUnknownDegradation(t *testing.T) {
 	svc, meetings, _, rtc, rdb, _, _ := newTestMeetingEnv(t)
 	ctx := context.Background()
@@ -5389,5 +5419,369 @@ func TestCleanPreviousMeetingsConfirmedIdleWithAgentRevokerSkipsRoomScan(t *test
 	}
 	if has, err := agentSvc.HasIssuedAgentsForUser(ctx, "member"); err != nil || has {
 		t.Fatalf("expected member user agent room index empty after cleanup, got has=%v err=%v", has, err)
+	}
+}
+
+func TestEndMeetingAndPatrolCloseEvictAdmissionAndRevokeRoomAgents(t *testing.T) {
+	svc, meetings, _, rtc, rdb, _, _ := newTestMeetingEnv(t)
+	ctx := context.Background()
+	revoker := &fakeUserAgentRevoker{}
+	svc.SetAgentRevoker(revoker)
+
+	const (
+		mEnd    = "000031001"
+		mPatrol = "000031002"
+	)
+
+	// 1. EndMeeting evicts active signaling admission tickets for all room/invited/tracked users and revokes room agents.
+	_ = meetings.Create(ctx, []*model.MeetingInfo{{
+		MeetingID:      mEnd,
+		CreatorUserID:  "host",
+		InviteeUserIDs: []string{"member"},
+		Status:         model.MeetingStatusInProgress,
+		StartTime:      time.Now().Unix() - 60,
+	}})
+	rtc.seedRoom(mEnd, &dto.MeetingMetadata{}, "host", "cohost")
+	if err := svc.eventHub.SetUserInMeeting(ctx, "outsider", mEnd); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := svc.EndMeeting(ctxWithUserAndSession("host", "s_host"), &dto.EndMeetingReq{
+		MeetingID: mEnd,
+		UserID:    "host",
+		EndType:   dto.Int32Ptr(dto.MeetingEndNormal),
+	}); err != nil {
+		t.Fatalf("EndMeeting failed: %v", err)
+	}
+
+	rtc.mu.Lock()
+	evictedAfterEnd := append([]string(nil), rtc.evictedUsers...)
+	kickedAfterEnd := append([]string(nil), rtc.kickedUsers...)
+	rtc.mu.Unlock()
+	for _, want := range []string{mEnd + ":host", mEnd + ":cohost", mEnd + ":member", mEnd + ":outsider"} {
+		if !slices.Contains(evictedAfterEnd, want) {
+			t.Fatalf("expected EndMeeting to EvictParticipantSession(%s), got evicted=%v", want, evictedAfterEnd)
+		}
+	}
+	if len(kickedAfterEnd) != 0 {
+		t.Fatalf("EndMeeting must use EvictParticipantSession rather than KickParticipant, got kicked=%v", kickedAfterEnd)
+	}
+	revoker.mu.Lock()
+	if !slices.Contains(revoker.revokedRooms, mEnd) {
+		revoker.mu.Unlock()
+		t.Fatalf("expected EndMeeting to call RevokeRoomAgents(%s), got %v", mEnd, revoker.revokedRooms)
+	}
+	revoker.mu.Unlock()
+
+	// 2. Patrol closing a disappeared In-Progress room also evicts participant admission sessions and revokes room agents.
+	_ = meetings.Create(ctx, []*model.MeetingInfo{{
+		MeetingID:      mPatrol,
+		CreatorUserID:  "host",
+		InviteeUserIDs: []string{"member"},
+		Status:         model.MeetingStatusInProgress,
+		StartTime:      time.Now().Unix() - 120,
+	}})
+	if err := svc.eventHub.SetUserInMeeting(ctx, "outsider", mPatrol); err != nil {
+		t.Fatal(err)
+	}
+	_ = rdb.Del(ctx, rediskeys.MeetingPatrolLockKey())
+	if err := svc.PatrolOnce(ctx); err != nil {
+		t.Fatalf("PatrolOnce failed: %v", err)
+	}
+
+	rtc.mu.Lock()
+	evictedAfterPatrol := append([]string(nil), rtc.evictedUsers...)
+	rtc.mu.Unlock()
+	for _, want := range []string{mPatrol + ":host", mPatrol + ":member", mPatrol + ":outsider"} {
+		if !slices.Contains(evictedAfterPatrol, want) {
+			t.Fatalf("expected patrol cleanup to EvictParticipantSession(%s), got evicted=%v", want, evictedAfterPatrol)
+		}
+	}
+	revoker.mu.Lock()
+	defer revoker.mu.Unlock()
+	if !slices.Contains(revoker.revokedRooms, mPatrol) {
+		t.Fatalf("expected patrol cleanup to call RevokeRoomAgents(%s), got %v", mPatrol, revoker.revokedRooms)
+	}
+}
+
+func TestRecurringAdvanceAndUpdateMeetingClearKickAndAdmissionBlocks(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("EndMeeting_advancing_recurring_meeting_clears_kicked_marker_and_admission_block", func(t *testing.T) {
+		svc, meetings, _, rtc, rdb, _, _ := newTestMeetingEnv(t)
+		hostCtx := ctxWithUserAndSession("host", "s_host")
+		memberCtx := ctxWithUserAndSession("member", "s_member")
+
+		now := time.Now().Unix()
+		const mid = "000032001"
+		_ = meetings.Create(ctx, []*model.MeetingInfo{{
+			MeetingID:       mid,
+			CreatorUserID:   "host",
+			Title:           "Daily Standup",
+			Status:          model.MeetingStatusInProgress,
+			ScheduledTime:   now - 300,
+			MeetingDuration: 1800,
+			StartTime:       now - 300,
+			RepeatType:      "Daily",
+			RepeatTimes:     3,
+			TimeZone:        "UTC",
+			InviteeUserIDs:  []string{"member"},
+			Setting:         `{"canParticipantJoinMeetingEarly":true}`,
+		}})
+		rtc.seedRoom(mid, &dto.MeetingMetadata{
+			Detail: &dto.MeetingInfoSetting{
+				Info: &dto.MeetingInfo{
+					SystemGenerated:       &dto.SystemGeneratedMeetingInfo{MeetingID: mid, CreatorUserID: "host", Status: model.MeetingStatusInProgress},
+					CreatorDefinedMeeting: &dto.CreatorDefinedMeetingInfo{Title: "Daily Standup", HostUserID: "host"},
+				},
+			},
+		}, "host", "member")
+
+		// Kick member during occurrence #1.
+		remResp, err := svc.RemoveMeetingParticipants(hostCtx, &dto.RemoveMeetingParticipantsReq{
+			MeetingID:          mid,
+			UserID:             "host",
+			ParticipantUserIDs: []string{"member"},
+		})
+		if err != nil || !slices.Contains(remResp.SuccessUserIDList, "member") {
+			t.Fatalf("RemoveMeetingParticipants failed: resp=%+v err=%v", remResp, err)
+		}
+		// Also populate in-memory memKicked to verify dual cleanup.
+		svc.memSessMu.Lock()
+		svc.memKicked[participantSessionMemKey(mid, "member")] = struct{}{}
+		svc.memSessMu.Unlock()
+
+		// End occurrence #1 normally -> advances to next Scheduled occurrence.
+		if _, err := svc.EndMeeting(hostCtx, &dto.EndMeetingReq{
+			MeetingID: mid,
+			UserID:    "host",
+			EndType:   dto.Int32Ptr(dto.MeetingEndNormal),
+		}); err != nil {
+			t.Fatalf("EndMeeting recurring advance failed: %v", err)
+		}
+
+		updated, err := meetings.TakeWithError(ctx, mid)
+		if err != nil || updated.Status != model.MeetingStatusScheduled {
+			t.Fatalf("expected meeting advanced to Scheduled, got %+v err=%v", updated, err)
+		}
+		if v, _ := rdb.Get(ctx, rediskeys.MeetingKickedParticipantKey(mid, "member")).Result(); v != "" {
+			t.Fatalf("expected Redis kicked marker cleared on recurring advance, got %q", v)
+		}
+		svc.memSessMu.RLock()
+		_, memStillKicked := svc.memKicked[participantSessionMemKey(mid, "member")]
+		svc.memSessMu.RUnlock()
+		if memStillKicked {
+			t.Fatal("expected in-memory memKicked cleared on recurring advance")
+		}
+		rtc.mu.Lock()
+		cleared := append([]string(nil), rtc.clearedBlocks...)
+		rtc.mu.Unlock()
+		if !slices.Contains(cleared, mid+":member") {
+			t.Fatalf("expected ClearParticipantBlock(%s:member) on recurring advance, got %v", mid, cleared)
+		}
+
+		// Occurrence #2 starts: previously kicked invitee can rejoin cleanly.
+		if _, err := svc.JoinMeeting(hostCtx, &dto.JoinMeetingReq{MeetingID: mid, UserID: "host"}); err != nil {
+			t.Fatalf("host JoinMeeting occurrence #2 failed: %v", err)
+		}
+		if _, err := svc.JoinMeeting(memberCtx, &dto.JoinMeetingReq{MeetingID: mid, UserID: "member"}); err != nil {
+			t.Fatalf("expected previously kicked invitee allowed in next recurring occurrence, got %v", err)
+		}
+	})
+
+	t.Run("PatrolOnce_advancing_recurring_meeting_clears_kicked_marker_and_admission_block", func(t *testing.T) {
+		svc, meetings, _, rtc, rdb, _, _ := newTestMeetingEnv(t)
+		now := time.Now().Unix()
+		const mid = "000032002"
+		_ = meetings.Create(ctx, []*model.MeetingInfo{{
+			MeetingID:       mid,
+			CreatorUserID:   "host",
+			Title:           "Patrol Recurring",
+			Status:          model.MeetingStatusInProgress,
+			ScheduledTime:   now - 600,
+			MeetingDuration: 1800,
+			StartTime:       now - 600,
+			RepeatType:      "Daily",
+			RepeatTimes:     3,
+			TimeZone:        "UTC",
+			InviteeUserIDs:  []string{"member"},
+		}})
+		if err := svc.markParticipantKicked(ctx, mid, "member"); err != nil {
+			t.Fatal(err)
+		}
+		_ = rdb.Del(ctx, rediskeys.MeetingPatrolLockKey())
+		if err := svc.PatrolOnce(ctx); err != nil {
+			t.Fatalf("PatrolOnce failed: %v", err)
+		}
+
+		updated, err := meetings.TakeWithError(ctx, mid)
+		if err != nil || updated.Status != model.MeetingStatusScheduled {
+			t.Fatalf("expected patrol to advance recurring meeting to Scheduled, got %+v err=%v", updated, err)
+		}
+		if v, _ := rdb.Get(ctx, rediskeys.MeetingKickedParticipantKey(mid, "member")).Result(); v != "" {
+			t.Fatalf("expected patrol recurring advance to clear Redis kicked marker, got %q", v)
+		}
+		rtc.mu.Lock()
+		cleared := append([]string(nil), rtc.clearedBlocks...)
+		rtc.mu.Unlock()
+		if !slices.Contains(cleared, mid+":member") {
+			t.Fatalf("expected patrol recurring advance to call ClearParticipantBlock(%s:member), got %v", mid, cleared)
+		}
+	})
+
+	t.Run("UpdateMeeting_idempotently_clears_30d_admission_block_after_24h_kicked_key_expired", func(t *testing.T) {
+		svc, meetings, _, rtc, rdb, _, _ := newTestMeetingEnv(t)
+		hostCtx := ctxWithUserAndSession("host", "s_host")
+
+		created, err := svc.CreateImmediateMeeting(hostCtx, &dto.CreateImmediateMeetingReq{
+			CreatorUserID: "host",
+			CreatorDefinedMeetingInfo: &dto.CreatorDefinedMeetingInfo{
+				Title: "Long Running Room",
+			},
+			E2EERequired: boolPtr(false),
+		})
+		if err != nil {
+			t.Fatalf("CreateImmediateMeeting failed: %v", err)
+		}
+		mid := created.Detail.Info.SystemGenerated.MeetingID
+		_ = meetings.Update(ctx, mid, map[string]any{"invitee_user_ids": []string{"member"}})
+		rtc.rooms[mid].participants["member"] = &dto.ParticipantMetaData{UserInfo: &dto.UserInfo{UserID: "member"}}
+
+		if _, err := svc.RemoveMeetingParticipants(hostCtx, &dto.RemoveMeetingParticipantsReq{
+			MeetingID:          mid,
+			UserID:             "host",
+			ParticipantUserIDs: []string{"member"},
+		}); err != nil {
+			t.Fatalf("RemoveMeetingParticipants failed: %v", err)
+		}
+
+		// Simulate 24h passing: om:meeting:kicked:<mid>:member expired in Redis while 30d LiveKit blocked:* remains.
+		_ = rdb.Del(ctx, rediskeys.MeetingKickedParticipantKey(mid, "member")).Err()
+		rtc.mu.Lock()
+		rtc.clearedBlocks = nil
+		rtc.mu.Unlock()
+
+		if _, err := svc.UpdateMeeting(hostCtx, &dto.UpdateMeetingReq{
+			MeetingID:      mid,
+			UpdatingUserID: "host",
+			InviteeUserIDs: []string{"member"},
+		}); err != nil {
+			t.Fatalf("UpdateMeeting failed: %v", err)
+		}
+
+		rtc.mu.Lock()
+		cleared := append([]string(nil), rtc.clearedBlocks...)
+		rtc.mu.Unlock()
+		if !slices.Contains(cleared, mid+":member") {
+			t.Fatalf("expected UpdateMeeting to idempotently call ClearParticipantBlock even after 24h kicked TTL expiry, got %v", cleared)
+		}
+	})
+}
+
+func TestPersonalMeetingSettingsRejectsOutsiderAndKickedSelfCalls(t *testing.T) {
+	svc, meetings, users, rtc, _, _, _ := newTestMeetingEnv(t)
+	ctx := context.Background()
+	_ = users.Create(ctx, []*model.User{
+		{UserID: "invited_idle", Nickname: "InvitedIdle", Account: "inv_idle_acc"},
+		{UserID: "kicked_inv", Nickname: "KickedInv", Account: "kicked_inv_acc"},
+		{UserID: "bound_guest", Nickname: "BoundGuest", Account: "bound_guest_acc"},
+	})
+
+	const mid = "000033001"
+	_ = meetings.Create(ctx, []*model.MeetingInfo{{
+		MeetingID:      mid,
+		CreatorUserID:  "host",
+		InviteeUserIDs: []string{"invited_idle", "kicked_inv"},
+		Status:         model.MeetingStatusInProgress,
+		Setting:        `{"disableCameraOnJoin":true,"disableMicrophoneOnJoin":false}`,
+	}})
+	rtc.seedRoom(mid, &dto.MeetingMetadata{
+		Detail: &dto.MeetingInfoSetting{
+			Info: &dto.MeetingInfo{
+				SystemGenerated:       &dto.SystemGeneratedMeetingInfo{MeetingID: mid, CreatorUserID: "host", Status: model.MeetingStatusInProgress},
+				CreatorDefinedMeeting: &dto.CreatorDefinedMeetingInfo{HostUserID: "host", CoHostUserID: []string{"cohost"}},
+			},
+			Setting: &dto.MeetingSetting{
+				CanParticipantsEnableCamera:     true,
+				CanParticipantsUnmuteMicrophone: true,
+				DisableCameraOnJoin:             true,
+				DisableMicrophoneOnJoin:         false,
+			},
+		},
+	}, "host", "member", "kicked_inv")
+
+	// Bind session for bound_guest (joined via HTTP, pending LiveKit connect).
+	svc.bindParticipantSession(ctx, mid, "bound_guest", "s_bound")
+
+	// 1. Uninvited, non-participant external user calling self Get/SetPersonalMeetingSettings is rejected with 200003.
+	outsiderCtx := ctxWithUserAndSession("outsider", "s_outsider")
+	if _, err := svc.GetPersonalMeetingSettings(outsiderCtx, &dto.GetPersonalMeetingSettingsReq{
+		MeetingID: mid,
+		UserID:    "outsider",
+	}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+		t.Fatalf("expected outsider self GetPersonalMeetingSettings rejected with 200003, got %v", err)
+	}
+	if _, err := svc.SetPersonalMeetingSettings(outsiderCtx, &dto.SetPersonalMeetingSettingsReq{
+		MeetingID:     mid,
+		UserID:        "outsider",
+		CameraOnEntry: dto.BoolPtr(false),
+	}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+		t.Fatalf("expected outsider self SetPersonalMeetingSettings rejected with 200003, got %v", err)
+	}
+	metaCheck, _ := rtc.GetRoomData(ctx, mid)
+	if findPersonalData(metaCheck, "outsider") != nil {
+		t.Fatalf("outsider must not inject PersonalData into room metadata: %+v", metaCheck.PersonalData)
+	}
+
+	// 2. Kicked invitee (still listed in info.InviteeUserIDs) calling self Get/SetPersonalMeetingSettings is rejected with 200003.
+	hostCtx := ctxWithUserAndSession("host", "s_host")
+	if remResp, err := svc.RemoveMeetingParticipants(hostCtx, &dto.RemoveMeetingParticipantsReq{
+		MeetingID:          mid,
+		UserID:             "host",
+		ParticipantUserIDs: []string{"kicked_inv"},
+	}); err != nil || !slices.Contains(remResp.SuccessUserIDList, "kicked_inv") {
+		t.Fatalf("kick kicked_inv failed: resp=%+v err=%v", remResp, err)
+	}
+	kickedCtx := ctxWithUserAndSession("kicked_inv", "s_kicked")
+	if _, err := svc.GetPersonalMeetingSettings(kickedCtx, &dto.GetPersonalMeetingSettingsReq{
+		MeetingID: mid,
+		UserID:    "kicked_inv",
+	}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+		t.Fatalf("expected kicked invitee self GetPersonalMeetingSettings rejected with 200003, got %v", err)
+	}
+	if _, err := svc.SetPersonalMeetingSettings(kickedCtx, &dto.SetPersonalMeetingSettingsReq{
+		MeetingID:         mid,
+		UserID:            "kicked_inv",
+		MicrophoneOnEntry: dto.BoolPtr(false),
+	}); !errs.IsCode(err, errs.MeetingAuthCheckError) {
+		t.Fatalf("expected kicked invitee self SetPersonalMeetingSettings rejected with 200003, got %v", err)
+	}
+
+	// 3. Legitimate roles (non-kicked invitee, session-bound pending joiner, in-room attendee, metadata co-host) remain allowed.
+	if _, err := svc.GetPersonalMeetingSettings(ctxWithUserAndSession("invited_idle", "s_inv"), &dto.GetPersonalMeetingSettingsReq{
+		MeetingID: mid,
+		UserID:    "invited_idle",
+	}); err != nil {
+		t.Fatalf("expected non-kicked invitee self GetPersonalMeetingSettings allowed, got %v", err)
+	}
+	if _, err := svc.SetPersonalMeetingSettings(ctxWithUserAndSession("bound_guest", "s_bound"), &dto.SetPersonalMeetingSettingsReq{
+		MeetingID:     mid,
+		UserID:        "bound_guest",
+		CameraOnEntry: dto.BoolPtr(false),
+	}); err != nil {
+		t.Fatalf("expected session-bound participant self SetPersonalMeetingSettings allowed, got %v", err)
+	}
+	if _, err := svc.SetPersonalMeetingSettings(ctxWithUserAndSession("member", "s_mem"), &dto.SetPersonalMeetingSettingsReq{
+		MeetingID:     mid,
+		UserID:        "member",
+		CameraOnEntry: dto.BoolPtr(false),
+	}); err != nil {
+		t.Fatalf("expected in-room participant self SetPersonalMeetingSettings allowed, got %v", err)
+	}
+	if _, err := svc.GetPersonalMeetingSettings(ctxWithUserAndSession("cohost", "s_co"), &dto.GetPersonalMeetingSettingsReq{
+		MeetingID: mid,
+		UserID:    "cohost",
+	}); err != nil {
+		t.Fatalf("expected metadata co-host self GetPersonalMeetingSettings allowed, got %v", err)
 	}
 }

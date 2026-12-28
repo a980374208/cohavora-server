@@ -17,6 +17,8 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/a980374208/cohavora-server/internal/config"
 	"github.com/a980374208/cohavora-server/internal/pkg/metrics"
@@ -326,4 +328,66 @@ func TestRuntimeListenerHTTPTimeouts(t *testing.T) {
 	if srv := byName["signal"]; srv == nil || srv.ReadHeaderTimeout != 10*time.Second || srv.IdleTimeout != 120*time.Second || srv.ReadTimeout != 0 || srv.WriteTimeout != 0 {
 		t.Fatalf("signal server timeouts unexpected: %+v", srv)
 	}
+}
+
+func TestRuntimeWarnsOnEmptyTrustedProxiesInProduction(t *testing.T) {
+	t.Run("warns_even_when_bound_to_0.0.0.0", func(t *testing.T) {
+		core, recorded := observer.New(zapcore.WarnLevel)
+		cfg := testConfigAllEphemeral(false)
+		cfg.Server.Environment = "production"
+		cfg.Server.Public.ListenIP = "0.0.0.0"
+		cfg.Server.Admin.ListenIP = "0.0.0.0"
+
+		rt, err := New(Options{
+			Config: cfg,
+			Mode:   ModeAll,
+			Logger: zap.New(core),
+		})
+		if err != nil {
+			t.Fatalf("New failed: %v", err)
+		}
+		_ = rt.buildPublicEngine()
+		_ = rt.buildAdminEngine()
+
+		entries := recorded.All()
+		if len(entries) != 2 {
+			t.Fatalf("expected 2 WARN logs (public + admin) in production with empty trustedProxies on 0.0.0.0, got %d: %+v", len(entries), entries)
+		}
+		if !strings.Contains(entries[0].Message, "public") || !strings.Contains(entries[0].Message, "trustedProxies") {
+			t.Fatalf("unexpected public warn message: %q", entries[0].Message)
+		}
+		if !strings.Contains(entries[1].Message, "admin") || !strings.Contains(entries[1].Message, "trustedProxies") {
+			t.Fatalf("unexpected admin warn message: %q", entries[1].Message)
+		}
+	})
+
+	t.Run("silent_when_trusted_proxies_configured_or_non_prod", func(t *testing.T) {
+		core, recorded := observer.New(zapcore.WarnLevel)
+		prodConfigured := testConfigAllEphemeral(false)
+		prodConfigured.Server.Environment = "production"
+		prodConfigured.Server.Public.ListenIP = "0.0.0.0"
+		prodConfigured.Server.Public.TrustedProxies = []string{"172.16.0.0/12"}
+		prodConfigured.Server.Admin.ListenIP = "127.0.0.1"
+		prodConfigured.Server.Admin.TrustedProxies = []string{"127.0.0.1"}
+
+		rtProd, err := New(Options{Config: prodConfigured, Mode: ModeAll, Logger: zap.New(core)})
+		if err != nil {
+			t.Fatalf("New prodConfigured failed: %v", err)
+		}
+		_ = rtProd.buildPublicEngine()
+		_ = rtProd.buildAdminEngine()
+
+		devCfg := testConfigAllEphemeral(false)
+		devCfg.Server.Public.ListenIP = "0.0.0.0"
+		rtDev, err := New(Options{Config: devCfg, Mode: ModeAll, Logger: zap.New(core)})
+		if err != nil {
+			t.Fatalf("New devCfg failed: %v", err)
+		}
+		_ = rtDev.buildPublicEngine()
+		_ = rtDev.buildAdminEngine()
+
+		if entries := recorded.All(); len(entries) != 0 {
+			t.Fatalf("expected 0 WARN logs when trustedProxies configured or non-production, got %d: %+v", len(entries), entries)
+		}
+	})
 }

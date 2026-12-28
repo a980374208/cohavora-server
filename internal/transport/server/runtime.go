@@ -145,8 +145,8 @@ func (r *Runtime) buildPublicEngine() *gin.Engine {
 		_ = engine.SetTrustedProxies(r.opts.Config.Server.Public.TrustedProxies)
 	} else {
 		_ = engine.SetTrustedProxies(nil)
-		if r.opts.Config.Server.IsProduction() && config.IsLoopbackListenIP(r.opts.Config.Server.Public.ListenIP) {
-			r.logger.Warn("production public listener is bound to loopback with empty trustedProxies; reverse-proxied requests will share one loopback IP rate-limit bucket until server.public.trustedProxies or COHAVORA_PUBLIC_TRUSTED_PROXIES is configured",
+		if r.opts.Config.Server.IsProduction() {
+			r.logger.Warn("production public listener has empty trustedProxies; verify server.public.trustedProxies or COHAVORA_PUBLIC_TRUSTED_PROXIES when behind a reverse proxy or Docker gateway so public requests do not share one gateway IP rate-limit bucket",
 				zap.String("listenIP", r.opts.Config.Server.Public.ListenIP),
 				zap.Int("port", r.opts.Config.Server.Public.Port),
 			)
@@ -185,8 +185,8 @@ func (r *Runtime) buildAdminEngine() *gin.Engine {
 		_ = engine.SetTrustedProxies(r.opts.Config.Server.Admin.TrustedProxies)
 	} else {
 		_ = engine.SetTrustedProxies(nil)
-		if r.opts.Config.Server.IsProduction() && config.IsLoopbackListenIP(r.opts.Config.Server.Admin.ListenIP) {
-			r.logger.Warn("production admin listener is bound to loopback with empty trustedProxies; reverse-proxied requests will share one loopback IP rate-limit bucket until server.admin.trustedProxies or COHAVORA_ADMIN_TRUSTED_PROXIES is configured",
+		if r.opts.Config.Server.IsProduction() {
+			r.logger.Warn("production admin listener has empty trustedProxies; verify server.admin.trustedProxies or COHAVORA_ADMIN_TRUSTED_PROXIES when behind a reverse proxy or Docker gateway so admin requests do not share one gateway IP rate-limit bucket",
 				zap.String("listenIP", r.opts.Config.Server.Admin.ListenIP),
 				zap.Int("port", r.opts.Config.Server.Admin.Port),
 			)

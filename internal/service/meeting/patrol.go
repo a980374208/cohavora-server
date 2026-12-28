@@ -241,7 +241,11 @@ func (s *Service) completeExpiredScheduledMeetings(ctx context.Context, now time
 					return nil
 				}
 			}
-			_, uErr := s.updateMeetingIfStatus(ctx, meetingID, model.MeetingStatusScheduled, advanceOrCompleteMeetingFields(cur, now))
+			nextFields := advanceOrCompleteMeetingFields(cur, now)
+			updated, uErr := s.updateMeetingIfStatus(ctx, meetingID, model.MeetingStatusScheduled, nextFields)
+			if uErr == nil && updated && nextFields["status"] == model.MeetingStatusScheduled {
+				s.clearClosedMeetingKickBlocks(ctx, cur, nil)
+			}
 			return uErr
 		}); lErr != nil {
 			logger.FromContext(ctx, s.log).Warn("complete expired scheduled meeting failed",
@@ -291,12 +295,16 @@ func (s *Service) reconcileInProgressMeetings(ctx context.Context, now time.Time
 					)
 					return nil
 				}
-				updated, uErr := s.updateMeetingIfStatus(ctx, meetingID, model.MeetingStatusInProgress, advanceOrCompleteMeetingFields(cur, now))
+				nextFields := advanceOrCompleteMeetingFields(cur, now)
+				updated, uErr := s.updateMeetingIfStatus(ctx, meetingID, model.MeetingStatusInProgress, nextFields)
 				if uErr != nil {
 					return uErr
 				}
 				if updated {
 					s.cleanupClosedMeetingState(ctx, cur, nil)
+					if nextFields["status"] == model.MeetingStatusScheduled {
+						s.clearClosedMeetingKickBlocks(ctx, cur, nil)
+					}
 				}
 				return nil
 			}); lErr != nil {
@@ -697,11 +705,11 @@ func (s *Service) reconcileInMeetingPresence(ctx context.Context, now time.Time,
 	}
 }
 
-func (s *Service) cleanupClosedMeetingState(ctx context.Context, m *model.MeetingInfo, activeHumans []string) {
-	s.clearSoloSince(ctx, m.MeetingID)
-	s.clearMeetingMetaDirty(ctx, m.MeetingID)
-	s.clearMeetingPermDirty(ctx, m.MeetingID)
+func (s *Service) collectClosedMeetingUsers(ctx context.Context, m *model.MeetingInfo, activeHumans []string) map[string]struct{} {
 	users := make(map[string]struct{})
+	if m == nil {
+		return users
+	}
 	if m.CreatorUserID != "" {
 		users[m.CreatorUserID] = struct{}{}
 	}
@@ -732,8 +740,33 @@ func (s *Service) cleanupClosedMeetingState(ctx context.Context, m *model.Meetin
 			}
 		}
 	}
+	return users
+}
+
+func (s *Service) clearClosedMeetingKickBlocks(ctx context.Context, m *model.MeetingInfo, activeHumans []string) {
+	if m == nil {
+		return
+	}
+	s.clearAllMeetingKickBlocks(ctx, m.MeetingID, s.collectClosedMeetingUsers(ctx, m, activeHumans))
+}
+
+func (s *Service) cleanupClosedMeetingState(ctx context.Context, m *model.MeetingInfo, activeHumans []string) {
+	s.clearSoloSince(ctx, m.MeetingID)
+	s.clearMeetingMetaDirty(ctx, m.MeetingID)
+	s.clearMeetingPermDirty(ctx, m.MeetingID)
+	users := s.collectClosedMeetingUsers(ctx, m, activeHumans)
 	for uid := range users {
 		s.clearUserInMeetingAndMarkIdle(ctx, uid, m.MeetingID)
 		s.clearParticipantSession(ctx, m.MeetingID, uid)
+		if s.admission != nil {
+			if evErr := s.admission.EvictParticipantSession(ctx, m.MeetingID, uid); evErr != nil && !isNotFoundError(evErr) {
+				logger.FromContext(ctx, s.log).Warn("evict participant session on closed meeting cleanup failed",
+					zap.Error(evErr),
+					zap.String("meetingID", m.MeetingID),
+					zap.String("userID", uid),
+				)
+			}
+		}
 	}
+	s.revokeRoomAgents(ctx, m.MeetingID)
 }

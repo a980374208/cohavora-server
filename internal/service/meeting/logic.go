@@ -38,6 +38,9 @@ func (s *Service) BookMeeting(ctx context.Context, req *dto.BookMeetingReq) (*dt
 	if creatorUserID == "" {
 		return nil, errs.ErrArgs.WrapMsg("creatorUserID is required")
 	}
+	if reqctx.FromContext(ctx).IsGuest || model.IsGuestUserID(creatorUserID) {
+		return nil, errs.ErrNoPermission.WrapMsg("guest session cannot schedule meetings")
+	}
 
 	var userMap map[string]*model.User
 	if s.users != nil {
@@ -192,13 +195,18 @@ func (s *Service) CreateImmediateMeeting(ctx context.Context, req *dto.CreateImm
 	}
 
 	nowSec := time.Now().Unix()
+	creatorNickname := ""
+	if creatorUser != nil {
+		creatorNickname = strings.TrimSpace(creatorUser.Nickname)
+	}
 	info := &model.MeetingInfo{
-		MeetingID:     meetingID,
-		CreatorUserID: creatorUserID,
-		Status:        model.MeetingStatusInProgress,
-		StartTime:     nowSec,
-		Setting:       settingJSON,
-		E2EERequired:  cloneBoolPtr(req.E2EERequired),
+		MeetingID:       meetingID,
+		CreatorUserID:   creatorUserID,
+		CreatorNickname: creatorNickname,
+		Status:          model.MeetingStatusInProgress,
+		StartTime:       nowSec,
+		Setting:         settingJSON,
+		E2EERequired:    cloneBoolPtr(req.E2EERequired),
 	}
 	if req.CreatorDefinedMeetingInfo != nil {
 		if err := validateMeetingPassword(req.CreatorDefinedMeetingInfo.Password); err != nil {
@@ -976,7 +984,7 @@ func (s *Service) UpdateMeeting(ctx context.Context, req *dto.UpdateMeetingReq) 
 
 	var (
 		newlyInvited    []string
-		reinvitedKicked []string
+		cleanedInvitees []string
 		notifyTitle     string
 		notifySched     int64
 		notifyOwner     string
@@ -1125,10 +1133,8 @@ func (s *Service) UpdateMeeting(ctx context.Context, req *dto.UpdateMeetingReq) 
 				if !existed || kicked {
 					newlyInvited = append(newlyInvited, uid)
 				}
-				if kicked {
-					reinvitedKicked = append(reinvitedKicked, uid)
-				}
 			}
+			cleanedInvitees = append([]string(nil), cleaned...)
 			infoCopy.InviteeUserIDs = cleaned
 			notifyTitle = infoCopy.Title
 			notifySched = infoCopy.ScheduledTime
@@ -1196,11 +1202,8 @@ func (s *Service) UpdateMeeting(ctx context.Context, req *dto.UpdateMeetingReq) 
 		s.syncRoomParticipantsMediaPermissions(ctx, meetingID, nil, nil, nil)
 	}
 
-	for _, uid := range reinvitedKicked {
-		s.clearParticipantKicked(ctx, meetingID, uid)
-		if s.admission != nil {
-			_ = s.admission.ClearParticipantBlock(ctx, meetingID, uid)
-		}
+	for _, uid := range cleanedInvitees {
+		s.clearParticipantKickedAndAdmissionBlock(ctx, meetingID, uid)
 	}
 
 	if s.eventHub != nil && len(newlyInvited) > 0 {
@@ -1693,7 +1696,17 @@ func (s *Service) EndMeeting(ctx context.Context, req *dto.EndMeetingReq) (*dto.
 			}
 			s.clearUserInMeetingAndMarkIdle(ctx, uid, meetingID)
 			s.clearParticipantSession(ctx, meetingID, uid)
+			if s.admission != nil {
+				if evErr := s.admission.EvictParticipantSession(ctx, meetingID, uid); evErr != nil && !isNotFoundError(evErr) {
+					logger.FromContext(ctx, s.log).Warn("evict participant session on end meeting failed",
+						zap.Error(evErr),
+						zap.String("meetingID", meetingID),
+						zap.String("userID", uid),
+					)
+				}
+			}
 		}
+		s.revokeRoomAgents(ctx, meetingID)
 		if s.rdb != nil {
 			_ = s.rdb.Del(ctx, rediskeys.MeetingSoloSinceKey(meetingID)).Err()
 		}
@@ -1713,7 +1726,11 @@ func (s *Service) EndMeeting(ctx context.Context, req *dto.EndMeetingReq) (*dto.
 			if info.RepeatTimes > 0 {
 				fields["repeat_times"] = nextRepeatTimes
 			}
-			return s.meetings.Update(ctx, meetingID, fields)
+			if err := s.meetings.Update(ctx, meetingID, fields); err != nil {
+				return err
+			}
+			s.clearAllMeetingKickBlocks(ctx, meetingID, usersToClear)
+			return nil
 		}
 
 		return s.meetings.Update(ctx, meetingID, map[string]any{
@@ -1723,6 +1740,39 @@ func (s *Service) EndMeeting(ctx context.Context, req *dto.EndMeetingReq) (*dto.
 		return nil, err
 	}
 	return &dto.EndMeetingResp{}, nil
+}
+
+func (s *Service) authorizeSelfPersonalMeetingSettings(ctx context.Context, meetingID string, info *model.MeetingInfo, metaData *dto.MeetingMetadata, targetUserID string) error {
+	inRoom, pErr := isParticipantInRoom(ctx, s.rtc, meetingID, targetUserID)
+	if pErr != nil {
+		return pErr
+	}
+	if inRoom {
+		return nil
+	}
+	kicked, kErr := s.isParticipantKicked(ctx, meetingID, targetUserID)
+	if kErr != nil {
+		return kErr
+	}
+	if kicked {
+		return errs.ErrMeetingAuthCheck.WrapMsg("participant has been removed from this meeting")
+	}
+	creatorID, hostID, coHostIDs := resolveHostIDs(metaData, info)
+	if (info != nil && strings.TrimSpace(info.CreatorUserID) == targetUserID) ||
+		(creatorID != "" && creatorID == targetUserID) ||
+		(hostID != "" && hostID == targetUserID) ||
+		slices.Contains(coHostIDs, targetUserID) ||
+		isInvitee(info, targetUserID) {
+		return nil
+	}
+	boundSID, sErr := s.getParticipantSession(ctx, meetingID, targetUserID)
+	if sErr != nil {
+		return errs.WrapMsg(sErr, "verify participant session failed")
+	}
+	if boundSID != "" {
+		return nil
+	}
+	return errs.ErrMeetingAuthCheck.WrapMsg("not a participant of this meeting")
 }
 
 // GetPersonalMeetingSettings retrieves a participant's personal media entry settings.
@@ -1755,8 +1805,14 @@ func (s *Service) GetPersonalMeetingSettings(ctx context.Context, req *dto.GetPe
 	if metaErr != nil {
 		return nil, metaErr
 	}
-	if !isDirectCallMeeting(info) && operatorID != targetUserID && !isHostOrCoHost(metaData, info, operatorID) {
-		return nil, errs.ErrMeetingAuthCheck.WrapMsg("only self, host, or co-host can read personal meeting settings")
+	if !isDirectCallMeeting(info) {
+		if operatorID == targetUserID {
+			if err := s.authorizeSelfPersonalMeetingSettings(ctx, meetingID, info, metaData, targetUserID); err != nil {
+				return nil, err
+			}
+		} else if !isHostOrCoHost(metaData, info, operatorID) {
+			return nil, errs.ErrMeetingAuthCheck.WrapMsg("only self, host, or co-host can read personal meeting settings")
+		}
 	}
 
 	camEntry, micEntry := roomEntryDefaults(metaData, info)
@@ -1807,8 +1863,14 @@ func (s *Service) SetPersonalMeetingSettings(ctx context.Context, req *dto.SetPe
 		if err != nil {
 			return err
 		}
-		if !isDirectCallMeeting(info) && operatorID != targetUserID && !canModerateParticipant(metaData, info, operatorID, targetUserID) {
-			return errs.ErrMeetingAuthCheck.WrapMsg("not authorized to modify target participant personal meeting settings")
+		if !isDirectCallMeeting(info) {
+			if operatorID == targetUserID {
+				if err := s.authorizeSelfPersonalMeetingSettings(ctx, meetingID, info, metaData, targetUserID); err != nil {
+					return err
+				}
+			} else if !canModerateParticipant(metaData, info, operatorID, targetUserID) {
+				return errs.ErrMeetingAuthCheck.WrapMsg("not authorized to modify target participant personal meeting settings")
+			}
 		}
 
 		if req.CameraOnEntry == nil && req.MicrophoneOnEntry == nil {

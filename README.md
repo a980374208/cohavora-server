@@ -56,7 +56,7 @@ For staging or production environments, use the split production stack [docker-c
 - Sets `COHAVORA_ENV=production` (`server.environment: "production"`), which enforces distinct public/admin JWT secrets, rejects known development placeholder secrets, requires a `>= 32`-byte LiveKit API secret, and requires MongoDB and Redis authentication at startup.
 - Runs MongoDB as an authenticated single-node replica set (`--auth --replSet rs0 --keyFile`, auto-initialized on first boot for multi-document organization transactions; include `replicaSet=rs0` in `COHAVORA_MONGO_URI`) and Redis (`--requirepass`) on an internal-only Docker network with **no host ports published**.
 - Keeps container internal listeners on `0.0.0.0` for container-to-container bridge networking while binding Admin (`11022`) and Prometheus metrics (`21100`) strictly to host `127.0.0.1` and disabling public self-registration (`COHAVORA_ALLOW_PUBLIC_REGISTER=false`).
-- Keeps LiveKit raw port `7880` internal so clients connect exclusively through the protected signaling proxy (`17880`).
+- Keeps LiveKit raw port `7880` internal so clients connect exclusively through the protected signaling proxy (`17880`), and uses single-port UDP Mux (`COHAVORA_LIVEKIT_UDP_PORT`, default `7882/udp`) plus TCP ICE fallback (`COHAVORA_LIVEKIT_TCP_PORT`, default `7881/tcp`) mapped 1:1 between host and container.
 
 ```bash
 cp deployments/.env.prod.example deployments/.env.prod
@@ -66,7 +66,7 @@ docker compose --env-file deployments/.env.prod -f deployments/docker-compose.pr
 
 ## Run from source
 
-Choose this path when you already have MongoDB, Redis and LiveKit. You need [Go 1.22.7 or later](go.mod). The commands below use Bash. If you ran the full Compose stack, stop it first or assign separate ports to the local process.
+Choose this path when you already have MongoDB, Redis and LiveKit. Organization multi-document transactions require a MongoDB replica set—for a local single-node `mongod`, start it with `--replSet rs0`, initialize it once via `mongosh --eval 'rs.initiate()'`, and include `replicaSet=rs0` in `mongo.uri`. You need [Go 1.22.7 or later](go.mod). The commands below use Bash. If you ran the full Compose stack, stop it first or assign separate ports to the local process.
 
 1. Copy [the configuration template](config/server.example.yml) to `config/server.yml` if you do not already have a local file. Git ignores this path.
 

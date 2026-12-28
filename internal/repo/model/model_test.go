@@ -48,7 +48,7 @@ func TestBSONTagsMatchStorageContract(t *testing.T) {
 		"invite_key_confirmation_required", "e2ee_required", "meeting_id",
 		"meeting_type", "direct_call_id", "direct_caller_user_id", "direct_callee_user_id",
 		"title", "scheduled_time", "meeting_duration",
-		"password", "creator_user_id", "status", "start_time", "time_zone",
+		"password", "creator_user_id", "creator_nickname", "status", "start_time", "time_zone",
 		"end_date", "repeat_times", "repeat_type", "uint_type", "interval",
 		"repeat_day_of_week", "setting", "invitee_user_ids",
 	}
@@ -58,7 +58,8 @@ func TestBSONTagsMatchStorageContract(t *testing.T) {
 
 	wantSession := []string{
 		"session_id", "user_id", "device_id", "device_name", "app_version",
-		"platform", "platform_group", "legacy_single_token", "refresh_token_hash",
+		"platform", "platform_group", "is_guest", "guest_nickname",
+		"legacy_single_token", "refresh_token_hash",
 		"prev_refresh_token_hash", "prev_rotated_at_ms", "grace_until_ms",
 		"token_version", "current_ver_acked", "unacked_rotations",
 		"user_auth_epoch", "access_jti", "status", "revoked_reason",

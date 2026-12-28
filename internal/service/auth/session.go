@@ -5,10 +5,14 @@ package auth
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"go.uber.org/zap"
@@ -305,6 +309,164 @@ func (s *service) revokeAllUserSessionsAndNotify(
 	return kicked, nil
 }
 
+const (
+	maxGuestNicknameRunes = 64
+	maxGuestDeviceIDBytes = 128
+	maxGuestSessionTTL    = 24 * time.Hour
+)
+
+func sanitizeGuestNickname(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range raw {
+		if r == utf8.RuneError || unicode.IsControl(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	trimmed := strings.TrimSpace(b.String())
+	if trimmed == "" {
+		return "Guest"
+	}
+	runes := []rune(trimmed)
+	if len(runes) > maxGuestNicknameRunes {
+		trimmed = strings.TrimSpace(string(runes[:maxGuestNicknameRunes]))
+	}
+	if trimmed == "" {
+		return "Guest"
+	}
+	return trimmed
+}
+
+func firstNonEmptyGuestNickname(candidates ...string) string {
+	for _, c := range candidates {
+		if t := strings.TrimSpace(c); t != "" {
+			return t
+		}
+	}
+	return "Guest"
+}
+
+func generateGuestUserID() (string, error) {
+	var buf [8]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", errs.WrapMsg(err, "generate guest userID entropy failed")
+	}
+	return model.GuestUserIDPrefix + hex.EncodeToString(buf[:]), nil
+}
+
+func (s *service) GuestLoginWithSession(ctx context.Context, req *dto.GuestLoginReq) (*dto.LoginWithSessionResp, error) {
+	if req == nil {
+		return nil, errs.ErrArgs.WrapMsg("request is required")
+	}
+	deviceID := strings.TrimSpace(req.DeviceID)
+	if deviceID == "" {
+		return nil, errs.ErrArgs.WrapMsg("deviceID required")
+	}
+	if len(deviceID) > maxGuestDeviceIDBytes {
+		return nil, errs.ErrArgs.WrapMsg("deviceID exceeds maximum length")
+	}
+	if s.sessions == nil {
+		return nil, errs.ErrInternalServer.WrapMsg("session store unavailable")
+	}
+
+	guestUserID, err := generateGuestUserID()
+	if err != nil {
+		return nil, err
+	}
+	nickname := sanitizeGuestNickname(req.Nickname)
+	platform, platformGroup := model.NormalizePlatformAndGroup(req.Platform)
+	clientIP := strings.TrimSpace(req.ClientIP)
+	if clientIP == "" {
+		clientIP = strings.TrimSpace(reqctx.FromContext(ctx).ClientIP)
+	}
+
+	now := time.Now()
+	nowMs := now.UnixMilli()
+	rtTTL := s.refreshTTL()
+	if rtTTL <= 0 || rtTTL > maxGuestSessionTTL {
+		rtTTL = maxGuestSessionTTL
+	}
+	maxTTL := s.maxSessionLifetime()
+	if maxTTL <= 0 || maxTTL > maxGuestSessionTTL {
+		maxTTL = maxGuestSessionTTL
+	}
+	if rtTTL > maxTTL {
+		rtTTL = maxTTL
+	}
+	accessTTL := s.accessTTL()
+	if accessTTL > rtTTL {
+		accessTTL = rtTTL
+	}
+
+	sessionID := "sess_" + strings.ReplaceAll(uuid.NewString(), "-", "")
+	rawRT, rtHash, err := jwt.GenerateRefreshToken()
+	if err != nil {
+		return nil, err
+	}
+	rtExpiresAtMs := now.Add(rtTTL).UnixMilli()
+	maxExpiresAtMs := now.Add(maxTTL).UnixMilli()
+
+	claims := jwt.AccessClaims{
+		UserID:        guestUserID,
+		SessionID:     sessionID,
+		DeviceID:      deviceID,
+		Platform:      platform,
+		PlatformGroup: platformGroup,
+		TokenVersion:  1,
+		AuthEpoch:     0,
+		TokenType:     "guest",
+		IsGuest:       true,
+		Nickname:      nickname,
+	}
+	accessTok, jti, accessExpMs, err := s.jwt.CreateAccessToken(claims, accessTTL)
+	if err != nil {
+		return nil, err
+	}
+
+	newSess := &model.UserSession{
+		SessionID:        sessionID,
+		UserID:           guestUserID,
+		DeviceID:         deviceID,
+		DeviceName:       strings.TrimSpace(req.DeviceName),
+		AppVersion:       strings.TrimSpace(req.AppVersion),
+		Platform:         platform,
+		PlatformGroup:    platformGroup,
+		IsGuest:          true,
+		GuestNickname:    nickname,
+		RefreshTokenHash: rtHash,
+		TokenVersion:     1,
+		CurrentVerAcked:  true,
+		UserAuthEpoch:    0,
+		AccessJTI:        jti,
+		Status:           model.SessionStatusActive,
+		CreatedAtMs:      nowMs,
+		LastActiveAtMs:   nowMs,
+		LastIP:           clientIP,
+		MaxExpiresAtMs:   maxExpiresAtMs,
+		ExpiresAtMs:      rtExpiresAtMs,
+		ExpireAt:         time.UnixMilli(rtExpiresAtMs),
+	}
+	if err := s.sessions.Create(ctx, newSess, s.sessionCacheTTL(newSess)); err != nil {
+		return nil, err
+	}
+
+	activeDTOs := s.buildSessionDTOs(ctx, guestUserID, []*model.UserSession{newSess}, sessionID, sessionID)
+	return &dto.LoginWithSessionResp{
+		UserID:                  guestUserID,
+		AccessToken:             accessTok,
+		RefreshToken:            rawRT,
+		SessionID:               sessionID,
+		Nickname:                nickname,
+		IsGuest:                 true,
+		TokenVersion:            1,
+		AccessTokenExpiresAtMs:  accessExpMs,
+		RefreshTokenExpiresAtMs: rtExpiresAtMs,
+		ServerTimeMs:            nowMs,
+		ActiveSessions:          activeDTOs,
+	}, nil
+}
+
 func (s *service) LoginWithSession(ctx context.Context, req *dto.LoginWithSessionReq) (*dto.LoginWithSessionResp, error) {
 	if req == nil || strings.TrimSpace(req.Account) == "" || req.Password == "" {
 		return nil, errs.ErrArgs.WrapMsg("account and password are required")
@@ -561,18 +723,31 @@ func (s *service) rotateWithLock(
 		return nil, errs.ErrRefreshTokenInvalid.WrapMsg("device or platform mismatch")
 	}
 
-	users, err := s.users.FindByUserIDs(ctx, []string{sess.UserID})
-	if err != nil || len(users) == 0 || users[0] == nil {
-		return nil, errs.ErrUserAccountNotFoundErr.WrapMsg("user not found")
-	}
-	user := users[0]
-	if user.Status == model.UserStatusDisabled {
-		_ = s.sessions.SyncUserEpochCache(ctx, user.UserID, user.AuthEpoch, model.UserStatusDisabled, 24*time.Hour)
-		_ = s.revokeSessionSliceAndNotify(ctx, user.UserID, []*model.UserSession{sess}, model.RevokeReasonAccountDisabled, "", kickOffReasonLogout, dto.KickOffLogout)
-		return nil, errs.ErrAccountDisabled.WrapMsg("account is disabled")
-	}
-	if sess.UserAuthEpoch != user.AuthEpoch {
-		return nil, errs.ErrPasswordChanged.WrapMsg("credentials expired due to security update")
+	isGuest := sess.IsGuest || model.IsGuestUserID(sess.UserID)
+	targetUserID := sess.UserID
+	var targetEpoch int64
+	var guestNickname string
+	if isGuest {
+		if !model.IsGuestUserID(sess.UserID) {
+			return nil, errs.ErrRefreshTokenInvalid.WrapMsg("invalid guest session identity")
+		}
+		guestNickname = firstNonEmptyGuestNickname(sess.GuestNickname)
+	} else {
+		users, err := s.users.FindByUserIDs(ctx, []string{sess.UserID})
+		if err != nil || len(users) == 0 || users[0] == nil {
+			return nil, errs.ErrUserAccountNotFoundErr.WrapMsg("user not found")
+		}
+		user := users[0]
+		if user.Status == model.UserStatusDisabled {
+			_ = s.sessions.SyncUserEpochCache(ctx, user.UserID, user.AuthEpoch, model.UserStatusDisabled, 24*time.Hour)
+			_ = s.revokeSessionSliceAndNotify(ctx, user.UserID, []*model.UserSession{sess}, model.RevokeReasonAccountDisabled, "", kickOffReasonLogout, dto.KickOffLogout)
+			return nil, errs.ErrAccountDisabled.WrapMsg("account is disabled")
+		}
+		if sess.UserAuthEpoch != user.AuthEpoch {
+			return nil, errs.ErrPasswordChanged.WrapMsg("credentials expired due to security update")
+		}
+		targetUserID = user.UserID
+		targetEpoch = user.AuthEpoch
 	}
 
 	// If another worker already rotated expectedCurHash while we waited for lock, serve grace payload.
@@ -618,15 +793,21 @@ func (s *service) rotateWithLock(
 	}
 
 	newVer := sess.TokenVersion + 1
+	tokType := "access"
+	if isGuest {
+		tokType = "guest"
+	}
 	accessTok, jti, accessExpMs, err := s.jwt.CreateAccessToken(jwt.AccessClaims{
-		UserID:        user.UserID,
+		UserID:        targetUserID,
 		SessionID:     sess.SessionID,
 		DeviceID:      sess.DeviceID,
 		Platform:      sess.Platform,
 		PlatformGroup: sess.PlatformGroup,
 		TokenVersion:  newVer,
-		AuthEpoch:     user.AuthEpoch,
-		TokenType:     "access",
+		AuthEpoch:     targetEpoch,
+		TokenType:     tokType,
+		IsGuest:       isGuest,
+		Nickname:      guestNickname,
 	}, accessTTL)
 	if err != nil {
 		return nil, err
@@ -643,7 +824,7 @@ func (s *service) rotateWithLock(
 	updated, err := s.sessions.CASRotateRefresh(
 		ctx, sess.SessionID, sess.TokenVersion, sess.RefreshTokenHash, newRTHash,
 		nowMs, graceUntilMs, newExpiresAtMs, time.UnixMilli(newExpiresAtMs),
-		jti, nextUnacked, user.AuthEpoch, clientIP,
+		jti, nextUnacked, targetEpoch, clientIP,
 		s.sessionCacheTTL(sess), s.accessVersionGraceMs(),
 	)
 	if err != nil {
@@ -683,22 +864,28 @@ func (s *service) validateAccessTokenAt(ctx context.Context, req *dto.ValidateAc
 	if err != nil {
 		return nil, err
 	}
-	users, err := s.users.FindWithError(ctx, []string{claims.UserID})
-	if err != nil {
-		if errs.IsCode(err, errs.RecordNotFoundError) {
+	claimIsGuest := claims.IsGuest || claims.TokenType == "guest" || model.IsGuestUserID(claims.UserID)
+	var u *model.User
+	if !claimIsGuest {
+		users, err := s.users.FindWithError(ctx, []string{claims.UserID})
+		if err != nil {
+			if errs.IsCode(err, errs.RecordNotFoundError) {
+				return nil, errs.ErrUserAccountNotFoundErr.WrapMsg("user not found")
+			}
+			return nil, err
+		}
+		if len(users) == 0 || users[0] == nil {
 			return nil, errs.ErrUserAccountNotFoundErr.WrapMsg("user not found")
 		}
-		return nil, err
-	}
-	if len(users) == 0 || users[0] == nil {
-		return nil, errs.ErrUserAccountNotFoundErr.WrapMsg("user not found")
-	}
-	u := users[0]
-	if s.sessions != nil {
-		_ = s.sessions.SyncUserEpochCache(ctx, u.UserID, u.AuthEpoch, u.Status, 24*time.Hour)
-	}
-	if u.Status == model.UserStatusDisabled {
-		return nil, errs.ErrAccountDisabled.WrapMsg("account is disabled")
+		u = users[0]
+		if s.sessions != nil {
+			_ = s.sessions.SyncUserEpochCache(ctx, u.UserID, u.AuthEpoch, u.Status, 24*time.Hour)
+		}
+		if u.Status == model.UserStatusDisabled {
+			return nil, errs.ErrAccountDisabled.WrapMsg("account is disabled")
+		}
+	} else if !model.IsGuestUserID(claims.UserID) {
+		return nil, errs.ErrTokenInvalid.WrapMsg("invalid guest token subject")
 	}
 
 	if strings.TrimSpace(claims.SessionID) == "" {
@@ -720,6 +907,10 @@ func (s *service) validateAccessTokenAt(ctx context.Context, req *dto.ValidateAc
 	if sess.UserID != claims.UserID {
 		return nil, errs.ErrTokenInvalid.WrapMsg("session owner mismatch")
 	}
+	sessIsGuest := sess.IsGuest || model.IsGuestUserID(sess.UserID)
+	if claimIsGuest != sessIsGuest {
+		return nil, errs.ErrTokenInvalid.WrapMsg("session guest type mismatch")
+	}
 	if sess.Status != model.SessionStatusActive {
 		_ = s.sessions.SyncSessionCache(ctx, sess, s.tombstoneTTL(), 0)
 		return nil, MapRevokeReasonErr(sess.RevokedReason)
@@ -727,7 +918,7 @@ func (s *service) validateAccessTokenAt(ctx context.Context, req *dto.ValidateAc
 	if model.IsRetiredLegacySession(sess.DeviceID, sess.Platform, sess.PlatformGroup, sess.LegacySingleToken) {
 		return nil, errs.ErrSessionRevoked.WrapMsg("legacy session retired")
 	}
-	if u.AuthEpoch != sess.UserAuthEpoch || claims.AuthEpoch != u.AuthEpoch {
+	if !sessIsGuest && (u.AuthEpoch != sess.UserAuthEpoch || claims.AuthEpoch != u.AuthEpoch) {
 		return nil, errs.ErrPasswordChanged.WrapMsg("credentials expired due to password or security change")
 	}
 	if sess.ExpiresAtMs <= 0 || nowMs >= sess.ExpiresAtMs {
@@ -742,6 +933,8 @@ func (s *service) validateAccessTokenAt(ctx context.Context, req *dto.ValidateAc
 				DeviceID:            sess.DeviceID,
 				Platform:            sess.Platform,
 				PlatformGroup:       sess.PlatformGroup,
+				IsGuest:             sessIsGuest,
+				GuestNickname:       sess.GuestNickname,
 				LegacySingleToken:   sess.LegacySingleToken,
 				TokenVersion:        sess.TokenVersion,
 				CurrentVerAcked:     true,
@@ -760,7 +953,7 @@ func (s *service) validateAccessTokenAt(ctx context.Context, req *dto.ValidateAc
 		return nil, errs.ErrSessionRevoked.WrapMsg("access token version superseded")
 	}
 
-	return &dto.ValidateAccessTokenResp{
+	resp := &dto.ValidateAccessTokenResp{
 		UserID:        sess.UserID,
 		SessionID:     sess.SessionID,
 		DeviceID:      sess.DeviceID,
@@ -768,7 +961,14 @@ func (s *service) validateAccessTokenAt(ctx context.Context, req *dto.ValidateAc
 		PlatformGroup: sess.PlatformGroup,
 		TokenVersion:  sess.TokenVersion,
 		AuthEpoch:     sess.UserAuthEpoch,
-	}, nil
+		IsGuest:       sessIsGuest,
+	}
+	if sessIsGuest {
+		resp.Nickname = firstNonEmptyGuestNickname(sess.GuestNickname, claims.Nickname)
+	} else if u != nil {
+		resp.Nickname = u.Nickname
+	}
+	return resp, nil
 }
 
 // ValidateSessionLiveness checks authoritative session liveness for long-lived WebSocket
@@ -779,22 +979,26 @@ func (s *service) ValidateSessionLiveness(ctx context.Context, userID, sessionID
 	if userID == "" || sessionID == "" {
 		return errs.ErrSessionRevoked.WrapMsg("userID and sessionID are required")
 	}
-	users, err := s.users.FindWithError(ctx, []string{userID})
-	if err != nil {
-		if errs.IsCode(err, errs.RecordNotFoundError) {
+	isGuest := model.IsGuestUserID(userID)
+	var u *model.User
+	if !isGuest {
+		users, err := s.users.FindWithError(ctx, []string{userID})
+		if err != nil {
+			if errs.IsCode(err, errs.RecordNotFoundError) {
+				return errs.ErrSessionRevoked.WrapMsg("user not found")
+			}
+			return err
+		}
+		if len(users) == 0 || users[0] == nil {
 			return errs.ErrSessionRevoked.WrapMsg("user not found")
 		}
-		return err
-	}
-	if len(users) == 0 || users[0] == nil {
-		return errs.ErrSessionRevoked.WrapMsg("user not found")
-	}
-	u := users[0]
-	if s.sessions != nil {
-		_ = s.sessions.SyncUserEpochCache(ctx, u.UserID, u.AuthEpoch, u.Status, 24*time.Hour)
-	}
-	if u.Status == model.UserStatusDisabled {
-		return errs.ErrAccountDisabled.WrapMsg("account is disabled")
+		u = users[0]
+		if s.sessions != nil {
+			_ = s.sessions.SyncUserEpochCache(ctx, u.UserID, u.AuthEpoch, u.Status, 24*time.Hour)
+		}
+		if u.Status == model.UserStatusDisabled {
+			return errs.ErrAccountDisabled.WrapMsg("account is disabled")
+		}
 	}
 	if s.sessions == nil {
 		return errs.ErrInternalServer.WrapMsg("session store unavailable")
@@ -809,6 +1013,9 @@ func (s *service) ValidateSessionLiveness(ctx context.Context, userID, sessionID
 	if sess == nil || sess.UserID != userID {
 		return errs.ErrSessionRevoked.WrapMsg("session not found")
 	}
+	if isGuest != (sess.IsGuest || model.IsGuestUserID(sess.UserID)) {
+		return errs.ErrSessionRevoked.WrapMsg("session guest type mismatch")
+	}
 	if sess.Status != model.SessionStatusActive {
 		_ = s.sessions.SyncSessionCache(ctx, sess, s.tombstoneTTL(), 0)
 		return MapRevokeReasonErr(sess.RevokedReason)
@@ -816,7 +1023,7 @@ func (s *service) ValidateSessionLiveness(ctx context.Context, userID, sessionID
 	if model.IsRetiredLegacySession(sess.DeviceID, sess.Platform, sess.PlatformGroup, sess.LegacySingleToken) {
 		return errs.ErrSessionRevoked.WrapMsg("legacy session retired")
 	}
-	if u.AuthEpoch != sess.UserAuthEpoch {
+	if !isGuest && u.AuthEpoch != sess.UserAuthEpoch {
 		return errs.ErrPasswordChanged.WrapMsg("credentials expired due to password or security change")
 	}
 	nowMs := time.Now().UnixMilli()
@@ -1037,6 +1244,8 @@ func (s *service) AckSessionVersion(ctx context.Context, req *dto.AckSessionVers
 		DeviceID:            sess.DeviceID,
 		Platform:            sess.Platform,
 		PlatformGroup:       sess.PlatformGroup,
+		IsGuest:             sess.IsGuest || model.IsGuestUserID(sess.UserID),
+		GuestNickname:       sess.GuestNickname,
 		LegacySingleToken:   sess.LegacySingleToken,
 		TokenVersion:        sess.TokenVersion,
 		CurrentVerAcked:     true,

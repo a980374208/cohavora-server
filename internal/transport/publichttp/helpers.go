@@ -30,6 +30,8 @@ const (
 	CtxDeviceIDKey      = "cohavora_device_id"
 	CtxPlatformKey      = "cohavora_platform"
 	CtxPlatformGroupKey = "cohavora_platform_group"
+	CtxIsGuestKey       = "cohavora_is_guest"
+	CtxNicknameKey      = "cohavora_nickname"
 )
 
 // CallerContext extracts request identity and tracing metadata from reqctx on c.Request.Context(),
@@ -64,6 +66,16 @@ func CallerContext(c *gin.Context) reqctx.RequestContext {
 	if strings.TrimSpace(rc.PlatformGroup) == "" {
 		rc.PlatformGroup = strings.TrimSpace(c.GetString(CtxPlatformGroupKey))
 	}
+	if !rc.IsGuest {
+		if v, exists := c.Get(CtxIsGuestKey); exists {
+			if b, ok := v.(bool); ok && b {
+				rc.IsGuest = true
+			}
+		}
+	}
+	if strings.TrimSpace(rc.Nickname) == "" {
+		rc.Nickname = strings.TrimSpace(c.GetString(CtxNicknameKey))
+	}
 	if strings.TrimSpace(rc.ClientIP) == "" && c.Request != nil {
 		rc.ClientIP = strings.TrimSpace(c.ClientIP())
 	}
@@ -93,7 +105,7 @@ func limitPublicRequestBody() gin.HandlerFunc {
 			limit := maxDefaultRequestBodyBytes
 			if c.Request.URL != nil {
 				switch c.Request.URL.Path {
-				case "/user/login", "/user/refresh_token", "/user/update_user_password":
+				case "/user/login", "/user/guest_login", "/user/refresh_token", "/user/update_user_password":
 					limit = maxAuthRequestBodyBytes
 				}
 			}

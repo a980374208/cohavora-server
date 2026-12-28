@@ -32,6 +32,8 @@ func toSessionCacheEntry(s *model.UserSession, prevVerGraceUntilMs int64) *repo.
 		DeviceID:            s.DeviceID,
 		Platform:            s.Platform,
 		PlatformGroup:       s.PlatformGroup,
+		IsGuest:             s.IsGuest || model.IsGuestUserID(s.UserID),
+		GuestNickname:       s.GuestNickname,
 		LegacySingleToken:   s.LegacySingleToken,
 		TokenVersion:        s.TokenVersion,
 		CurrentVerAcked:     s.CurrentVerAcked,

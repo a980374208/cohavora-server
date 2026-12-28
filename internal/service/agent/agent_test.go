@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -64,6 +65,7 @@ type fakeAgentRTC struct {
 	kickErr               error
 	lastOpts              *AgentTokenOptions
 	tokenErr              error
+	onGetAgentJoinToken   func(opts AgentTokenOptions)
 	listOnlineAgentsCalls int
 }
 
@@ -103,11 +105,16 @@ func (f *fakeAgentRTC) ListOnlineAgents(_ context.Context, _ string) ([]OnlineAg
 
 func (f *fakeAgentRTC) GetAgentJoinToken(_ context.Context, opts AgentTokenOptions) (string, string, int64, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	cp := opts
 	f.lastOpts = &cp
-	if f.tokenErr != nil {
-		return "", "", 0, f.tokenErr
+	tokenErr := f.tokenErr
+	hook := f.onGetAgentJoinToken
+	f.mu.Unlock()
+	if hook != nil {
+		hook(cp)
+	}
+	if tokenErr != nil {
+		return "", "", 0, tokenErr
 	}
 	return "jwt_" + opts.AgentIdentity, "wss://lk.example.com", time.Now().Add(15 * time.Minute).Unix(), nil
 }
@@ -785,7 +792,7 @@ func TestRequestAgentToken_RevokesPendingOnDoubleClickAndForceTakeover(t *testin
 		t.Fatalf("first claim failed: %v", err)
 	}
 
-	// 2. Same-userID double-click within 6s revokes pending agent_1 (tolerating ErrRecordNotFound) and issues agent_2.
+	// 2. Same-userID double-click within pending window (20s) revokes pending agent_1 (tolerating ErrRecordNotFound) and issues agent_2.
 	second, err := svc.RequestAgentToken(ctx, &dto.RequestAgentTokenReq{
 		MeetingID: "m_revoke",
 		UserID:    "guest_1",
@@ -1340,5 +1347,397 @@ func TestRequestAgentToken_TakeoverCleansDisplacedOwnerPreIssuedTickets(t *testi
 	}
 	if rooms, err := svc.ListUserAgentRooms(ctx, "u_guest"); err != nil || len(rooms) != 0 {
 		t.Fatalf("expected displaced owner removed from user_rooms, got rooms=%v err=%v", rooms, err)
+	}
+}
+
+func TestRequestAgentToken_PendingWindow20sBlocksNonTakeoverClaim(t *testing.T) {
+	if agentPendingClaimTTL != 20*time.Second {
+		t.Fatalf("agentPendingClaimTTL = %v, want 20s", agentPendingClaimTTL)
+	}
+
+	ctx := context.Background()
+	const roomID = "m_pending_20s"
+	meta := &dto.MeetingMetadata{
+		Detail: &dto.MeetingInfoSetting{
+			Info: &dto.MeetingInfo{
+				SystemGenerated:       &dto.SystemGeneratedMeetingInfo{MeetingID: roomID, CreatorUserID: "host_1"},
+				CreatorDefinedMeeting: &dto.CreatorDefinedMeetingInfo{HostUserID: "host_1"},
+			},
+		},
+	}
+	metaRaw, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rtc := &fakeAgentRTC{
+		roomExists: true,
+		room:       &lklivekit.Room{Name: roomID, Sid: "RM_p20", Metadata: string(metaRaw)},
+		participants: []*lklivekit.ParticipantInfo{
+			{Identity: "host_1", State: lklivekit.ParticipantInfo_ACTIVE},
+			{Identity: "member_a", State: lklivekit.ParticipantInfo_ACTIVE},
+			{Identity: "member_b", State: lklivekit.ParticipantInfo_ACTIVE},
+		},
+	}
+	rdb := &stubAgentRedis{kv: make(map[string]string)}
+	svc := NewService(&fakeAgentMeetings{
+		items: map[string]*model.MeetingInfo{
+			roomID: {MeetingID: roomID, CreatorUserID: "host_1", Status: model.MeetingStatusInProgress},
+		},
+	}, &fakeAgentUsers{}, rtc, rdb, nil)
+
+	var clockMu sync.Mutex
+	now := time.Now()
+	svc.nowFn = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advanceClock := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	// User A claims agent token; local ASR/LLM cold start has not joined LiveKit yet.
+	claimA, err := svc.RequestAgentToken(ctx, &dto.RequestAgentTokenReq{
+		MeetingID: roomID,
+		UserID:    "member_a",
+		Role:      "translator",
+	})
+	if err != nil || claimA.Conflict || claimA.AgentIdentity == "" {
+		t.Fatalf("RequestAgentToken(member_a) failed: resp=%+v err=%v", claimA, err)
+	}
+	rdb.mu.Lock()
+	pendingTTL := rdb.ttls[pendingAgentRedisKey(roomID)]
+	rdb.mu.Unlock()
+	if pendingTTL != 20*time.Second {
+		t.Fatalf("pending claim Redis TTL = %v, want 20s", pendingTTL)
+	}
+
+	// Within the 20s pending window (both +10s past legacy 6s TTL and +19s near boundary),
+	// regular member B (ForceTakeover: false) must be rejected with Conflict (projected as HTTP errCode 200005).
+	for _, step := range []time.Duration{10 * time.Second, 9 * time.Second} {
+		advanceClock(step)
+		respB, err := svc.RequestAgentToken(ctx, &dto.RequestAgentTokenReq{
+			MeetingID:     roomID,
+			UserID:        "member_b",
+			Role:          "translator",
+			ForceTakeover: false,
+		})
+		if err != nil {
+			t.Fatalf("RequestAgentToken(member_b) within 20s pending window returned err: %v", err)
+		}
+		if !respB.Conflict || respB.LiveKit != nil || respB.AgentIdentity != "" {
+			t.Fatalf("expected 200005 conflict projection within 20s pending window, got %+v", respB)
+		}
+		if respB.ExistingAgent == nil || respB.ExistingAgent.Identity != claimA.AgentIdentity || respB.ExistingAgent.OwnerUserID != "member_a" {
+			t.Fatalf("unexpected ExistingAgent on conflict: %+v", respB.ExistingAgent)
+		}
+		if len(rtc.kickedIDs) != 0 {
+			t.Fatalf("pending claim conflict must not kick cold-starting agent %s, kicked=%v", claimA.AgentIdentity, rtc.kickedIDs)
+		}
+	}
+	if errs.MeetingAgentAlreadyOnlineError != 200005 {
+		t.Fatalf("MeetingAgentAlreadyOnlineError = %d, want 200005", errs.MeetingAgentAlreadyOnlineError)
+	}
+}
+
+func TestRequestAgentToken_AfterPendingWindowRevokesStaleIssuedBeforeMintingNewToken(t *testing.T) {
+	ctx := context.Background()
+	const roomID = "m_stale_issued"
+	meta := &dto.MeetingMetadata{
+		Detail: &dto.MeetingInfoSetting{
+			Info: &dto.MeetingInfo{
+				SystemGenerated:       &dto.SystemGeneratedMeetingInfo{MeetingID: roomID, CreatorUserID: "host_1"},
+				CreatorDefinedMeeting: &dto.CreatorDefinedMeetingInfo{HostUserID: "host_1"},
+			},
+		},
+	}
+	metaRaw, err := json.Marshal(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rtc := &fakeAgentRTC{
+		roomExists: true,
+		room:       &lklivekit.Room{Name: roomID, Sid: "RM_stale", Metadata: string(metaRaw)},
+		participants: []*lklivekit.ParticipantInfo{
+			{Identity: "host_1", State: lklivekit.ParticipantInfo_ACTIVE},
+			{Identity: "member_a", State: lklivekit.ParticipantInfo_ACTIVE},
+			{Identity: "member_b", State: lklivekit.ParticipantInfo_ACTIVE},
+		},
+	}
+	rdb := &stubAgentRedis{kv: make(map[string]string)}
+	svc := NewService(&fakeAgentMeetings{
+		items: map[string]*model.MeetingInfo{
+			roomID: {MeetingID: roomID, CreatorUserID: "host_1", Status: model.MeetingStatusInProgress},
+		},
+	}, &fakeAgentUsers{}, rtc, rdb, nil)
+
+	var clockMu sync.Mutex
+	now := time.Now()
+	svc.nowFn = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advanceClock := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	// 1. User A claims id1, then exceeds the 20s pending window without connecting to LiveKit.
+	claim1, err := svc.RequestAgentToken(ctx, &dto.RequestAgentTokenReq{
+		MeetingID: roomID,
+		UserID:    "member_a",
+		Role:      "translator",
+	})
+	if err != nil || claim1.Conflict || claim1.AgentIdentity == "" {
+		t.Fatalf("RequestAgentToken(member_a) failed: resp=%+v err=%v", claim1, err)
+	}
+	id1 := claim1.AgentIdentity
+
+	advanceClock(21 * time.Second)
+
+	// Verify id1 is kicked via KickParticipant and purged from issued index STRICTLY BEFORE id2 is minted.
+	mintHookFired := false
+	rtc.onGetAgentJoinToken = func(opts AgentTokenOptions) {
+		mintHookFired = true
+		if opts.OwnerUserID != "member_b" {
+			t.Fatalf("unexpected token owner during id2 mint: %s", opts.OwnerUserID)
+		}
+		rtc.mu.Lock()
+		kickedSnapshot := append([]string(nil), rtc.kickedIDs...)
+		rtc.mu.Unlock()
+		if !slices.Contains(kickedSnapshot, id1) {
+			t.Fatalf("expected KickParticipant(%s) BEFORE minting id2, got kicked=%v", id1, kickedSnapshot)
+		}
+		if remaining := svc.listIssuedAgentsByOwner(ctx, roomID, "member_a"); len(remaining) != 0 {
+			t.Fatalf("expected id1 removed from issued index BEFORE minting id2, got %v", remaining)
+		}
+	}
+
+	claim2, err := svc.RequestAgentToken(ctx, &dto.RequestAgentTokenReq{
+		MeetingID:     roomID,
+		UserID:        "member_b",
+		Role:          "translator",
+		ForceTakeover: false,
+	})
+	rtc.onGetAgentJoinToken = nil
+	if err != nil {
+		t.Fatalf("RequestAgentToken(member_b) after pending window failed: %v", err)
+	}
+	if !mintHookFired || claim2.Conflict || claim2.AgentIdentity == "" || claim2.AgentIdentity == id1 {
+		t.Fatalf("expected member_b to claim id2 after pending window, hook=%v resp=%+v", mintHookFired, claim2)
+	}
+	id2 := claim2.AgentIdentity
+	if claim2.ReplacedAgentIdentity != id1 {
+		t.Fatalf("ReplacedAgentIdentity = %q, want %q", claim2.ReplacedAgentIdentity, id1)
+	}
+	if roomsA, err := svc.ListUserAgentRooms(ctx, "member_a"); err != nil || len(roomsA) != 0 {
+		t.Fatalf("expected member_a removed from user_rooms after id1 revocation, got rooms=%v err=%v", roomsA, err)
+	}
+
+	// 2. Same user (member_b) retries after id2 also exceeds pending window: id2 must be kicked before id3 is minted.
+	advanceClock(21 * time.Second)
+	rtc.mu.Lock()
+	rtc.kickedIDs = nil
+	rtc.mu.Unlock()
+
+	retryHookFired := false
+	rtc.onGetAgentJoinToken = func(_ AgentTokenOptions) {
+		retryHookFired = true
+		rtc.mu.Lock()
+		kickedSnapshot := append([]string(nil), rtc.kickedIDs...)
+		rtc.mu.Unlock()
+		if !slices.Contains(kickedSnapshot, id2) {
+			t.Fatalf("expected same-user stale issued %s kicked BEFORE minting id3, got %v", id2, kickedSnapshot)
+		}
+		if remaining := svc.listIssuedAgentsByOwner(ctx, roomID, "member_b"); len(remaining) != 0 {
+			t.Fatalf("expected same-user stale issued %s removed BEFORE minting id3, got %v", id2, remaining)
+		}
+	}
+	claim3, err := svc.RequestAgentToken(ctx, &dto.RequestAgentTokenReq{
+		MeetingID: roomID,
+		UserID:    "member_b",
+		Role:      "transcriber",
+	})
+	rtc.onGetAgentJoinToken = nil
+	if err != nil || !retryHookFired || claim3.Conflict || claim3.AgentIdentity == "" {
+		t.Fatalf("same-user retry after pending window failed: hook=%v resp=%+v err=%v", retryHookFired, claim3, err)
+	}
+	id3 := claim3.AgentIdentity
+
+	// 3. During ForceTakeover while pending != nil, ALL historical residual issued tickets (including caller's own old ticket) are revoked.
+	expFuture := svc.now().Add(10 * time.Minute).Unix()
+	svc.recordIssuedAgent(ctx, roomID, "lk-agent-translator-member_a-residual", "member_a", expFuture)
+	svc.recordIssuedAgent(ctx, roomID, "lk-agent-translator-host_1-oldself", "host_1", expFuture)
+	rtc.mu.Lock()
+	rtc.kickedIDs = nil
+	rtc.mu.Unlock()
+
+	takeoverResp, err := svc.RequestAgentToken(ctx, &dto.RequestAgentTokenReq{
+		MeetingID:     roomID,
+		UserID:        "host_1",
+		Role:          "translator",
+		ForceTakeover: true,
+	})
+	if err != nil || takeoverResp.Conflict || takeoverResp.AgentIdentity == "" {
+		t.Fatalf("host ForceTakeover failed: resp=%+v err=%v", takeoverResp, err)
+	}
+	for _, wantKicked := range []string{id3, "lk-agent-translator-member_a-residual", "lk-agent-translator-host_1-oldself"} {
+		if !slices.Contains(rtc.kickedIDs, wantKicked) {
+			t.Fatalf("expected ForceTakeover to kick %s, kicked=%v", wantKicked, rtc.kickedIDs)
+		}
+	}
+	issuedMap := svc.listRoomIssuedAgents(ctx, roomID)
+	if len(issuedMap) != 1 {
+		t.Fatalf("expected only newly issued host token in room issued map, got %+v", issuedMap)
+	}
+	if _, ok := issuedMap[takeoverResp.AgentIdentity]; !ok {
+		t.Fatalf("expected newly issued %s in room issued map, got %+v", takeoverResp.AgentIdentity, issuedMap)
+	}
+}
+
+func TestRevokeRoomAgents_RevokesAllOwnersIssuedPendingAndOnlineAgents(t *testing.T) {
+	ctx := context.Background()
+	var nilSvc *Service
+	if err := nilSvc.RevokeRoomAgents(ctx, "m_any"); err != nil {
+		t.Fatalf("nil Service.RevokeRoomAgents err = %v, want nil", err)
+	}
+
+	const (
+		roomID      = "m_revoke_room_all"
+		otherRoomID = "m_other_active_room"
+	)
+	meta := &dto.MeetingMetadata{
+		Detail: &dto.MeetingInfoSetting{
+			Info: &dto.MeetingInfo{
+				SystemGenerated:       &dto.SystemGeneratedMeetingInfo{MeetingID: roomID, CreatorUserID: "u_host"},
+				CreatorDefinedMeeting: &dto.CreatorDefinedMeetingInfo{HostUserID: "u_host"},
+			},
+		},
+	}
+	metaRaw, _ := json.Marshal(meta)
+
+	const idOnline = "lk-agent-translator-u_online-live1"
+	rtc := &fakeAgentRTC{
+		roomExists: true,
+		room:       &lklivekit.Room{Name: roomID, Sid: "RM_rev_all", Metadata: string(metaRaw)},
+		participants: []*lklivekit.ParticipantInfo{
+			{Identity: "u_host", State: lklivekit.ParticipantInfo_ACTIVE},
+			{Identity: "u_pending", State: lklivekit.ParticipantInfo_ACTIVE},
+		},
+		onlineAgents: []OnlineAgentInfo{
+			{Identity: idOnline, OwnerUserID: "u_online", Role: "translator", State: "listening"},
+		},
+	}
+	rdb := &stubAgentRedis{kv: make(map[string]string)}
+	svc := NewService(&fakeAgentMeetings{
+		items: map[string]*model.MeetingInfo{
+			roomID: {MeetingID: roomID, CreatorUserID: "u_host", Status: model.MeetingStatusInProgress},
+		},
+	}, &fakeAgentUsers{}, rtc, rdb, nil)
+
+	if err := svc.RevokeRoomAgents(ctx, "   "); err != nil {
+		t.Fatalf("blank meetingID RevokeRoomAgents err = %v, want nil", err)
+	}
+
+	// 1. Pending + issued ticket for u_pending via RequestAgentToken (before rtc.onlineAgents blocks, temporarily clear onlineAgents).
+	rtc.onlineAgents = nil
+	pendingResp, err := svc.RequestAgentToken(ctx, &dto.RequestAgentTokenReq{
+		MeetingID: roomID,
+		UserID:    "u_pending",
+		Role:      "translator",
+	})
+	if err != nil || pendingResp.AgentIdentity == "" {
+		t.Fatalf("RequestAgentToken(u_pending) failed: resp=%+v err=%v", pendingResp, err)
+	}
+	idPending := pendingResp.AgentIdentity
+	rtc.onlineAgents = []OnlineAgentInfo{
+		{Identity: idOnline, OwnerUserID: "u_online", Role: "translator", State: "listening"},
+	}
+
+	// 2. Active issued ticket for u_active in roomID AND in otherRoomID.
+	const (
+		idActive    = "lk-agent-translator-u_active-act1"
+		idOtherRoom = "lk-agent-translator-u_active-other1"
+	)
+	futureExp := time.Now().Add(15 * time.Minute).Unix()
+	svc.recordIssuedAgent(ctx, roomID, idActive, "u_active", futureExp)
+	svc.recordIssuedAgent(ctx, otherRoomID, idOtherRoom, "u_active", futureExp)
+
+	// 3. Expired issued ticket for u_expired stored in Redis HASH + user_rooms index.
+	const idExpired = "lk-agent-transcriber-u_expired-exp1"
+	expiredRaw, _ := json.Marshal(issuedAgentRecord{
+		OwnerUserID:   "u_expired",
+		ExpiresAtUnix: time.Now().Add(-5 * time.Minute).Unix(),
+	})
+	_ = rdb.HSet(ctx, issuedAgentsRedisKey(roomID), idExpired, string(expiredRaw)).Err()
+	_ = rdb.SAdd(ctx, userAgentRoomsRedisKey("u_expired"), roomID).Err()
+
+	// 4. In-memory fallback only issued ticket for u_mem + user_rooms index.
+	const idMemFallback = "lk-agent-transcriber-u_mem-mem1"
+	svc.lockMu.Lock()
+	if svc.issuedAgents[roomID] == nil {
+		svc.issuedAgents[roomID] = make(map[string]issuedAgentRecord)
+	}
+	svc.issuedAgents[roomID][idMemFallback] = issuedAgentRecord{
+		OwnerUserID:   "u_mem",
+		ExpiresAtUnix: futureExp,
+	}
+	svc.lockMu.Unlock()
+	_ = rdb.SAdd(ctx, userAgentRoomsRedisKey("u_mem"), roomID).Err()
+	_ = rdb.SAdd(ctx, userAgentRoomsRedisKey("u_online"), roomID).Err()
+
+	rtc.kickedIDs = nil
+	if err := svc.RevokeRoomAgents(ctx, roomID); err != nil {
+		t.Fatalf("RevokeRoomAgents(%s) failed: %v", roomID, err)
+	}
+
+	for _, wantID := range []string{idPending, idOnline, idActive, idExpired, idMemFallback} {
+		if !slices.Contains(rtc.kickedIDs, wantID) {
+			t.Fatalf("expected RevokeRoomAgents to kick %s, got kicked=%v", wantID, rtc.kickedIDs)
+		}
+	}
+	if slices.Contains(rtc.kickedIDs, idOtherRoom) {
+		t.Fatalf("RevokeRoomAgents(%s) must not kick other room agent %s", roomID, idOtherRoom)
+	}
+	if len(rtc.onlineAgents) != 0 {
+		t.Fatalf("expected onlineAgents cleared after RevokeRoomAgents, got %+v", rtc.onlineAgents)
+	}
+	if p := svc.getPendingAgentClaim(ctx, roomID); p != nil {
+		t.Fatalf("expected pending claim cleared, got %+v", p)
+	}
+
+	svc.lockMu.Lock()
+	_, localPendingExists := svc.pendingClaims[roomID]
+	_, localIssuedExists := svc.issuedAgents[roomID]
+	svc.lockMu.Unlock()
+	if localPendingExists || localIssuedExists {
+		t.Fatalf("expected local pending/issued maps cleared for %s, pending=%v issued=%v", roomID, localPendingExists, localIssuedExists)
+	}
+
+	rdb.mu.Lock()
+	_, redisPendingExists := rdb.kv[pendingAgentRedisKey(roomID)]
+	_, redisIssuedHashExists := rdb.hashes[issuedAgentsRedisKey(roomID)]
+	_, redisIssuedKVExists := rdb.kv[issuedAgentsRedisKey(roomID)]
+	rdb.mu.Unlock()
+	if redisPendingExists || redisIssuedHashExists || redisIssuedKVExists {
+		t.Fatalf("expected Redis pending and issued HASH keys deleted, pending=%v hash=%v kv=%v",
+			redisPendingExists, redisIssuedHashExists, redisIssuedKVExists)
+	}
+
+	for _, clearedUser := range []string{"u_pending", "u_expired", "u_mem", "u_online"} {
+		rooms, err := svc.ListUserAgentRooms(ctx, clearedUser)
+		if err != nil || len(rooms) != 0 {
+			t.Fatalf("expected %s user_rooms cleared, got rooms=%v err=%v", clearedUser, rooms, err)
+		}
+	}
+	activeUserRooms, err := svc.ListUserAgentRooms(ctx, "u_active")
+	if err != nil || !slices.Equal(activeUserRooms, []string{otherRoomID}) {
+		t.Fatalf("expected u_active to retain only [%s], got rooms=%v err=%v", otherRoomID, activeUserRooms, err)
 	}
 }

@@ -148,9 +148,18 @@ func mapRevokeReasonErr(reason string) error {
 	}
 }
 
-// CheckToken authenticates HTTP routes via the `token` header.
+// CheckToken authenticates HTTP routes via the `token` header (accepting both regular account and guest sessions).
 // Auth rejections return HTTP 200 JSON envelopes; transient backend outages return HTTP 503.
 func (m *AuthMiddleware) CheckToken() gin.HandlerFunc {
+	return m.checkTokenWithPolicy(true)
+}
+
+// CheckAccountToken authenticates HTTP routes via the `token` header and rejects guest sessions with ErrNoPermission.
+func (m *AuthMiddleware) CheckAccountToken() gin.HandlerFunc {
+	return m.checkTokenWithPolicy(false)
+}
+
+func (m *AuthMiddleware) checkTokenWithPolicy(allowGuest bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if m == nil {
 			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{
@@ -178,6 +187,11 @@ func (m *AuthMiddleware) CheckToken() gin.HandlerFunc {
 			}
 			c.Abort()
 			apiresp.GinError(c, err)
+			return
+		}
+		if !allowGuest && (resolved.IsGuest || model.IsGuestUserID(resolved.UserID)) {
+			c.Abort()
+			apiresp.GinError(c, errs.ErrNoPermission.WrapMsg("guest session cannot access account-only resource"))
 			return
 		}
 		m.bindSessionContext(c, resolved)
@@ -234,6 +248,18 @@ func (m *AuthMiddleware) CheckTokenWS() gin.HandlerFunc {
 			})
 			return
 		}
+		if resolved.IsGuest || model.IsGuestUserID(resolved.UserID) {
+			const wsCode = "no_permission"
+			const wsMsg = "guest session cannot subscribe to account event stream"
+			c.Header("X-Api-Status-Code", wsCode)
+			c.Header("X-Api-Message", wsMsg)
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+				"code":    wsCode,
+				"errCode": errs.NoPermissionError,
+				"message": wsMsg,
+			})
+			return
+		}
 		m.bindSessionContext(c, resolved)
 		c.Next()
 	}
@@ -256,36 +282,73 @@ func (m *AuthMiddleware) validateSessionAt(c *gin.Context, claims *jwt.AccessCla
 	}
 
 	if m.rdb != nil {
+		claimIsGuest := claims.IsGuest || claims.TokenType == "guest" || model.IsGuestUserID(claims.UserID)
 		sessEntry, epochEntry, rErr := redisrepo.GetSessionAndUserEpochDirect(reqCtx, m.rdb, claims.SessionID, claims.UserID)
-		if rErr == nil && sessEntry != nil && epochEntry != nil {
-			if epochEntry.Status == model.UserStatusDisabled {
-				return nil, errs.ErrAccountDisabled.WrapMsg("account is disabled")
-			}
-			if sessEntry.UserID != claims.UserID && !(sessEntry.UserID == "" && sessEntry.Status == model.SessionStatusRevoked) {
-				return nil, errs.ErrTokenInvalid.WrapMsg("session owner mismatch")
-			}
-			if sessEntry.Status != model.SessionStatusActive {
-				return nil, mapRevokeReasonErr(sessEntry.RevokedReason)
-			}
-			if model.IsRetiredLegacySession(sessEntry.DeviceID, sessEntry.Platform, sessEntry.PlatformGroup, sessEntry.LegacySingleToken) {
-				return nil, errs.ErrSessionRevoked.WrapMsg("legacy session retired")
-			}
-			if claims.AuthEpoch != epochEntry.AuthEpoch || sessEntry.AuthEpoch != epochEntry.AuthEpoch {
-				return nil, errs.ErrPasswordChanged.WrapMsg("credentials expired")
-			}
-			if sessEntry.ExpiresAtMs <= 0 || nowMs >= sessEntry.ExpiresAtMs {
-				return nil, errs.ErrRefreshTokenExpired.WrapMsg("session expired")
-			}
-			if claims.TokenVersion == sessEntry.TokenVersion {
-				if !sessEntry.CurrentVerAcked && m.validator != nil {
-					m.ackSessionVersionAsync(c, reqCtx, claims.SessionID, claims.TokenVersion)
+		if rErr == nil && sessEntry != nil {
+			sessIsGuest := sessEntry.IsGuest || model.IsGuestUserID(sessEntry.UserID)
+			if claimIsGuest {
+				if !model.IsGuestUserID(claims.UserID) {
+					return nil, errs.ErrTokenInvalid.WrapMsg("invalid guest token subject")
 				}
-				return sessionRespFromCache(claims, sessEntry), nil
+				if sessEntry.UserID != claims.UserID && !(sessEntry.UserID == "" && sessEntry.Status == model.SessionStatusRevoked) {
+					return nil, errs.ErrTokenInvalid.WrapMsg("session owner mismatch")
+				}
+				if sessEntry.Status != model.SessionStatusActive {
+					return nil, mapRevokeReasonErr(sessEntry.RevokedReason)
+				}
+				if !sessIsGuest {
+					return nil, errs.ErrTokenInvalid.WrapMsg("session guest type mismatch")
+				}
+				if model.IsRetiredLegacySession(sessEntry.DeviceID, sessEntry.Platform, sessEntry.PlatformGroup, sessEntry.LegacySingleToken) {
+					return nil, errs.ErrSessionRevoked.WrapMsg("legacy session retired")
+				}
+				if sessEntry.ExpiresAtMs <= 0 || nowMs >= sessEntry.ExpiresAtMs {
+					return nil, errs.ErrRefreshTokenExpired.WrapMsg("session expired")
+				}
+				if claims.TokenVersion == sessEntry.TokenVersion {
+					if !sessEntry.CurrentVerAcked && m.validator != nil {
+						m.ackSessionVersionAsync(c, reqCtx, claims.SessionID, claims.TokenVersion)
+					}
+					return sessionRespFromCache(claims, sessEntry), nil
+				}
+				if claims.TokenVersion == sessEntry.TokenVersion-1 && nowMs <= sessEntry.PrevVerGraceUntilMs {
+					return sessionRespFromCache(claims, sessEntry), nil
+				}
+				return nil, errs.ErrSessionRevoked.WrapMsg("access token version superseded")
 			}
-			if claims.TokenVersion == sessEntry.TokenVersion-1 && nowMs <= sessEntry.PrevVerGraceUntilMs {
-				return sessionRespFromCache(claims, sessEntry), nil
+			if epochEntry != nil {
+				if epochEntry.Status == model.UserStatusDisabled {
+					return nil, errs.ErrAccountDisabled.WrapMsg("account is disabled")
+				}
+				if sessEntry.UserID != claims.UserID && !(sessEntry.UserID == "" && sessEntry.Status == model.SessionStatusRevoked) {
+					return nil, errs.ErrTokenInvalid.WrapMsg("session owner mismatch")
+				}
+				if sessEntry.Status != model.SessionStatusActive {
+					return nil, mapRevokeReasonErr(sessEntry.RevokedReason)
+				}
+				if sessIsGuest {
+					return nil, errs.ErrTokenInvalid.WrapMsg("session guest type mismatch")
+				}
+				if model.IsRetiredLegacySession(sessEntry.DeviceID, sessEntry.Platform, sessEntry.PlatformGroup, sessEntry.LegacySingleToken) {
+					return nil, errs.ErrSessionRevoked.WrapMsg("legacy session retired")
+				}
+				if claims.AuthEpoch != epochEntry.AuthEpoch || sessEntry.AuthEpoch != epochEntry.AuthEpoch {
+					return nil, errs.ErrPasswordChanged.WrapMsg("credentials expired")
+				}
+				if sessEntry.ExpiresAtMs <= 0 || nowMs >= sessEntry.ExpiresAtMs {
+					return nil, errs.ErrRefreshTokenExpired.WrapMsg("session expired")
+				}
+				if claims.TokenVersion == sessEntry.TokenVersion {
+					if !sessEntry.CurrentVerAcked && m.validator != nil {
+						m.ackSessionVersionAsync(c, reqCtx, claims.SessionID, claims.TokenVersion)
+					}
+					return sessionRespFromCache(claims, sessEntry), nil
+				}
+				if claims.TokenVersion == sessEntry.TokenVersion-1 && nowMs <= sessEntry.PrevVerGraceUntilMs {
+					return sessionRespFromCache(claims, sessEntry), nil
+				}
+				return nil, errs.ErrSessionRevoked.WrapMsg("access token version superseded")
 			}
-			return nil, errs.ErrSessionRevoked.WrapMsg("access token version superseded")
 		}
 	}
 
@@ -319,6 +382,14 @@ func (m *AuthMiddleware) ackSessionVersionAsync(c *gin.Context, baseCtx context.
 }
 
 func sessionRespFromCache(claims *jwt.AccessClaims, entry *repo.SessionCacheEntry) *dto.ValidateAccessTokenResp {
+	isGuest := entry.IsGuest || model.IsGuestUserID(entry.UserID)
+	nickname := strings.TrimSpace(entry.GuestNickname)
+	if nickname == "" && claims != nil {
+		nickname = strings.TrimSpace(claims.Nickname)
+	}
+	if isGuest && nickname == "" {
+		nickname = "Guest"
+	}
 	return &dto.ValidateAccessTokenResp{
 		UserID:        entry.UserID,
 		SessionID:     claims.SessionID,
@@ -327,6 +398,8 @@ func sessionRespFromCache(claims *jwt.AccessClaims, entry *repo.SessionCacheEntr
 		PlatformGroup: entry.PlatformGroup,
 		TokenVersion:  entry.TokenVersion,
 		AuthEpoch:     entry.AuthEpoch,
+		IsGuest:       isGuest,
+		Nickname:      nickname,
 	}
 }
 
@@ -334,11 +407,16 @@ func (m *AuthMiddleware) bindSessionContext(c *gin.Context, sess *dto.ValidateAc
 	if c == nil || sess == nil {
 		return
 	}
+	isGuest := sess.IsGuest || model.IsGuestUserID(sess.UserID)
 	c.Set(CtxUserIDKey, sess.UserID)
 	c.Set(CtxSessionIDKey, sess.SessionID)
 	c.Set(CtxDeviceIDKey, sess.DeviceID)
 	c.Set(CtxPlatformKey, sess.Platform)
 	c.Set(CtxPlatformGroupKey, sess.PlatformGroup)
+	c.Set(CtxIsGuestKey, isGuest)
+	if sess.Nickname != "" {
+		c.Set(CtxNicknameKey, sess.Nickname)
+	}
 
 	if c.Request != nil {
 		rc := reqctx.FromContext(c.Request.Context())
@@ -353,6 +431,10 @@ func (m *AuthMiddleware) bindSessionContext(c *gin.Context, sess *dto.ValidateAc
 		rc.DeviceID = sess.DeviceID
 		rc.Platform = sess.Platform
 		rc.PlatformGroup = sess.PlatformGroup
+		rc.IsGuest = isGuest
+		if sess.Nickname != "" {
+			rc.Nickname = sess.Nickname
+		}
 		if strings.TrimSpace(rc.ClientIP) == "" {
 			rc.ClientIP = strings.TrimSpace(c.ClientIP())
 		}

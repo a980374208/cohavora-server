@@ -12,6 +12,7 @@ services:
     image: mongo:6.0.2
     container_name: cohavora-mongo
     restart: unless-stopped
+    command: ["--replSet", "rs0", "--bind_ip_all"]
     ports:
       - "37017:27017"
     environment:
@@ -20,11 +21,27 @@ services:
     volumes:
       - cohavora-mongo-data:/data/db
     healthcheck:
-      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')", "--quiet"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-      start_period: 10s
+      test:
+        - CMD
+        - mongosh
+        - --quiet
+        - --eval
+        - |
+          if (db.hello().isWritablePrimary) { quit(0); }
+          try {
+            rs.status();
+          } catch (e) {
+            if (e.code === 94 || e.codeName === "NotYetInitialized") {
+              rs.initiate({ _id: "rs0", members: [{ _id: 0, host: "mongo:27017" }] });
+            } else {
+              throw e;
+            }
+          }
+          quit(db.hello().isWritablePrimary ? 0 : 1);
+      interval: 3s
+      timeout: 10s
+      retries: 15
+      start_period: 5s
     networks:
       - cohavora
 
@@ -70,6 +87,8 @@ services:
       TZ: UTC
       LIVEKIT_CONFIG: |
         port: 7880
+        room:
+          auto_create: false
         rtc:
           tcp_port: 7881
           udp_port: 7882
@@ -104,7 +123,7 @@ services:
       TZ: UTC
       COHAVORA_PUBLIC_TOKEN_SECRET: "${COHAVORA_PUBLIC_TOKEN_SECRET:-cohavora-dev-public-jwt-secret-change-in-production-32b}"
       COHAVORA_ADMIN_TOKEN_SECRET: "${COHAVORA_ADMIN_TOKEN_SECRET:-cohavora-dev-admin-jwt-secret-change-in-production-32b}"
-      COHAVORA_MONGO_URI: "${COHAVORA_MONGO_URI:-mongodb://mongo:27017/openmeeting_v1}"
+      COHAVORA_MONGO_URI: "${COHAVORA_MONGO_URI:-mongodb://mongo:27017/openmeeting_v1?replicaSet=rs0}"
       COHAVORA_REDIS_ADDR: "${COHAVORA_REDIS_ADDR:-redis:6379}"
       COHAVORA_REDIS_PASSWORD: "${COHAVORA_REDIS_PASSWORD:-cohavora_dev_redis}"
       COHAVORA_LIVEKIT_URL: "${COHAVORA_LIVEKIT_URL:-ws://127.0.0.1:17880}"

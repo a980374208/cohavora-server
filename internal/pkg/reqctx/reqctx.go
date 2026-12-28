@@ -13,6 +13,8 @@ type RequestContext struct {
 	Platform      string
 	PlatformGroup string
 	ClientIP      string
+	IsGuest       bool
+	Nickname      string
 }
 
 type ctxKey struct{}

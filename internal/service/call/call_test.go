@@ -1993,3 +1993,79 @@ func TestWebhookParticipantLeftUsesAtomicIdleMarker(t *testing.T) {
 		t.Fatalf("after participant_left state = (%v, %q, %v), want ConfirmedIdle", state, roomID, err)
 	}
 }
+
+func TestHandleLiveKitWebhookEvent_RejectsParticipantJoinedForMissingOrCompletedMeeting(t *testing.T) {
+	_, rdb := startMiniRedis(t)
+	ctx := context.Background()
+	hub := events.NewHub(rdb)
+	meetings := &fakeCallMeetings{
+		meetings: map[string]*model.MeetingInfo{
+			"m_completed": {MeetingID: "m_completed", Status: model.MeetingStatusCompleted},
+			"m_active":    {MeetingID: "m_active", Status: model.MeetingStatusInProgress},
+			"m_scheduled": {MeetingID: "m_scheduled", Status: model.MeetingStatusScheduled},
+		},
+	}
+	svc := NewService(Options{
+		Redis:    rdb,
+		EventHub: hub,
+		Meetings: meetings,
+	})
+	defer svc.Close()
+
+	// 1. Nonexistent meeting room must NOT write back in_meeting presence.
+	resp, err := svc.HandleLiveKitWebhookEvent(ctx, &dto.LiveKitWebhookEventReq{
+		EventID:             "evt_missing_1",
+		CreatedAt:           300,
+		Event:               "participant_joined",
+		RoomName:            "m_missing",
+		ParticipantIdentity: "u_ghost",
+	})
+	if err != nil || !resp.Handled {
+		t.Fatalf("participant_joined for missing meeting = (%+v, %v), want Handled=true err=nil", resp, err)
+	}
+	if mID, _ := hub.GetUserInMeeting(ctx, "u_ghost"); mID != "" {
+		t.Fatalf("expected missing meeting participant_joined ignored, got in_meeting=%q", mID)
+	}
+
+	// 2. Completed meeting room must NOT write back in_meeting presence on late/replayed webhook.
+	resp, err = svc.HandleLiveKitWebhookEvent(ctx, &dto.LiveKitWebhookEventReq{
+		EventID:             "evt_completed_1",
+		CreatedAt:           301,
+		Event:               "participant_joined",
+		RoomName:            "m_completed",
+		ParticipantIdentity: "u_late",
+	})
+	if err != nil || !resp.Handled {
+		t.Fatalf("participant_joined for completed meeting = (%+v, %v), want Handled=true err=nil", resp, err)
+	}
+	if mID, _ := hub.GetUserInMeeting(ctx, "u_late"); mID != "" {
+		t.Fatalf("expected completed meeting participant_joined ignored, got in_meeting=%q", mID)
+	}
+
+	// 3. Active (In-Progress) and Scheduled meetings legitimately mark user in_meeting.
+	if _, err := svc.HandleLiveKitWebhookEvent(ctx, &dto.LiveKitWebhookEventReq{
+		EventID:             "evt_active_1",
+		CreatedAt:           302,
+		Event:               "participant_joined",
+		RoomName:            "m_active",
+		ParticipantIdentity: "u_active",
+	}); err != nil {
+		t.Fatalf("participant_joined for active meeting failed: %v", err)
+	}
+	if mID, _ := hub.GetUserInMeeting(ctx, "u_active"); mID != "m_active" {
+		t.Fatalf("expected u_active in_meeting m_active, got %q", mID)
+	}
+
+	if _, err := svc.HandleLiveKitWebhookEvent(ctx, &dto.LiveKitWebhookEventReq{
+		EventID:             "evt_sched_1",
+		CreatedAt:           303,
+		Event:               "participant_joined",
+		RoomName:            "m_scheduled",
+		ParticipantIdentity: "u_sched",
+	}); err != nil {
+		t.Fatalf("participant_joined for scheduled meeting failed: %v", err)
+	}
+	if mID, _ := hub.GetUserInMeeting(ctx, "u_sched"); mID != "m_scheduled" {
+		t.Fatalf("expected u_sched in_meeting m_scheduled, got %q", mID)
+	}
+}

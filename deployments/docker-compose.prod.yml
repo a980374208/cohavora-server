@@ -113,13 +113,25 @@ services:
     expose:
       - "7880"
     ports:
-      - "7881:7881/tcp"
-      - "${COHAVORA_LIVEKIT_UDP_PORT_RANGE:-50000-50100}:50000-50100/udp"
+      - "${COHAVORA_LIVEKIT_TCP_PORT:-7881}:${COHAVORA_LIVEKIT_TCP_PORT:-7881}/tcp"
+      - "${COHAVORA_LIVEKIT_UDP_PORT:-7882}:${COHAVORA_LIVEKIT_UDP_PORT:-7882}/udp"
     entrypoint:
       - /bin/sh
       - -c
       - |
+        set -eu
         umask 077
+        tcp_port="$${LIVEKIT_RTC_TCP_PORT:-7881}"
+        udp_port="$${LIVEKIT_RTC_UDP_PORT:-7882}"
+        for p in "$$tcp_port" "$$udp_port"; do
+          case "$$p" in
+            ''|*[!0-9]*) echo "invalid LiveKit RTC port: $$p" >&2; exit 1 ;;
+          esac
+          if [ "$$p" -lt 1 ] || [ "$$p" -gt 65535 ]; then
+            echo "LiveKit RTC port out of range: $$p" >&2
+            exit 1
+          fi
+        done
         escaped_key=$(printf '%s' "$$LIVEKIT_WEBHOOK_API_KEY" | sed -e 's/[\/&]/\\&/g' -e 's/"/\\"/g')
         if grep -q '\$${COHAVORA_LIVEKIT_API_KEY}' /etc/livekit.yaml; then
           sed "s/\$${COHAVORA_LIVEKIT_API_KEY}/$$escaped_key/g" /etc/livekit.yaml > /tmp/livekit.yaml
@@ -128,6 +140,9 @@ services:
         else
           cp /etc/livekit.yaml /tmp/livekit.yaml
         fi
+        sed -i -e "s/^\([[:space:]]*tcp_port:\)[[:space:]]*[0-9][0-9]*$$/\1 $$tcp_port/" \
+               -e "s/^\([[:space:]]*udp_port:\)[[:space:]]*[0-9][0-9]*$$/\1 $$udp_port/" \
+               /tmp/livekit.yaml
         lk_bin="/livekit-server"
         if [ ! -x "$$lk_bin" ]; then
           lk_bin="livekit-server"
@@ -136,6 +151,8 @@ services:
     environment:
       TZ: UTC
       REDIS_PASSWORD: "${COHAVORA_REDIS_PASSWORD:?COHAVORA_REDIS_PASSWORD is required}"
+      LIVEKIT_RTC_TCP_PORT: "${COHAVORA_LIVEKIT_TCP_PORT:-7881}"
+      LIVEKIT_RTC_UDP_PORT: "${COHAVORA_LIVEKIT_UDP_PORT:-7882}"
       LIVEKIT_WEBHOOK_API_KEY: "${COHAVORA_LIVEKIT_API_KEY:?COHAVORA_LIVEKIT_API_KEY is required}"
       LIVEKIT_KEYS: "${COHAVORA_LIVEKIT_API_KEY:?COHAVORA_LIVEKIT_API_KEY is required}: ${COHAVORA_LIVEKIT_API_SECRET:?COHAVORA_LIVEKIT_API_SECRET is required}"
     volumes:
@@ -171,6 +188,7 @@ services:
       COHAVORA_LIVEKIT_API_KEY: "${COHAVORA_LIVEKIT_API_KEY:?COHAVORA_LIVEKIT_API_KEY is required}"
       COHAVORA_LIVEKIT_API_SECRET: "${COHAVORA_LIVEKIT_API_SECRET:?COHAVORA_LIVEKIT_API_SECRET is required (>=32 bytes)}"
       COHAVORA_ALLOW_PUBLIC_REGISTER: "${COHAVORA_ALLOW_PUBLIC_REGISTER:-false}"
+      # Comma-separated trusted reverse-proxy IPs/CIDRs (e.g. 127.0.0.1,172.16.0.0/12 for host proxy + Docker bridge)
       COHAVORA_PUBLIC_TRUSTED_PROXIES: "${COHAVORA_PUBLIC_TRUSTED_PROXIES:-}"
       COHAVORA_ADMIN_TRUSTED_PROXIES: "${COHAVORA_ADMIN_TRUSTED_PROXIES:-}"
       OPENMEETING_ORG_FOUNDERS: "${OPENMEETING_ORG_FOUNDERS:?OPENMEETING_ORG_FOUNDERS is required}"

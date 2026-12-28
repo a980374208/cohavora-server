@@ -31,7 +31,7 @@ const (
 	AgentIdentityPrefix = "lk-agent-"
 
 	agentClaimLockTTL    = 5 * time.Second
-	agentPendingClaimTTL = 6 * time.Second
+	agentPendingClaimTTL = 20 * time.Second
 	agentTokenTTLSeconds = 15 * 60
 	agentIssuedRecordTTL = 25 * time.Minute
 	agentIssuedKeyTTL    = 48 * time.Hour
@@ -178,12 +178,20 @@ type Service struct {
 	rtc      AgentRTC
 	rdb      goredis.UniversalClient
 	log      *zap.Logger
+	nowFn    func() time.Time
 
-	lockMu        sync.Mutex
+	lockMu                sync.Mutex
 	roomLocks             map[string]*keyedMutexEntry
 	pendingClaims         map[string]pendingAgentClaim
 	issuedAgents          map[string]map[string]issuedAgentRecord
 	trackingDegradedUntil time.Time
+}
+
+func (s *Service) now() time.Time {
+	if s != nil && s.nowFn != nil {
+		return s.nowFn()
+	}
+	return time.Now()
 }
 
 // NewService constructs an agent Service with its required and optional dependencies.
@@ -286,7 +294,7 @@ func isWrongTypeError(err error) bool {
 }
 
 func (s *Service) getPendingAgentClaim(ctx context.Context, meetingID string) *pendingAgentClaim {
-	now := time.Now()
+	now := s.now()
 	if s.rdb != nil {
 		key := pendingAgentRedisKey(meetingID)
 		if raw, err := s.rdb.Get(ctx, key).Result(); err == nil && raw != "" {
@@ -310,10 +318,31 @@ func (s *Service) getPendingAgentClaim(ctx context.Context, meetingID string) *p
 	return &cp
 }
 
+func (s *Service) collectPendingAgentClaims(ctx context.Context, meetingID string) []pendingAgentClaim {
+	var out []pendingAgentClaim
+	if s.rdb != nil {
+		key := pendingAgentRedisKey(meetingID)
+		if raw, err := s.rdb.Get(ctx, key).Result(); err == nil && raw != "" {
+			var claim pendingAgentClaim
+			if json.Unmarshal([]byte(raw), &claim) == nil {
+				out = append(out, claim)
+			}
+		}
+	}
+	s.lockMu.Lock()
+	if s.pendingClaims != nil {
+		if claim, ok := s.pendingClaims[meetingID]; ok {
+			out = append(out, claim)
+		}
+	}
+	s.lockMu.Unlock()
+	return out
+}
+
 func (s *Service) setPendingAgentClaim(ctx context.Context, meetingID string, info dto.ExistingAgentInfo) {
 	claim := pendingAgentClaim{
 		Info:      info,
-		ExpiresAt: time.Now().Add(agentPendingClaimTTL),
+		ExpiresAt: s.now().Add(agentPendingClaimTTL),
 	}
 	s.lockMu.Lock()
 	if s.pendingClaims == nil {
@@ -354,10 +383,10 @@ func (s *Service) loadLegacyIssuedAgentsString(ctx context.Context, key string, 
 	}
 	cleaned := make(map[string]issuedAgentRecord, len(decoded))
 	for id, rec := range decoded {
-		if id == "" || rec.OwnerUserID == "" {
+		if id == "" {
 			continue
 		}
-		if minExpiresUnix > 0 && rec.ExpiresAtUnix <= minExpiresUnix {
+		if minExpiresUnix > 0 && (rec.OwnerUserID == "" || rec.ExpiresAtUnix <= minExpiresUnix) {
 			continue
 		}
 		cleaned[id] = rec
@@ -386,12 +415,67 @@ func (s *Service) loadAllIssuedAgentsRedisMap(ctx context.Context, meetingID str
 			continue
 		}
 		var rec issuedAgentRecord
-		if json.Unmarshal([]byte(raw), &rec) != nil || rec.OwnerUserID == "" {
+		if json.Unmarshal([]byte(raw), &rec) != nil {
 			continue
 		}
 		cleaned[id] = rec
 	}
 	return cleaned
+}
+
+func (s *Service) listRoomIssuedAgents(ctx context.Context, meetingID string) map[string]issuedAgentRecord {
+	merged := make(map[string]issuedAgentRecord)
+	s.lockMu.Lock()
+	if roomMap := s.issuedAgents[meetingID]; roomMap != nil {
+		for id, rec := range roomMap {
+			id = strings.TrimSpace(id)
+			if id == "" {
+				continue
+			}
+			merged[id] = rec
+		}
+	}
+	s.lockMu.Unlock()
+
+	if s.rdb != nil {
+		for id, rec := range s.loadAllIssuedAgentsRedisMap(ctx, meetingID) {
+			id = strings.TrimSpace(id)
+			if id == "" {
+				continue
+			}
+			if cur, ok := merged[id]; ok {
+				if rec.ExpiresAtUnix > cur.ExpiresAtUnix {
+					cur.ExpiresAtUnix = rec.ExpiresAtUnix
+				}
+				if cur.OwnerUserID == "" && rec.OwnerUserID != "" {
+					cur.OwnerUserID = rec.OwnerUserID
+				}
+				merged[id] = cur
+				continue
+			}
+			merged[id] = rec
+		}
+	}
+	return merged
+}
+
+func (s *Service) clearRoomIssuedAgents(ctx context.Context, meetingID string) {
+	if meetingID == "" {
+		return
+	}
+	s.lockMu.Lock()
+	if s.issuedAgents != nil {
+		delete(s.issuedAgents, meetingID)
+	}
+	s.lockMu.Unlock()
+	if s.rdb != nil {
+		if err := s.rdb.Del(ctx, issuedAgentsRedisKey(meetingID)).Err(); err != nil {
+			logger.FromContext(ctx, s.log).Warn("clear room issued agents in redis failed",
+				zap.Error(err),
+				zap.String("meetingID", meetingID),
+			)
+		}
+	}
 }
 
 func (s *Service) recordIssuedAgent(ctx context.Context, meetingID, agentIdentity, ownerUserID string, expiresAtUnix int64) {
@@ -401,7 +485,7 @@ func (s *Service) recordIssuedAgent(ctx context.Context, meetingID, agentIdentit
 	if meetingID == "" || agentIdentity == "" || ownerUserID == "" {
 		return
 	}
-	nowUnix := time.Now().Unix()
+	nowUnix := s.now().Unix()
 	if expiresAtUnix <= nowUnix {
 		expiresAtUnix = nowUnix + int64(agentIssuedRecordTTL.Seconds())
 	}
@@ -463,7 +547,7 @@ func (s *Service) recordIssuedAgent(ctx context.Context, meetingID, agentIdentit
 
 func (s *Service) markTrackingDegraded() {
 	s.lockMu.Lock()
-	until := time.Now().Add(agentIssuedKeyTTL)
+	until := s.now().Add(agentIssuedKeyTTL)
 	if until.After(s.trackingDegradedUntil) {
 		s.trackingDegradedUntil = until
 	}
@@ -472,7 +556,7 @@ func (s *Service) markTrackingDegraded() {
 
 func (s *Service) isTrackingDegraded() bool {
 	s.lockMu.Lock()
-	degraded := !s.trackingDegradedUntil.IsZero() && time.Now().Before(s.trackingDegradedUntil)
+	degraded := !s.trackingDegradedUntil.IsZero() && s.now().Before(s.trackingDegradedUntil)
 	s.lockMu.Unlock()
 	return degraded
 }
@@ -485,7 +569,7 @@ func (s *Service) refreshOnlineAgentTracking(ctx context.Context, meetingID stri
 	if meetingID == "" {
 		return
 	}
-	nowUnix := time.Now().Unix()
+	nowUnix := s.now().Unix()
 	key := issuedAgentsRedisKey(meetingID)
 	seenOwners := make(map[string]struct{}, len(agents))
 	for _, a := range agents {
@@ -541,7 +625,7 @@ func (s *Service) deleteIssuedAgents(ctx context.Context, meetingID string, iden
 	if s.rdb != nil {
 		key := issuedAgentsRedisKey(meetingID)
 		args := make([]any, 0, len(identities)+2)
-		args = append(args, time.Now().Unix(), int64(agentIssuedKeyTTL.Seconds()))
+		args = append(args, s.now().Unix(), int64(agentIssuedKeyTTL.Seconds()))
 		for _, id := range identities {
 			args = append(args, id)
 		}
@@ -567,11 +651,11 @@ func (s *Service) removeUserAgentRoom(ctx context.Context, ownerUserID, meetingI
 }
 
 func (s *Service) listIssuedAgentsByOwnerWithExpired(ctx context.Context, meetingID, ownerUserID string) (active []string, expired []string) {
-	nowUnix := time.Now().Unix()
+	nowUnix := s.now().Unix()
 	seenActive := make(map[string]struct{})
 	seenExpired := make(map[string]struct{})
 	addRecord := func(id string, rec issuedAgentRecord) {
-		if id == "" || rec.OwnerUserID != ownerUserID {
+		if id == "" || ownerUserID == "" || rec.OwnerUserID != ownerUserID {
 			return
 		}
 		if rec.ExpiresAtUnix > nowUnix {
@@ -649,7 +733,7 @@ func (s *Service) ListUserAgentRooms(ctx context.Context, ownerUserID string) ([
 		}
 	}
 
-	now := time.Now()
+	now := s.now()
 	s.lockMu.Lock()
 	for mID, roomMap := range s.issuedAgents {
 		for _, rec := range roomMap {
@@ -681,10 +765,11 @@ func (s *Service) hasTrackedAgentsInRoom(ctx context.Context, meetingID string) 
 	if s.isTrackingDegraded() {
 		return true, nil
 	}
+	now := s.now()
 	s.lockMu.Lock()
 	hasLocal := len(s.issuedAgents[meetingID]) > 0
 	if !hasLocal && s.pendingClaims != nil {
-		if claim, ok := s.pendingClaims[meetingID]; ok && claim.ExpiresAt.After(time.Now()) {
+		if claim, ok := s.pendingClaims[meetingID]; ok && claim.ExpiresAt.After(now) {
 			hasLocal = true
 		}
 	}
@@ -739,6 +824,33 @@ func (s *Service) acquireDistributedAgentLockWithWait(ctx context.Context, meeti
 		case <-timer.C:
 		}
 	}
+}
+
+func (s *Service) withRoomAgentLock(ctx context.Context, meetingID string, maxWait time.Duration, bestEffortOnDistErr bool, fn func(lockErr error) error) error {
+	unlockRoom := s.lockRoomAgent(meetingID)
+	defer unlockRoom()
+
+	var (
+		releaseDistLock func()
+		lockErr         error
+	)
+	if maxWait > 0 {
+		releaseDistLock, lockErr = s.acquireDistributedAgentLockWithWait(ctx, meetingID, maxWait)
+	} else {
+		releaseDistLock, lockErr = s.acquireDistributedAgentLock(ctx, meetingID)
+	}
+	if lockErr != nil {
+		if !bestEffortOnDistErr {
+			return lockErr
+		}
+		logger.FromContext(ctx, s.log).Warn("acquire distributed agent lock during agent revocation failed; proceeding best-effort",
+			zap.Error(lockErr),
+			zap.String("meetingID", meetingID),
+		)
+	} else {
+		defer releaseDistLock()
+	}
+	return fn(lockErr)
 }
 
 func (s *Service) loadRoomMetadata(ctx context.Context, meetingID string) *dto.MeetingMetadata {
@@ -902,56 +1014,54 @@ func (s *Service) RequestAgentToken(ctx context.Context, req *dto.RequestAgentTo
 		}
 	}
 
-	unlockRoom := s.lockRoomAgent(meetingID)
-	defer unlockRoom()
-
-	releaseDistLock, err := s.acquireDistributedAgentLock(ctx, meetingID)
-	if err != nil {
-		return resp, err
-	}
-	defer releaseDistLock()
-
-	onlineAgents, err := s.rtc.ListOnlineAgents(ctx, meetingID)
-	if err != nil {
-		return resp, errs.WrapMsg(err, "list online agents failed")
-	}
-
-	pending := s.getPendingAgentClaim(ctx, meetingID)
-	var existing *dto.ExistingAgentInfo
-	if len(onlineAgents) > 0 {
-		first := onlineAgents[0]
-		existing = &dto.ExistingAgentInfo{
-			Identity:       first.Identity,
-			Name:           first.Name,
-			OwnerUserID:    first.OwnerUserID,
-			Role:           first.Role,
-			State:          first.State,
-			TargetLanguage: first.TargetLanguage,
+	err = s.withRoomAgentLock(ctx, meetingID, 0, false, func(_ error) error {
+		onlineAgents, err := s.rtc.ListOnlineAgents(ctx, meetingID)
+		if err != nil {
+			return errs.WrapMsg(err, "list online agents failed")
 		}
-	} else if pending != nil && pending.Info.OwnerUserID != userID {
-		infoCopy := pending.Info
-		existing = &infoCopy
-	}
 
-	var replacedIdentity string
-	if existing != nil && !req.ForceTakeover {
-		resp.MeetingID = meetingID
-		resp.Conflict = true
-		resp.ExistingAgent = existing
-		return resp, nil
-	}
+		pending := s.getPendingAgentClaim(ctx, meetingID)
+		var existing *dto.ExistingAgentInfo
+		if len(onlineAgents) > 0 {
+			first := onlineAgents[0]
+			existing = &dto.ExistingAgentInfo{
+				Identity:       first.Identity,
+				Name:           first.Name,
+				OwnerUserID:    first.OwnerUserID,
+				Role:           first.Role,
+				State:          first.State,
+				TargetLanguage: first.TargetLanguage,
+			}
+		} else if pending != nil && pending.Info.OwnerUserID != userID {
+			infoCopy := pending.Info
+			existing = &infoCopy
+		}
 
-	if existing != nil || pending != nil {
-		staleIDs := make([]string, 0, len(onlineAgents)+1)
-		seenIDs := make(map[string]struct{}, len(onlineAgents)+1)
+		if existing != nil && !req.ForceTakeover {
+			resp.MeetingID = meetingID
+			resp.Conflict = true
+			resp.ExistingAgent = existing
+			return nil
+		}
+
+		nowUnix := s.now().Unix()
+		roomIssued := s.listRoomIssuedAgents(ctx, meetingID)
+
+		staleIDs := make([]string, 0, len(onlineAgents)+len(roomIssued)+1)
+		seenIDs := make(map[string]struct{}, len(onlineAgents)+len(roomIssued)+1)
 		displacedOwners := make(map[string]struct{})
+		hadCallerTracked := false
 		addStale := func(id, owner string) {
 			id = strings.TrimSpace(id)
 			if id == "" {
 				return
 			}
-			if owner = strings.TrimSpace(owner); owner != "" && owner != userID {
-				displacedOwners[owner] = struct{}{}
+			if owner = strings.TrimSpace(owner); owner != "" {
+				if owner == userID {
+					hadCallerTracked = true
+				} else {
+					displacedOwners[owner] = struct{}{}
+				}
 			}
 			if _, ok := seenIDs[id]; ok {
 				return
@@ -966,76 +1076,106 @@ func (s *Service) RequestAgentToken(ctx context.Context, req *dto.RequestAgentTo
 			addStale(pending.Info.Identity, pending.Info.OwnerUserID)
 		}
 		var expiredPreIssued []string
-		for dispOwner := range displacedOwners {
-			activeIssued, expiredIssued := s.listIssuedAgentsByOwnerWithExpired(ctx, meetingID, dispOwner)
-			for _, id := range activeIssued {
-				addStale(id, dispOwner)
+		if len(roomIssued) > 0 {
+			issuedIDs := make([]string, 0, len(roomIssued))
+			for id := range roomIssued {
+				issuedIDs = append(issuedIDs, id)
 			}
-			expiredPreIssued = append(expiredPreIssued, expiredIssued...)
-		}
-		for _, staleID := range staleIDs {
-			if kickErr := s.rtc.KickParticipant(ctx, meetingID, staleID); kickErr != nil && !isNotFoundError(kickErr) {
-				return resp, errs.WrapMsg(kickErr, "failed to revoke existing room agent during takeover")
-			}
-			if replacedIdentity == "" {
-				replacedIdentity = staleID
-			}
-		}
-		allToDelete := append(append([]string(nil), staleIDs...), expiredPreIssued...)
-		s.deleteIssuedAgents(ctx, meetingID, allToDelete)
-		s.clearPendingAgentClaim(ctx, meetingID)
-		for dispOwner := range displacedOwners {
-			s.removeUserAgentRoom(ctx, dispOwner, meetingID)
-		}
-	}
-
-	displayName := strings.TrimSpace(req.DisplayName)
-	if displayName == "" {
-		if s.users != nil {
-			if found, uErr := s.users.FindByUserIDs(ctx, []string{userID}); uErr == nil && len(found) > 0 && found[0] != nil {
-				if nick := strings.TrimSpace(found[0].Nickname); nick != "" {
-					displayName = fmt.Sprintf("AI Agent (%s)", nick)
+			slices.Sort(issuedIDs)
+			for _, id := range issuedIDs {
+				rec := roomIssued[id]
+				if rec.ExpiresAtUnix > nowUnix {
+					addStale(id, rec.OwnerUserID)
+				} else {
+					if owner := strings.TrimSpace(rec.OwnerUserID); owner != "" {
+						if owner == userID {
+							hadCallerTracked = true
+						} else {
+							displacedOwners[owner] = struct{}{}
+						}
+					}
+					if _, ok := seenIDs[id]; !ok {
+						expiredPreIssued = append(expiredPreIssued, id)
+					}
 				}
 			}
 		}
-		if displayName == "" {
-			displayName = "AI Agent"
-		}
-	}
 
-	agentIdentity := fmt.Sprintf("%s%s-%s-%s", AgentIdentityPrefix, role, sanitizeIdentitySegment(userID), randomHex(3))
-	token, liveURL, expiresAt, err := s.rtc.GetAgentJoinToken(ctx, AgentTokenOptions{
-		RoomID:         meetingID,
-		AgentIdentity:  agentIdentity,
-		DisplayName:    displayName,
-		OwnerUserID:    userID,
-		Role:           role,
-		SourceLanguage: strings.TrimSpace(req.SourceLanguage),
-		TargetLanguage: strings.TrimSpace(req.TargetLanguage),
-		TTLSeconds:     agentTokenTTLSeconds,
+		var replacedIdentity string
+		if len(staleIDs) > 0 || len(expiredPreIssued) > 0 || pending != nil {
+			for _, staleID := range staleIDs {
+				if kickErr := s.rtc.KickParticipant(ctx, meetingID, staleID); kickErr != nil && !isNotFoundError(kickErr) {
+					return errs.WrapMsg(kickErr, "failed to revoke existing room agent during takeover")
+				}
+				if replacedIdentity == "" {
+					replacedIdentity = staleID
+				}
+			}
+			allToDelete := append(append([]string(nil), staleIDs...), expiredPreIssued...)
+			if len(allToDelete) > 0 {
+				s.deleteIssuedAgents(ctx, meetingID, allToDelete)
+			}
+			s.clearPendingAgentClaim(ctx, meetingID)
+			for dispOwner := range displacedOwners {
+				s.removeUserAgentRoom(ctx, dispOwner, meetingID)
+			}
+		}
+
+		displayName := strings.TrimSpace(req.DisplayName)
+		if displayName == "" {
+			if s.users != nil {
+				if found, uErr := s.users.FindByUserIDs(ctx, []string{userID}); uErr == nil && len(found) > 0 && found[0] != nil {
+					if nick := strings.TrimSpace(found[0].Nickname); nick != "" {
+						displayName = fmt.Sprintf("AI Agent (%s)", nick)
+					}
+				}
+			}
+			if displayName == "" {
+				displayName = "AI Agent"
+			}
+		}
+
+		agentIdentity := fmt.Sprintf("%s%s-%s-%s", AgentIdentityPrefix, role, sanitizeIdentitySegment(userID), randomHex(3))
+		token, liveURL, expiresAt, err := s.rtc.GetAgentJoinToken(ctx, AgentTokenOptions{
+			RoomID:         meetingID,
+			AgentIdentity:  agentIdentity,
+			DisplayName:    displayName,
+			OwnerUserID:    userID,
+			Role:           role,
+			SourceLanguage: strings.TrimSpace(req.SourceLanguage),
+			TargetLanguage: strings.TrimSpace(req.TargetLanguage),
+			TTLSeconds:     agentTokenTTLSeconds,
+		})
+		if err != nil {
+			if hadCallerTracked {
+				s.removeUserAgentRoom(ctx, userID, meetingID)
+			}
+			return err
+		}
+
+		s.recordIssuedAgent(ctx, meetingID, agentIdentity, userID, expiresAt)
+		s.setPendingAgentClaim(ctx, meetingID, dto.ExistingAgentInfo{
+			Identity:       agentIdentity,
+			Name:           displayName,
+			OwnerUserID:    userID,
+			Role:           role,
+			State:          "initializing",
+			TargetLanguage: strings.TrimSpace(req.TargetLanguage),
+		})
+
+		resp.MeetingID = meetingID
+		resp.AgentIdentity = agentIdentity
+		resp.LiveKit = &dto.LiveKitInfo{
+			URL:   liveURL,
+			Token: token,
+		}
+		resp.ExpiresAtSeconds = expiresAt
+		resp.ReplacedAgentIdentity = replacedIdentity
+		return nil
 	})
 	if err != nil {
 		return resp, err
 	}
-
-	s.recordIssuedAgent(ctx, meetingID, agentIdentity, userID, expiresAt)
-	s.setPendingAgentClaim(ctx, meetingID, dto.ExistingAgentInfo{
-		Identity:       agentIdentity,
-		Name:           displayName,
-		OwnerUserID:    userID,
-		Role:           role,
-		State:          "initializing",
-		TargetLanguage: strings.TrimSpace(req.TargetLanguage),
-	})
-
-	resp.MeetingID = meetingID
-	resp.AgentIdentity = agentIdentity
-	resp.LiveKit = &dto.LiveKitInfo{
-		URL:   liveURL,
-		Token: token,
-	}
-	resp.ExpiresAtSeconds = expiresAt
-	resp.ReplacedAgentIdentity = replacedIdentity
 	return resp, nil
 }
 
@@ -1117,6 +1257,9 @@ func (s *Service) RevokeUserAgentsInRoom(ctx context.Context, meetingID, ownerUs
 	if meetingID == "" || ownerUserID == "" {
 		return nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 
@@ -1128,60 +1271,80 @@ func (s *Service) RevokeUserAgentsInRoom(ctx context.Context, meetingID, ownerUs
 		return nil
 	}
 
-	unlockRoom := s.lockRoomAgent(meetingID)
-	defer unlockRoom()
-
-	releaseDistLock, lockErr := s.acquireDistributedAgentLockWithWait(runCtx, meetingID, 3*time.Second)
-	if lockErr != nil {
-		logger.FromContext(runCtx, s.log).Warn("acquire distributed agent lock during agent revocation failed; proceeding best-effort",
-			zap.Error(lockErr),
-			zap.String("meetingID", meetingID),
-			zap.String("ownerUserID", ownerUserID),
-		)
-	} else {
-		defer releaseDistLock()
-	}
-
-	targetSet := make(map[string]struct{})
-	var targets []string
-	addTarget := func(id string) {
-		id = strings.TrimSpace(id)
-		if id == "" {
-			return
+	return s.withRoomAgentLock(runCtx, meetingID, 3*time.Second, true, func(lockErr error) error {
+		targetSet := make(map[string]struct{})
+		var targets []string
+		addTarget := func(id string) {
+			id = strings.TrimSpace(id)
+			if id == "" {
+				return
+			}
+			if _, exists := targetSet[id]; exists {
+				return
+			}
+			targetSet[id] = struct{}{}
+			targets = append(targets, id)
 		}
-		if _, exists := targetSet[id]; exists {
-			return
-		}
-		targetSet[id] = struct{}{}
-		targets = append(targets, id)
-	}
 
-	var firstErr error
-	if s.rtc != nil {
-		onlineAgents, err := s.rtc.ListOnlineAgents(runCtx, meetingID)
-		if err != nil && !isNotFoundError(err) {
-			firstErr = err
-		}
-		for _, a := range onlineAgents {
-			if a.OwnerUserID == ownerUserID {
-				addTarget(a.Identity)
+		var firstErr error
+		if s.rtc != nil {
+			onlineAgents, err := s.rtc.ListOnlineAgents(runCtx, meetingID)
+			if err != nil && !isNotFoundError(err) {
+				firstErr = err
+			}
+			for _, a := range onlineAgents {
+				if a.OwnerUserID == ownerUserID {
+					addTarget(a.Identity)
+				}
 			}
 		}
-	}
 
-	activeIssued, expiredIssued := s.listIssuedAgentsByOwnerWithExpired(runCtx, meetingID, ownerUserID)
-	for _, id := range activeIssued {
-		addTarget(id)
-	}
+		activeIssued, expiredIssued := s.listIssuedAgentsByOwnerWithExpired(runCtx, meetingID, ownerUserID)
+		for _, id := range activeIssued {
+			addTarget(id)
+		}
 
-	if pending := s.getPendingAgentClaim(runCtx, meetingID); pending != nil && pending.Info.OwnerUserID == ownerUserID {
-		addTarget(pending.Info.Identity)
-		s.clearPendingAgentClaim(runCtx, meetingID)
-	}
+		if pending := s.getPendingAgentClaim(runCtx, meetingID); pending != nil && pending.Info.OwnerUserID == ownerUserID {
+			addTarget(pending.Info.Identity)
+			s.clearPendingAgentClaim(runCtx, meetingID)
+		}
 
-	if len(targets) == 0 {
+		if len(targets) == 0 {
+			if len(expiredIssued) > 0 {
+				s.deleteIssuedAgents(runCtx, meetingID, expiredIssued)
+			}
+			if firstErr == nil && lockErr == nil {
+				s.removeUserAgentRoom(runCtx, ownerUserID, meetingID)
+			}
+			if firstErr != nil {
+				return firstErr
+			}
+			return lockErr
+		}
+
+		var revokedIDs []string
+		for _, agentID := range targets {
+			if s.rtc != nil {
+				if err := s.rtc.KickParticipant(runCtx, meetingID, agentID); err != nil && !isNotFoundError(err) {
+					if firstErr == nil {
+						firstErr = err
+					}
+					logger.FromContext(runCtx, s.log).Warn("revoke user room agent failed",
+						zap.Error(err),
+						zap.String("meetingID", meetingID),
+						zap.String("ownerUserID", ownerUserID),
+						zap.String("agentIdentity", agentID),
+					)
+					continue
+				}
+			}
+			revokedIDs = append(revokedIDs, agentID)
+		}
 		if len(expiredIssued) > 0 {
-			s.deleteIssuedAgents(runCtx, meetingID, expiredIssued)
+			revokedIDs = append(revokedIDs, expiredIssued...)
+		}
+		if len(revokedIDs) > 0 {
+			s.deleteIssuedAgents(runCtx, meetingID, revokedIDs)
 		}
 		if firstErr == nil && lockErr == nil {
 			s.removeUserAgentRoom(runCtx, ownerUserID, meetingID)
@@ -1190,39 +1353,125 @@ func (s *Service) RevokeUserAgentsInRoom(ctx context.Context, meetingID, ownerUs
 			return firstErr
 		}
 		return lockErr
-	}
+	})
+}
 
-	var revokedIDs []string
-	for _, agentID := range targets {
+// RevokeRoomAgents kicks and blocks signaling admission tickets for all live, pending,
+// and issued (active or expired) AI agents across all owners in meetingID, then removes
+// the room's pending claim, issued-agent tracking records, and per-user room indexes.
+func (s *Service) RevokeRoomAgents(ctx context.Context, meetingID string) error {
+	if s == nil {
+		return nil
+	}
+	meetingID = strings.TrimSpace(meetingID)
+	if meetingID == "" {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+
+	return s.withRoomAgentLock(runCtx, meetingID, 3*time.Second, true, func(lockErr error) error {
+		targetSet := make(map[string]struct{})
+		var targets []string
+		targetOwners := make(map[string]string)
+		owners := make(map[string]struct{})
+		addRecord := func(id, owner string) {
+			owner = strings.TrimSpace(owner)
+			if owner != "" {
+				owners[owner] = struct{}{}
+			}
+			id = strings.TrimSpace(id)
+			if id == "" {
+				return
+			}
+			if owner != "" && targetOwners[id] == "" {
+				targetOwners[id] = owner
+			}
+			if _, exists := targetSet[id]; exists {
+				return
+			}
+			targetSet[id] = struct{}{}
+			targets = append(targets, id)
+		}
+
+		for _, claim := range s.collectPendingAgentClaims(runCtx, meetingID) {
+			addRecord(claim.Info.Identity, claim.Info.OwnerUserID)
+		}
+		s.clearPendingAgentClaim(runCtx, meetingID)
+
+		var firstErr error
 		if s.rtc != nil {
-			if err := s.rtc.KickParticipant(runCtx, meetingID, agentID); err != nil && !isNotFoundError(err) {
-				if firstErr == nil {
-					firstErr = err
-				}
-				logger.FromContext(runCtx, s.log).Warn("revoke user room agent failed",
-					zap.Error(err),
-					zap.String("meetingID", meetingID),
-					zap.String("ownerUserID", ownerUserID),
-					zap.String("agentIdentity", agentID),
-				)
-				continue
+			onlineAgents, err := s.rtc.ListOnlineAgents(runCtx, meetingID)
+			if err != nil && !isNotFoundError(err) {
+				firstErr = err
+			}
+			for _, a := range onlineAgents {
+				addRecord(a.Identity, a.OwnerUserID)
 			}
 		}
-		revokedIDs = append(revokedIDs, agentID)
-	}
-	if len(expiredIssued) > 0 {
-		revokedIDs = append(revokedIDs, expiredIssued...)
-	}
-	if len(revokedIDs) > 0 {
-		s.deleteIssuedAgents(runCtx, meetingID, revokedIDs)
-	}
-	if firstErr == nil && lockErr == nil {
-		s.removeUserAgentRoom(runCtx, ownerUserID, meetingID)
-	}
-	if firstErr != nil {
-		return firstErr
-	}
-	return lockErr
+
+		roomIssued := s.listRoomIssuedAgents(runCtx, meetingID)
+		if len(roomIssued) > 0 {
+			issuedIDs := make([]string, 0, len(roomIssued))
+			for id := range roomIssued {
+				issuedIDs = append(issuedIDs, id)
+			}
+			slices.Sort(issuedIDs)
+			for _, id := range issuedIDs {
+				addRecord(id, roomIssued[id].OwnerUserID)
+			}
+		}
+
+		var revokedIDs []string
+		failedOwners := make(map[string]struct{})
+		for _, agentID := range targets {
+			if s.rtc != nil {
+				if err := s.rtc.KickParticipant(runCtx, meetingID, agentID); err != nil && !isNotFoundError(err) {
+					if firstErr == nil {
+						firstErr = err
+					}
+					if owner := targetOwners[agentID]; owner != "" {
+						failedOwners[owner] = struct{}{}
+					}
+					logger.FromContext(runCtx, s.log).Warn("revoke room agent failed",
+						zap.Error(err),
+						zap.String("meetingID", meetingID),
+						zap.String("agentIdentity", agentID),
+					)
+					continue
+				}
+			}
+			revokedIDs = append(revokedIDs, agentID)
+		}
+
+		if len(failedOwners) == 0 && firstErr == nil {
+			s.clearRoomIssuedAgents(runCtx, meetingID)
+			if lockErr == nil {
+				for owner := range owners {
+					s.removeUserAgentRoom(runCtx, owner, meetingID)
+				}
+			}
+			return lockErr
+		}
+
+		if len(revokedIDs) > 0 {
+			s.deleteIssuedAgents(runCtx, meetingID, revokedIDs)
+		}
+		if lockErr == nil {
+			for owner := range owners {
+				if _, failed := failedOwners[owner]; !failed {
+					s.removeUserAgentRoom(runCtx, owner, meetingID)
+				}
+			}
+		}
+		if firstErr != nil {
+			return firstErr
+		}
+		return lockErr
+	})
 }
 
 func randomHex(numBytes int) string {

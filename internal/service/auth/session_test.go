@@ -1184,3 +1184,63 @@ func TestValidateSessionLivenessAcrossMultipleTokenRotations(t *testing.T) {
 		t.Fatalf("expected revoked session liveness to return SessionRevokedError, got %v", err)
 	}
 }
+
+func TestGuestLoginRefreshValidateAndLogoutWithoutUserRecord(t *testing.T) {
+	ctx := context.Background()
+	srv, _, _, _, _ := newTestAuthService(t)
+
+	guest, err := srv.GuestLoginWithSession(ctx, &dto.GuestLoginReq{
+		Nickname:   "  访客_测试\x00  ",
+		DeviceID:   "dev_guest_mobile_1",
+		DeviceName: "Pixel 9",
+		Platform:   "android",
+		AppVersion: "1.0.1",
+	})
+	if err != nil {
+		t.Fatalf("GuestLoginWithSession failed: %v", err)
+	}
+	if !guest.IsGuest || !model.IsGuestUserID(guest.UserID) {
+		t.Fatalf("expected guest session identity, got userID=%q isGuest=%v", guest.UserID, guest.IsGuest)
+	}
+	if guest.Nickname != "访客_测试" {
+		t.Fatalf("Nickname = %q, want 访客_测试", guest.Nickname)
+	}
+
+	val, err := srv.ValidateAccessToken(ctx, &dto.ValidateAccessTokenReq{Token: guest.AccessToken})
+	if err != nil {
+		t.Fatalf("ValidateAccessToken for guest failed: %v", err)
+	}
+	if !val.IsGuest || val.UserID != guest.UserID || val.Nickname != "访客_测试" {
+		t.Fatalf("unexpected guest ValidateAccessTokenResp: %+v", val)
+	}
+	if err := srv.ValidateSessionLiveness(ctx, guest.UserID, guest.SessionID); err != nil {
+		t.Fatalf("ValidateSessionLiveness for guest failed: %v", err)
+	}
+
+	rot, err := srv.RefreshToken(ctx, &dto.RefreshTokenReq{
+		RefreshToken: guest.RefreshToken,
+		DeviceID:     "dev_guest_mobile_1",
+		Platform:     "android",
+	})
+	if err != nil {
+		t.Fatalf("RefreshToken for guest failed: %v", err)
+	}
+	if rot.TokenVersion != 2 || rot.AccessToken == "" {
+		t.Fatalf("unexpected guest refresh resp: %+v", rot)
+	}
+	val2, err := srv.ValidateAccessToken(ctx, &dto.ValidateAccessTokenReq{Token: rot.AccessToken})
+	if err != nil || !val2.IsGuest || val2.TokenVersion != 2 {
+		t.Fatalf("ValidateAccessToken after guest refresh failed: resp=%+v err=%v", val2, err)
+	}
+
+	if _, err := srv.LogoutSession(ctx, &dto.LogoutSessionReq{
+		UserID:    guest.UserID,
+		SessionID: guest.SessionID,
+	}); err != nil {
+		t.Fatalf("LogoutSession for guest failed: %v", err)
+	}
+	srv.notifyWG.Wait()
+	if _, err := srv.ValidateAccessToken(ctx, &dto.ValidateAccessTokenReq{Token: rot.AccessToken}); !errs.IsCode(err, errs.SessionRevokedError) {
+		t.Fatalf("expected SessionRevokedError after guest logout, got %v", err)
+	}
+}

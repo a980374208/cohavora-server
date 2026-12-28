@@ -215,6 +215,8 @@ type SessionCacheEntry struct {
 	DeviceID            string `json:"did"`
 	Platform            string `json:"plat"`
 	PlatformGroup       string `json:"pg"`
+	IsGuest             bool   `json:"guest,omitempty"`
+	GuestNickname       string `json:"gnick,omitempty"`
 	LegacySingleToken   bool   `json:"legacySingleToken,omitempty"`
 	TokenVersion        int64  `json:"ver"`
 	CurrentVerAcked     bool   `json:"acked"`

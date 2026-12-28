@@ -23,6 +23,8 @@ const (
 	CtxDeviceIDKey      = "cohavora_device_id"
 	CtxPlatformKey      = "cohavora_platform"
 	CtxPlatformGroupKey = "cohavora_platform_group"
+	CtxIsGuestKey       = "cohavora_is_guest"
+	CtxNicknameKey      = "cohavora_nickname"
 )
 
 // PublicCorsHandler applies permissive CORS headers for the public HTTP/WS surface (:11102)

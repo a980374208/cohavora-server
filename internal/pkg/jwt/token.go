@@ -27,6 +27,8 @@ type AccessClaims struct {
 	TokenVersion  int64  `json:"ver,omitempty"`
 	AuthEpoch     int64  `json:"ep,omitempty"`
 	TokenType     string `json:"typ,omitempty"`
+	IsGuest       bool   `json:"guest,omitempty"`
+	Nickname      string `json:"nick,omitempty"`
 	jwtv5.RegisteredClaims
 }
 
@@ -86,7 +88,11 @@ func (m *Manager) CreateAccessToken(claims AccessClaims, ttl time.Duration) (str
 
 	now := time.Now().UTC()
 	if claims.TokenType == "" && claims.SessionID != "" {
-		claims.TokenType = "access"
+		if claims.IsGuest {
+			claims.TokenType = "guest"
+		} else {
+			claims.TokenType = "access"
+		}
 	}
 	jti := uuid.NewString()
 	claims.RegisteredClaims = jwtv5.RegisteredClaims{

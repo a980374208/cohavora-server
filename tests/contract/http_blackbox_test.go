@@ -36,8 +36,9 @@ type routeSpec struct {
 }
 
 var publicBusinessRoutes = []routeSpec{
-	// /user (11)
+	// /user (12)
 	{http.MethodPost, "/user/login"},
+	{http.MethodPost, "/user/guest_login"},
 	{http.MethodPost, "/user/refresh_token"},
 	{http.MethodPost, "/user/sessions"},
 	{http.MethodPost, "/user/revoke_session"},
@@ -142,8 +143,8 @@ func assertUniqueRoutes(t *testing.T, label string, routes []routeSpec) {
 }
 
 func TestRouteManifestFrozen(t *testing.T) {
-	if len(publicBusinessRoutes) != 45 {
-		t.Fatalf("public business route count = %d, want 45", len(publicBusinessRoutes))
+	if len(publicBusinessRoutes) != 46 {
+		t.Fatalf("public business route count = %d, want 46", len(publicBusinessRoutes))
 	}
 	if len(publicProbeRoutes) != 2 {
 		t.Fatalf("public probe route count = %d, want 2", len(publicProbeRoutes))
@@ -151,8 +152,8 @@ func TestRouteManifestFrozen(t *testing.T) {
 	if len(adminBusinessRoutes) != 19 {
 		t.Fatalf("admin business route count = %d, want 19", len(adminBusinessRoutes))
 	}
-	if total := len(publicBusinessRoutes) + len(adminBusinessRoutes); total != 64 {
-		t.Fatalf("total business route count = %d, want 64", total)
+	if total := len(publicBusinessRoutes) + len(adminBusinessRoutes); total != 65 {
+		t.Fatalf("total business route count = %d, want 65", total)
 	}
 
 	allPublic := append(append([]routeSpec(nil), publicBusinessRoutes...), publicProbeRoutes...)
@@ -227,6 +228,20 @@ func verifyPublicContract(t *testing.T, client *http.Client, baseURL string) {
 		t.Fatalf("POST /user/login missing deviceID errCode = %d, want %d (%s)", loginEnv.ErrCode, errs.ArgsError, loginBody)
 	}
 
+	// Missing deviceID on POST /user/guest_login must return structured ArgsError envelope.
+	guestLoginResp, guestLoginBody := doRequest(t, client, http.MethodPost, baseURL+"/user/guest_login",
+		[]byte(`{"nickname":"ContractGuest"}`), nil)
+	if guestLoginResp.StatusCode >= http.StatusInternalServerError {
+		t.Fatalf("POST /user/guest_login missing deviceID returned 5xx: %d body=%s", guestLoginResp.StatusCode, guestLoginBody)
+	}
+	var guestLoginEnv apiEnvelope
+	if err := json.Unmarshal(guestLoginBody, &guestLoginEnv); err != nil {
+		t.Fatalf("POST /user/guest_login invalid JSON envelope: %v body=%s", err, guestLoginBody)
+	}
+	if guestLoginEnv.ErrCode != errs.ArgsError {
+		t.Fatalf("POST /user/guest_login missing deviceID errCode = %d, want %d (%s)", guestLoginEnv.ErrCode, errs.ArgsError, guestLoginBody)
+	}
+
 	// Unauthenticated POST /meeting/get_meetings must return non-zero errCode.
 	meetResp, meetBody := doRequest(t, client, http.MethodPost, baseURL+"/meeting/get_meetings", []byte(`{}`), nil)
 	if meetResp.StatusCode >= http.StatusInternalServerError {
@@ -288,6 +303,16 @@ type contractStubAuthService struct{}
 
 func (contractStubAuthService) LoginWithSession(_ context.Context, _ *dto.LoginWithSessionReq) (*dto.LoginWithSessionResp, error) {
 	return &dto.LoginWithSessionResp{AccessToken: "tok", RefreshToken: "rt"}, nil
+}
+
+func (contractStubAuthService) GuestLoginWithSession(_ context.Context, _ *dto.GuestLoginReq) (*dto.LoginWithSessionResp, error) {
+	return &dto.LoginWithSessionResp{
+		UserID:       "guest_0123456789abcdef",
+		SessionID:    "sess_guest_contract",
+		AccessToken:  "guest_tok",
+		RefreshToken: "guest_rt",
+		IsGuest:      true,
+	}, nil
 }
 
 func (contractStubAuthService) RefreshToken(_ context.Context, _ *dto.RefreshTokenReq) (*dto.RefreshTokenResp, error) {

@@ -93,12 +93,41 @@ func (s *Service) GetUsersPublicInfo(ctx context.Context, req *dto.GetUsersInfoR
 		return nil, errs.ErrInternalServer.WrapMsg("user store unavailable")
 	}
 
+	rc := reqctx.FromContext(ctx)
+	viewerID := strings.TrimSpace(rc.UserID)
 	users, err := s.Users.FindByUserIDs(ctx, cleanIDs)
 	if err != nil {
 		return nil, err
 	}
-	viewerID := strings.TrimSpace(reqctx.FromContext(ctx).UserID)
-	out := make([]*dto.UserPublicInfo, 0, len(users))
+	foundIDs := make(map[string]struct{}, len(users))
+	for _, u := range users {
+		if u != nil && u.UserID != "" {
+			foundIDs[u.UserID] = struct{}{}
+		}
+	}
+	appendSelfGuestIfRequested := func(dst []*dto.UserPublicInfo) []*dto.UserPublicInfo {
+		if viewerID == "" || !model.IsGuestUserID(viewerID) {
+			return dst
+		}
+		if _, ok := foundIDs[viewerID]; ok {
+			return dst
+		}
+		for _, id := range cleanIDs {
+			if id == viewerID {
+				nick := strings.TrimSpace(rc.Nickname)
+				if nick == "" {
+					nick = "Guest"
+				}
+				dst = append(dst, &dto.UserPublicInfo{
+					UserID:   viewerID,
+					Nickname: nick,
+				})
+				break
+			}
+		}
+		return dst
+	}
+	out := make([]*dto.UserPublicInfo, 0, len(users)+1)
 	if s.Projector != nil {
 		projected, err := s.Projector.ProjectPublicUsersInfo(ctx, viewerID, users)
 		if err != nil {
@@ -112,7 +141,7 @@ func (s *Service) GetUsersPublicInfo(ctx context.Context, req *dto.GetUsersInfoR
 				out = append(out, info)
 			}
 		}
-		return &dto.GetUsersInfoResp{UsersInfo: out}, nil
+		return &dto.GetUsersInfoResp{UsersInfo: appendSelfGuestIfRequested(out)}, nil
 	}
 	for _, u := range users {
 		if u == nil {
@@ -143,7 +172,7 @@ func (s *Service) GetUsersPublicInfo(ctx context.Context, req *dto.GetUsersInfoR
 			AvatarURL: safeAvatar,
 		})
 	}
-	return &dto.GetUsersInfoResp{UsersInfo: out}, nil
+	return &dto.GetUsersInfoResp{UsersInfo: appendSelfGuestIfRequested(out)}, nil
 }
 
 // RegisterUser creates a new active user account with an allocated 8-digit userID and bcrypt password hash.
@@ -162,6 +191,9 @@ func (s *Service) RegisterUser(ctx context.Context, req *dto.RegisterUserReq) er
 	nickname := strings.TrimSpace(req.Nickname)
 	if account == "" || nickname == "" {
 		return errs.ErrArgs.WrapMsg("account and nickname are required")
+	}
+	if strings.HasPrefix(strings.ToLower(account), model.GuestUserIDPrefix) {
+		return errs.ErrArgs.WrapMsg("account prefix guest_ is reserved")
 	}
 
 	hashed, err := password.Hash(req.Password)

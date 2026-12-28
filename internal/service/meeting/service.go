@@ -66,9 +66,10 @@ type InviteCoordinator interface {
 	ClearUserDevicePushTokens(ctx context.Context, userID string, deviceIDs []string)
 }
 
-// UserAgentRevoker revokes live and pre-issued AI room agent tokens owned by a user in a meeting.
+// UserAgentRevoker revokes live and pre-issued AI room agent tokens owned by a user or across an entire meeting.
 type UserAgentRevoker interface {
 	RevokeUserAgentsInRoom(ctx context.Context, meetingID, ownerUserID string) error
+	RevokeRoomAgents(ctx context.Context, meetingID string) error
 }
 
 // Options configures a meeting Service instance.
@@ -113,10 +114,11 @@ type Service struct {
 	dirtyMeta   map[string]struct{}
 	dirtyPermMu sync.Mutex
 	dirtyPerm   map[string]struct{}
-	memSessMu   sync.RWMutex
-	memSessions map[string]string
-	memKicked   map[string]struct{}
-	patrolMu    sync.Mutex
+	memSessMu          sync.RWMutex
+	memSessions        map[string]string
+	memKicked          map[string]struct{}
+	memKickedByMeeting map[string]map[string]struct{}
+	patrolMu           sync.Mutex
 	roomLocks   [roomLockShardCount]sync.Mutex
 }
 
@@ -183,6 +185,18 @@ func (s *Service) revokeUserAgentsInRoom(ctx context.Context, meetingID, userID 
 			zap.Error(err),
 			zap.String("meetingID", meetingID),
 			zap.String("userID", userID),
+		)
+	}
+}
+
+func (s *Service) revokeRoomAgents(ctx context.Context, meetingID string) {
+	if s == nil || s.agentRevoker == nil || strings.TrimSpace(meetingID) == "" {
+		return
+	}
+	if err := s.agentRevoker.RevokeRoomAgents(ctx, meetingID); err != nil {
+		logger.FromContext(ctx, s.log).Warn("revoke room agents failed",
+			zap.Error(err),
+			zap.String("meetingID", meetingID),
 		)
 	}
 }
@@ -300,7 +314,7 @@ func cleanInvitees(values []string, creatorUserID string) []string {
 	out := make([]string, 0, len(values))
 	for _, v := range values {
 		v = strings.TrimSpace(v)
-		if v == "" || v == creatorUserID {
+		if v == "" || v == creatorUserID || model.IsGuestUserID(v) {
 			continue
 		}
 		if _, dup := seen[v]; dup {
@@ -566,6 +580,12 @@ func (s *Service) clearParticipantSession(ctx context.Context, meetingID, userID
 	s.memSessMu.Unlock()
 }
 
+func meetingKickedUsersSetKey(meetingID string) string {
+	return "om:meeting:kicked_users:" + meetingID
+}
+
+const meetingKickedUsersSetTTL = 30 * 24 * time.Hour
+
 func (s *Service) markParticipantKicked(ctx context.Context, meetingID, userID string) error {
 	if s == nil || meetingID == "" || userID == "" {
 		return nil
@@ -574,6 +594,9 @@ func (s *Service) markParticipantKicked(ctx context.Context, meetingID, userID s
 		if err := s.rdb.Set(ctx, rediskeys.MeetingKickedParticipantKey(meetingID, userID), "1", participantSessionTTL).Err(); err != nil {
 			return errs.WrapMsg(err, "mark participant kicked failed")
 		}
+		setKey := meetingKickedUsersSetKey(meetingID)
+		_ = s.rdb.SAdd(ctx, setKey, userID).Err()
+		_ = s.rdb.Expire(ctx, setKey, meetingKickedUsersSetTTL).Err()
 		return nil
 	}
 	s.memSessMu.Lock()
@@ -581,6 +604,13 @@ func (s *Service) markParticipantKicked(ctx context.Context, meetingID, userID s
 		s.memKicked = make(map[string]struct{})
 	}
 	s.memKicked[participantSessionMemKey(meetingID, userID)] = struct{}{}
+	if s.memKickedByMeeting == nil {
+		s.memKickedByMeeting = make(map[string]map[string]struct{})
+	}
+	if s.memKickedByMeeting[meetingID] == nil {
+		s.memKickedByMeeting[meetingID] = make(map[string]struct{})
+	}
+	s.memKickedByMeeting[meetingID][userID] = struct{}{}
 	s.memSessMu.Unlock()
 	return nil
 }
@@ -614,11 +644,67 @@ func (s *Service) clearParticipantKicked(ctx context.Context, meetingID, userID 
 				zap.String("userID", userID),
 			)
 		}
-		return
+		_ = s.rdb.SRem(ctx, meetingKickedUsersSetKey(meetingID), userID).Err()
 	}
 	s.memSessMu.Lock()
 	delete(s.memKicked, participantSessionMemKey(meetingID, userID))
+	if byMeeting := s.memKickedByMeeting[meetingID]; byMeeting != nil {
+		delete(byMeeting, userID)
+		if len(byMeeting) == 0 {
+			delete(s.memKickedByMeeting, meetingID)
+		}
+	}
 	s.memSessMu.Unlock()
+}
+
+func (s *Service) clearAllMeetingKickBlocks(ctx context.Context, meetingID string, seedUsers map[string]struct{}) {
+	if s == nil || meetingID == "" {
+		return
+	}
+	targets := make(map[string]struct{}, len(seedUsers))
+	for uid := range seedUsers {
+		if uid != "" {
+			targets[uid] = struct{}{}
+		}
+	}
+	if s.rdb != nil {
+		if kickedMembers, err := s.rdb.SMembers(ctx, meetingKickedUsersSetKey(meetingID)).Result(); err == nil {
+			for _, uid := range kickedMembers {
+				if uid != "" {
+					targets[uid] = struct{}{}
+				}
+			}
+		}
+	}
+	s.memSessMu.RLock()
+	for uid := range s.memKickedByMeeting[meetingID] {
+		if uid != "" {
+			targets[uid] = struct{}{}
+		}
+	}
+	s.memSessMu.RUnlock()
+	for uid := range targets {
+		s.clearParticipantKickedAndAdmissionBlock(ctx, meetingID, uid)
+	}
+	if s.rdb != nil {
+		_ = s.rdb.Del(ctx, meetingKickedUsersSetKey(meetingID)).Err()
+	}
+}
+
+func (s *Service) clearParticipantKickedAndAdmissionBlock(ctx context.Context, meetingID, userID string) {
+	if s == nil || meetingID == "" || userID == "" {
+		return
+	}
+	s.clearParticipantKicked(ctx, meetingID, userID)
+	if s.admission != nil {
+		if err := s.admission.ClearParticipantBlock(ctx, meetingID, userID); err != nil {
+			logger.FromContext(ctx, s.log).Warn("clear participant admission block failed",
+				zap.Error(err),
+				zap.String("meetingID", meetingID),
+				zap.String("userID", userID),
+			)
+		}
+	}
 }
 
 func (s *Service) requireMatchingDirectCallSession(ctx context.Context, meetingID, userID string) error {
@@ -1046,6 +1132,20 @@ func (s *Service) lookupUsersMap(ctx context.Context, userIDs []string) (map[str
 }
 
 func (s *Service) lookupSingleUser(ctx context.Context, userID string) (*model.User, error) {
+	if model.IsGuestUserID(userID) {
+		rc := reqctx.FromContext(ctx)
+		if strings.TrimSpace(rc.UserID) == userID && strings.TrimSpace(rc.Nickname) != "" {
+			return &model.User{UserID: userID, Nickname: strings.TrimSpace(rc.Nickname)}, nil
+		}
+		if s != nil && s.users != nil {
+			if m, err := s.lookupUsersMap(ctx, []string{userID}); err == nil {
+				if u := m[userID]; u != nil {
+					return u, nil
+				}
+			}
+		}
+		return &model.User{UserID: userID, Nickname: "Guest"}, nil
+	}
 	if s == nil || s.users == nil {
 		return &model.User{UserID: userID}, nil
 	}

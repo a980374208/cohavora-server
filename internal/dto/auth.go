@@ -38,13 +38,24 @@ type LoginWithSessionReq struct {
 	ClientIP   string `json:"clientIP,omitempty"`
 }
 
-// LoginWithSessionResp represents POST /user/login output.
+// GuestLoginReq represents POST /user/guest_login input for ephemeral guest meeting sessions.
+type GuestLoginReq struct {
+	Nickname   string `json:"nickname"`
+	DeviceID   string `json:"deviceID"`
+	Platform   string `json:"platform,omitempty"`
+	DeviceName string `json:"deviceName,omitempty"`
+	AppVersion string `json:"appVersion,omitempty"`
+	ClientIP   string `json:"clientIP,omitempty"`
+}
+
+// LoginWithSessionResp represents POST /user/login and POST /user/guest_login output.
 type LoginWithSessionResp struct {
 	UserID                  string       `json:"userID"`
 	AccessToken             string       `json:"accessToken"`
 	RefreshToken            string       `json:"refreshToken"`
 	SessionID               string       `json:"sessionID"`
 	Nickname                string       `json:"nickname"`
+	IsGuest                 bool         `json:"isGuest,omitempty"`
 	TokenVersion            int64        `json:"tokenVersion"`
 	AccessTokenExpiresAtMs  int64        `json:"accessTokenExpiresAtMs"`
 	RefreshTokenExpiresAtMs int64        `json:"refreshTokenExpiresAtMs,omitempty"`
@@ -85,6 +96,8 @@ type ValidateAccessTokenResp struct {
 	PlatformGroup string `json:"platformGroup"`
 	TokenVersion  int64  `json:"tokenVersion"`
 	AuthEpoch     int64  `json:"authEpoch"`
+	IsGuest       bool   `json:"isGuest,omitempty"`
+	Nickname      string `json:"nickname,omitempty"`
 }
 
 // LogoutSessionReq represents POST /user/logout input.
