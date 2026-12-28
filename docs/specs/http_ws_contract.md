@@ -8,12 +8,12 @@
 
 | Port | Role | Route Count | Auth Model |
 | :--- | :--- | :--- | :--- |
-| `:11102` | Public Business HTTP API, WebSocket Event Gateway, LiveKit Webhook, Health Probes | 45 business routes + 2 health probes (`/healthz`, `/readyz`) | Per-route (`CheckToken`, `CheckTokenWS`, LiveKit Webhook JWT, or public + rate-limited) |
+| `:11102` | Public Business HTTP API, WebSocket Event Gateway, LiveKit Webhook, Desktop i18n Bundles, Health Probes | 48 business routes + 2 health probes (`/healthz`, `/readyz`) | Per-route (`CheckToken`, `CheckTokenWS`, LiveKit Webhook JWT, or public + rate-limited) |
 | `:11022` | Admin Console Web UI & Organization Management HTTP API | 19 routes (3 static UI + 2 public auth + 14 founder-only) | `RequireFounder` (allowlisted `orgFounders` + isolated `om:admin:token:<userID>` JWT) |
 | `:17880` | Protected LiveKit Signaling Admission Reverse Proxy | 4 endpoints (2 families + `/validate` + `OPTIONS` preflight) | LiveKit HS256 JWT + Redis admission generation lock (`om:lk:admission:<hash>`) |
 | `:21100` | Unified Prometheus Scrape Endpoint | 1 endpoint (`GET /metrics`) | Unauthenticated metrics scrape (bind/firewall protected in production) |
 
-> Total legacy HTTP/WS routes preserved across `:11102` and `:11022`: **45 + 19 = 64**, plus **2** new probe endpoints (`/healthz`, `/readyz`) on `:11102`, **4** signaling proxy endpoints on `:17880`, and **1** metrics endpoint on `:21100`.
+> Total HTTP/WS routes preserved across `:11102` and `:11022`: **48 + 19 = 67**, plus **2** probe endpoints (`/healthz`, `/readyz`) on `:11102`, **4** signaling proxy endpoints on `:17880`, and **1** metrics endpoint on `:21100`.
 
 ---
 
@@ -102,6 +102,7 @@
 | `loginLimiter` | `POST /user/login` | Fixed window IP limiter: **120 req / 1 min** per client IP (`c.ClientIP()` / `RemoteAddr`) | In-memory | `65536` buckets (fail closed on full non-expired table) |
 | `refreshLimiter` | `POST /user/refresh_token` | `DualBucketLimiter`: **10 req / 1 min** per fine key (`deviceID`, else first 16 hex chars of `SHA256(refreshToken)`) AND **600 req / 1 min** per client IP | Redis atomic Lua `INCR` + `PEXPIRE` (`om:rl:refresh:k:<id>`, `om:rl:refresh:ip:<ip>`), falling back to in-memory | `65536` in-memory buckets |
 | `adminAuthLimiter` | `POST /admin/login`, `POST /admin/user/register` | Fixed window IP limiter: **20 req / 1 min** per client IP | In-memory | `65536` buckets |
+| `i18nDownloadLimiter` | `GET /downloads/i18n/*` (only mounted when `server.public.i18nDir` is non-empty) | Fixed window IP limiter: **120 req / 1 min** per client IP | Redis atomic Lua with in-memory fallback | `65536` in-memory buckets |
 
 ---
 
@@ -187,7 +188,7 @@ The wire error codes below are frozen across Windows, Android, HarmonyOS, and se
 
 ## 6. Complete Route Inventory (64 Legacy + 2 Health + 4 Proxy + 1 Metrics)
 
-### 6.1 `:11102` Public Business HTTP & WS Surface (45 + 2 routes)
+### 6.1 `:11102` Public Business HTTP & WS Surface (48 + 2 routes)
 
 #### Health Probes (2 new routes)
 | # | Method | Path | Auth | Notes |
@@ -242,6 +243,12 @@ The wire error codes below are frozen across Windows, Android, HarmonyOS, and se
 | :--- | :--- | :--- | :--- | :--- |
 | 27 | `GET` | `/ws/events` | `CheckTokenWS` | Query: `?since_seq=<int64>`. Upgrades to WebSocket; emits `hello_ok` + real-time events (see Section 8). |
 | 28 | `POST` | `/webhook/livekit` | LiveKit JWT (`Authorization`) | Verifies LiveKit webhook signature (`503` if unconfigured, `401` if invalid, `500` on processing failure, `200` on success/dedup). Ignores AI agent participants; updates `om:presence:meeting:<userID>`. |
+
+#### Desktop Translation Bundles (2 public read-only routes)
+| # | Method | Path | Auth / Limiter | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| D1 | `GET` | `/downloads/i18n/manifest.json` | Public + `i18nDownloadLimiter` (120/min/IP when `i18nDir` enabled) | Serves `manifest.json` from `server.public.i18nDir` (`404` when unconfigured/empty; `<= 1 MiB`, in-memory SHA-256 `ETag` cache, `Cache-Control: no-cache`, `nosniff`). |
+| D2 | `GET` | `/downloads/i18n/:filename` | Public + `i18nDownloadLimiter` (120/min/IP when `i18nDir` enabled) | Serves validated `(cohavora\|qt)_<lang>.qm` catalogs using Go 1.22 safe path validation (`EvalSymlinks` + `Rel` + `Lstat` + `SameFile`; `400` invalid name, `404` missing/empty/unconfigured, `<= 4 MiB`, in-memory SHA-256 `ETag` cache, `Cache-Control: public, max-age=60, must-revalidate`, `nosniff`). |
 
 #### `/meeting` Group (17 routes, all `CheckToken`)
 | # | Method | Path | Request / Response Contract |

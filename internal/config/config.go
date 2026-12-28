@@ -80,6 +80,7 @@ type ListenerConfig struct {
 	ListenIP       string   `yaml:"listenIP"`
 	Port           int      `yaml:"port"`
 	TrustedProxies []string `yaml:"trustedProxies"`
+	I18nDir        string   `yaml:"i18nDir"`
 }
 
 // AdminListenerConfig configures the embedded admin API listener and founder allowlist.
@@ -368,6 +369,9 @@ func (c *Config) applyEnvOverrides() {
 			c.Server.Public.TrustedProxies = proxies
 		}
 	}
+	if v := strings.TrimSpace(os.Getenv("COHAVORA_PUBLIC_I18N_DIR")); v != "" {
+		c.Server.Public.I18nDir = v
+	}
 	if v := strings.TrimSpace(os.Getenv("COHAVORA_ADMIN_TRUSTED_PROXIES")); v != "" {
 		if proxies := appendUniqueCSV(nil, v); len(proxies) > 0 {
 			c.Server.Admin.TrustedProxies = proxies
@@ -466,6 +470,7 @@ func (c *Config) Normalized() *Config {
 	out := *c
 
 	out.Server.Public.TrustedProxies = cloneStrings(c.Server.Public.TrustedProxies)
+	out.Server.Public.I18nDir = strings.TrimSpace(c.Server.Public.I18nDir)
 	out.Server.Admin.TrustedProxies = cloneStrings(c.Server.Admin.TrustedProxies)
 	out.Server.Admin.OrgFounders = cleanNonEmptyStrings(c.Server.Admin.OrgFounders)
 
@@ -611,6 +616,9 @@ func (c *Config) Validate(mode string) error {
 	if needPublic {
 		if err := registerPort("server.public", norm.Server.Public.Port); err != nil {
 			return err
+		}
+		if strings.ContainsRune(norm.Server.Public.I18nDir, '\x00') {
+			return errors.New("server.public.i18nDir must not contain NUL bytes")
 		}
 		if err := norm.Auth.PublicToken.ValidateSigningSecrets(); err != nil {
 			return fmt.Errorf("auth.publicToken: %w", err)

@@ -446,8 +446,8 @@ func TestMountedRouteSurfaceCounts(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	pubEngine := gin.New()
 	publichttp.RegisterRoutes(pubEngine, publichttp.RouterDeps{})
-	if got := len(pubEngine.Routes()); got != 46 {
-		t.Fatalf("public business route count = %d, want 46", got)
+	if got := len(pubEngine.Routes()); got != 48 {
+		t.Fatalf("public business route count = %d, want 48", got)
 	}
 
 	admEngine := gin.New()

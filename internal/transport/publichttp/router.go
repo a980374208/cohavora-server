@@ -5,6 +5,7 @@ package publichttp
 
 import (
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -42,6 +43,8 @@ type RouterDeps struct {
 	MeetingCreateLimiter   *mw.DualBucketLimiter
 	MeetingJoinLimiter     *mw.DualBucketLimiter
 	MeetingTokenLimiter    *mw.DualBucketLimiter
+	I18nDir                string
+	I18nDownloadLimiter    *mw.IPRateLimiter
 	LiveKitAPIKey          string
 	LiveKitAPISecret       string
 	Logger                 *zap.Logger
@@ -66,7 +69,7 @@ func unavailableWSAuth() gin.HandlerFunc {
 	}
 }
 
-// RegisterRoutes mounts CORS, operationID parsing, and all 46 public business HTTP/WS routes on engine.
+// RegisterRoutes mounts CORS, operationID parsing, and all 48 public business HTTP/WS routes on engine.
 // Health probes (/healthz, /readyz) are owned by server.Runtime and are intentionally not registered here.
 func RegisterRoutes(engine *gin.Engine, deps RouterDeps) {
 	if engine == nil {
@@ -144,6 +147,10 @@ func RegisterRoutes(engine *gin.Engine, deps RouterDeps) {
 	if meetingTokenLimiter == nil {
 		meetingTokenLimiter = mw.NewDualBucketLimiter(deps.Redis, "meeting_token", 60, 600, time.Minute)
 	}
+	i18nDownloadLimiter := deps.I18nDownloadLimiter
+	if i18nDownloadLimiter == nil {
+		i18nDownloadLimiter = mw.NewRedisIPRateLimiter(deps.Redis, "i18n_download", 120, time.Minute)
+	}
 
 	webhookSvc := deps.WebhookService
 	if webhookSvc == nil {
@@ -219,6 +226,17 @@ func RegisterRoutes(engine *gin.Engine, deps RouterDeps) {
 	}
 	engine.GET("/ws/events", checkTokenWS, wsHandle)
 	engine.POST("/webhook/livekit", webhookHandler.HandleWebhook)
+
+	// Static desktop translation bundles (2 public read-only routes)
+	i18nHandler := NewI18nHandler(deps.I18nDir)
+	i18nGroup := engine.Group("/downloads/i18n")
+	if strings.TrimSpace(deps.I18nDir) != "" {
+		i18nGroup.Use(i18nDownloadLimiter.Middleware())
+	}
+	{
+		i18nGroup.GET("/manifest.json", i18nHandler.ServeManifest)
+		i18nGroup.GET("/:filename", i18nHandler.ServeCatalog)
+	}
 
 	// /meeting group (17 routes)
 	meetingGroup := engine.Group("/meeting")

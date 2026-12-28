@@ -588,6 +588,7 @@ func BuildRuntimeWithDeps(
 			PasswordLimiter:     passwordLimiter,
 			MeetingJoinLimiter:  meetingJoinLimiter,
 			MeetingTokenLimiter: meetingTokenLimiter,
+			I18nDir:             norm.Server.Public.I18nDir,
 			LiveKitAPIKey:       norm.LiveKit.APIKey,
 			LiveKitAPISecret: norm.LiveKit.APISecret,
 			Logger:           log,

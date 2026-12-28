@@ -272,11 +272,11 @@ func newPublicTestRouter(t *testing.T) (*gin.Engine, string, *fakeAuthAndValidat
 	return engine, tok, authSvc, userSvc, meetingSvc, wsGW
 }
 
-func TestPublicRouter_RegistersExact46BusinessRoutesWithoutHealthProbes(t *testing.T) {
+func TestPublicRouter_RegistersExact48BusinessRoutesWithoutHealthProbes(t *testing.T) {
 	engine, _, _, _, _, _ := newPublicTestRouter(t)
 	routes := engine.Routes()
-	if len(routes) != 46 {
-		t.Fatalf("registered route count = %d, want 46", len(routes))
+	if len(routes) != 48 {
+		t.Fatalf("registered route count = %d, want 48", len(routes))
 	}
 
 	want := map[string]string{
@@ -309,6 +309,8 @@ func TestPublicRouter_RegistersExact46BusinessRoutesWithoutHealthProbes(t *testi
 		"POST /call/active":                           "",
 		"GET /ws/events":                              "",
 		"POST /webhook/livekit":                       "",
+		"GET /downloads/i18n/manifest.json":           "",
+		"GET /downloads/i18n/:filename":               "",
 		"POST /meeting/book_meeting":                  "",
 		"POST /meeting/create_immediate_meeting":      "",
 		"POST /meeting/join_meeting":                  "",

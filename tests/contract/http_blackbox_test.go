@@ -75,6 +75,10 @@ var publicBusinessRoutes = []routeSpec{
 	{http.MethodGet, "/ws/events"},
 	{http.MethodPost, "/webhook/livekit"},
 
+	// Desktop translation bundles (2)
+	{http.MethodGet, "/downloads/i18n/manifest.json"},
+	{http.MethodGet, "/downloads/i18n/:filename"},
+
 	// /meeting (17)
 	{http.MethodPost, "/meeting/book_meeting"},
 	{http.MethodPost, "/meeting/create_immediate_meeting"},
@@ -143,8 +147,8 @@ func assertUniqueRoutes(t *testing.T, label string, routes []routeSpec) {
 }
 
 func TestRouteManifestFrozen(t *testing.T) {
-	if len(publicBusinessRoutes) != 46 {
-		t.Fatalf("public business route count = %d, want 46", len(publicBusinessRoutes))
+	if len(publicBusinessRoutes) != 48 {
+		t.Fatalf("public business route count = %d, want 48", len(publicBusinessRoutes))
 	}
 	if len(publicProbeRoutes) != 2 {
 		t.Fatalf("public probe route count = %d, want 2", len(publicProbeRoutes))
@@ -152,8 +156,8 @@ func TestRouteManifestFrozen(t *testing.T) {
 	if len(adminBusinessRoutes) != 19 {
 		t.Fatalf("admin business route count = %d, want 19", len(adminBusinessRoutes))
 	}
-	if total := len(publicBusinessRoutes) + len(adminBusinessRoutes); total != 65 {
-		t.Fatalf("total business route count = %d, want 65", total)
+	if total := len(publicBusinessRoutes) + len(adminBusinessRoutes); total != 67 {
+		t.Fatalf("total business route count = %d, want 67", total)
 	}
 
 	allPublic := append(append([]routeSpec(nil), publicBusinessRoutes...), publicProbeRoutes...)

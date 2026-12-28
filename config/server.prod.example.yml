@@ -13,6 +13,9 @@ server:
     listenIP: "0.0.0.0"
     port: 11102
     trustedProxies: []
+    # Optional directory hosting desktop translation manifest.json and *.qm files
+    # served at GET /downloads/i18n/* (override via COHAVORA_PUBLIC_I18N_DIR).
+    i18nDir: ""
   admin:
     listenIP: "0.0.0.0"
     port: 11022
