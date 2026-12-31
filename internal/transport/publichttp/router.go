@@ -30,6 +30,8 @@ type RouterDeps struct {
 	CallService            CallService
 	MeetingService         MeetingService
 	AgentService           AgentService
+	GuildService           GuildService
+	DirectMessageService   DirectMessageService
 	WebhookService         WebhookService
 	WSGateway              WSGatewayHandler
 	Redis                  goredis.UniversalClient
@@ -40,10 +42,16 @@ type RouterDeps struct {
 	CallStartLimiter       *mw.DualBucketLimiter
 	DirectorySearchLimiter *mw.DualBucketLimiter
 	ContactRequestLimiter  *mw.DualBucketLimiter
-	MeetingCreateLimiter   *mw.DualBucketLimiter
-	MeetingJoinLimiter     *mw.DualBucketLimiter
-	MeetingTokenLimiter    *mw.DualBucketLimiter
-	I18nDir                string
+	MeetingCreateLimiter    *mw.DualBucketLimiter
+	MeetingJoinLimiter      *mw.DualBucketLimiter
+	MeetingTokenLimiter     *mw.DualBucketLimiter
+	GuildCreateLimiter      *mw.DualBucketLimiter
+	GuildJoinLimiter        *mw.DualBucketLimiter
+	ChannelMsgSendLimiter   *mw.DualBucketLimiter
+	ChannelMsgSearchLimiter *mw.DualBucketLimiter
+	DmSendLimiter           *mw.DualBucketLimiter
+	MediaUploadLimiter      *mw.DualBucketLimiter
+	I18nDir                 string
 	I18nDownloadLimiter    *mw.IPRateLimiter
 	LiveKitAPIKey          string
 	LiveKitAPISecret       string
@@ -69,7 +77,7 @@ func unavailableWSAuth() gin.HandlerFunc {
 	}
 }
 
-// RegisterRoutes mounts CORS, operationID parsing, and all 48 public business HTTP/WS routes on engine.
+// RegisterRoutes mounts CORS, operationID parsing, and all 83 public business HTTP/WS routes on engine.
 // Health probes (/healthz, /readyz) are owned by server.Runtime and are intentionally not registered here.
 func RegisterRoutes(engine *gin.Engine, deps RouterDeps) {
 	if engine == nil {
@@ -147,6 +155,30 @@ func RegisterRoutes(engine *gin.Engine, deps RouterDeps) {
 	if meetingTokenLimiter == nil {
 		meetingTokenLimiter = mw.NewDualBucketLimiter(deps.Redis, "meeting_token", 60, 600, time.Minute)
 	}
+	guildCreateLimiter := deps.GuildCreateLimiter
+	if guildCreateLimiter == nil {
+		guildCreateLimiter = mw.NewDualBucketLimiter(deps.Redis, "guild_create", 10, 60, time.Minute)
+	}
+	guildJoinLimiter := deps.GuildJoinLimiter
+	if guildJoinLimiter == nil {
+		guildJoinLimiter = mw.NewDualBucketLimiter(deps.Redis, "guild_join", 20, 120, time.Minute)
+	}
+	channelMsgSendLimiter := deps.ChannelMsgSendLimiter
+	if channelMsgSendLimiter == nil {
+		channelMsgSendLimiter = mw.NewDualBucketLimiter(deps.Redis, "channel_msg_send", 60, 600, time.Minute)
+	}
+	channelMsgSearchLimiter := deps.ChannelMsgSearchLimiter
+	if channelMsgSearchLimiter == nil {
+		channelMsgSearchLimiter = mw.NewDualBucketLimiter(deps.Redis, "channel_msg_search", 30, 300, time.Minute)
+	}
+	dmSendLimiter := deps.DmSendLimiter
+	if dmSendLimiter == nil {
+		dmSendLimiter = mw.NewDualBucketLimiter(deps.Redis, "dm_send", 60, 600, time.Minute)
+	}
+	mediaUploadLimiter := deps.MediaUploadLimiter
+	if mediaUploadLimiter == nil {
+		mediaUploadLimiter = mw.NewDualBucketLimiter(deps.Redis, "media_upload", 15, 90, time.Minute)
+	}
 	i18nDownloadLimiter := deps.I18nDownloadLimiter
 	if i18nDownloadLimiter == nil {
 		i18nDownloadLimiter = mw.NewRedisIPRateLimiter(deps.Redis, "i18n_download", 120, time.Minute)
@@ -154,9 +186,14 @@ func RegisterRoutes(engine *gin.Engine, deps RouterDeps) {
 
 	webhookSvc := deps.WebhookService
 	if webhookSvc == nil {
+		var callWS, guildWS WebhookService
 		if ws, ok := deps.CallService.(WebhookService); ok {
-			webhookSvc = ws
+			callWS = ws
 		}
+		if ws, ok := deps.GuildService.(WebhookService); ok {
+			guildWS = ws
+		}
+		webhookSvc = NewCompositeWebhookService(callWS, guildWS)
 	}
 
 	userHandler := NewUserHandler(deps.AuthService, deps.UserService, refreshLimiter).
@@ -168,6 +205,11 @@ func RegisterRoutes(engine *gin.Engine, deps RouterDeps) {
 	meetingHandler := NewMeetingHandler(deps.MeetingService, deps.AgentService).
 		WithRateLimiters(meetingJoinLimiter, meetingTokenLimiter).
 		WithCreateRateLimiter(meetingCreateLimiter)
+	guildHandler := NewGuildHandler(deps.GuildService).
+		WithRateLimiters(guildCreateLimiter, guildJoinLimiter, channelMsgSendLimiter, channelMsgSearchLimiter).
+		WithMediaUploadLimiter(mediaUploadLimiter)
+	dmHandler := NewDirectMessageHandler(deps.DirectMessageService).
+		WithSendRateLimiter(dmSendLimiter)
 	webhookHandler := NewLiveKitWebhookHandler(deps.LiveKitAPIKey, deps.LiveKitAPISecret, webhookSvc, deps.Logger)
 
 	// /user group (12 routes)
@@ -259,4 +301,56 @@ func RegisterRoutes(engine *gin.Engine, deps RouterDeps) {
 		meetingGroup.POST("/remove_participants", checkToken, meetingHandler.RemoveMeetingParticipants)
 		meetingGroup.POST("/set_meeting_host_info", checkToken, meetingHandler.SetMeetingHostInfo)
 	}
+
+	// /guild group (23 routes)
+	guildGroup := engine.Group("/guild", checkAccountToken)
+	{
+		guildGroup.POST("/list_joined", guildHandler.ListJoinedGuilds)
+		guildGroup.POST("/create", guildHandler.CreateGuild)
+		guildGroup.POST("/update", guildHandler.UpdateGuild)
+		guildGroup.POST("/delete", guildHandler.DeleteGuild)
+		guildGroup.POST("/join_by_invite", guildHandler.JoinByInvite)
+		guildGroup.POST("/leave", guildHandler.LeaveGuild)
+		guildGroup.POST("/kick_member", guildHandler.KickMember)
+		guildGroup.POST("/create_invite", guildHandler.CreateInvite)
+		guildGroup.POST("/list_members", guildHandler.ListMembers)
+		guildGroup.POST("/update_member_roles", guildHandler.UpdateMemberRoles)
+		guildGroup.POST("/upsert_role", guildHandler.UpsertRole)
+		guildGroup.POST("/delete_role", guildHandler.DeleteRole)
+		guildGroup.POST("/list_bans", guildHandler.ListBans)
+		guildGroup.POST("/ban_member", guildHandler.BanMember)
+		guildGroup.POST("/unban_member", guildHandler.UnbanMember)
+		guildGroup.POST("/kick_voice_member", guildHandler.KickVoiceMember)
+		guildGroup.POST("/create_channel", guildHandler.CreateChannel)
+		guildGroup.POST("/update_channel", guildHandler.UpdateChannel)
+		guildGroup.POST("/delete_channel", guildHandler.DeleteChannel)
+		guildGroup.POST("/set_pref", guildHandler.SetPref)
+		guildGroup.POST("/join_voice", guildHandler.JoinVoice)
+		guildGroup.POST("/update_voice_state", guildHandler.UpdateVoiceState)
+		guildGroup.POST("/leave_voice", guildHandler.LeaveVoice)
+	}
+
+	// /channel_msg group (6 routes)
+	channelMsgGroup := engine.Group("/channel_msg", checkAccountToken)
+	{
+		channelMsgGroup.POST("/history", guildHandler.ChannelMsgHistory)
+		channelMsgGroup.POST("/send", guildHandler.ChannelMsgSend)
+		channelMsgGroup.POST("/react", guildHandler.ChannelMsgReact)
+		channelMsgGroup.POST("/pin", guildHandler.ChannelMsgPin)
+		channelMsgGroup.POST("/delete", guildHandler.ChannelMsgDelete)
+		channelMsgGroup.POST("/search", guildHandler.ChannelMsgSearch)
+	}
+
+	// /dm group (4 routes)
+	dmGroup := engine.Group("/dm", checkAccountToken)
+	{
+		dmGroup.POST("/list_threads", dmHandler.ListThreads)
+		dmGroup.POST("/open_thread", dmHandler.OpenThread)
+		dmGroup.POST("/history", dmHandler.History)
+		dmGroup.POST("/send", dmHandler.Send)
+	}
+
+	// /media group (2 routes)
+	engine.POST("/media/upload", checkAccountToken, guildHandler.UploadMedia)
+	engine.GET("/media/:mediaId", guildHandler.GetMedia)
 }

@@ -20,27 +20,34 @@ import (
 	adminsvc "github.com/a980374208/cohavora-server/internal/service/admin"
 	agentsvc "github.com/a980374208/cohavora-server/internal/service/agent"
 	"github.com/a980374208/cohavora-server/internal/service/call"
+	dmsvc "github.com/a980374208/cohavora-server/internal/service/dm"
+	guildsvc "github.com/a980374208/cohavora-server/internal/service/guild"
 	meetingsvc "github.com/a980374208/cohavora-server/internal/service/meeting"
 	orgsvc "github.com/a980374208/cohavora-server/internal/service/org"
 	usersvc "github.com/a980374208/cohavora-server/internal/service/user"
 	"github.com/a980374208/cohavora-server/internal/repo/model"
 	"github.com/a980374208/cohavora-server/internal/transport/adminhttp"
 	"github.com/a980374208/cohavora-server/internal/transport/publichttp"
+	"github.com/a980374208/cohavora-server/internal/transport/ws"
 )
 
 // Compile-time assertions confirming adapter compatibility with transport and service contracts.
 var (
-	_ agentsvc.AgentRTC           = (*agentRTCAdapter)(nil)
-	_ push.TokenStore             = (*pushTokenStoreAdapter)(nil)
-	_ orgsvc.OrgJournalStore      = (*orgJournalAdapter)(nil)
-	_ orgsvc.OrgPageStore         = (*orgPageStoreAdapter)(nil)
-	_ adminhttp.OrgService        = (*adminOrgAdapter)(nil)
-	_ publichttp.UserAccountService = (*userAccountAdapter)(nil)
-	_ publichttp.MeetingService   = (*meetingServiceAdapter)(nil)
-	_ adminhttp.AdminService      = (*adminServiceAdapter)(nil)
-	_ adminhttp.FounderVerifier   = (*adminServiceAdapter)(nil)
-	_ adminhttp.UserImporter      = (*adminServiceAdapter)(nil)
-	_ call.CallMeetingCreator     = (*deferredMeetingCreator)(nil)
+	_ agentsvc.AgentRTC               = (*agentRTCAdapter)(nil)
+	_ push.TokenStore                 = (*pushTokenStoreAdapter)(nil)
+	_ orgsvc.OrgJournalStore          = (*orgJournalAdapter)(nil)
+	_ orgsvc.OrgPageStore             = (*orgPageStoreAdapter)(nil)
+	_ adminhttp.OrgService            = (*adminOrgAdapter)(nil)
+	_ publichttp.UserAccountService   = (*userAccountAdapter)(nil)
+	_ publichttp.MeetingService       = (*meetingServiceAdapter)(nil)
+	_ publichttp.GuildService         = (*guildsvc.Service)(nil)
+	_ publichttp.DirectMessageService = (*dmsvc.Service)(nil)
+	_ publichttp.WebhookService       = (*guildsvc.Service)(nil)
+	_ ws.GuildMembershipFinder        = (*guildsvc.Service)(nil)
+	_ adminhttp.AdminService          = (*adminServiceAdapter)(nil)
+	_ adminhttp.FounderVerifier       = (*adminServiceAdapter)(nil)
+	_ adminhttp.UserImporter          = (*adminServiceAdapter)(nil)
+	_ call.CallMeetingCreator         = (*deferredMeetingCreator)(nil)
 )
 
 type deferredMeetingCreator struct {
@@ -348,7 +355,11 @@ func convertOrgReq(req *adminhttp.ApplyOrgSnapshotReq) *orgsvc.ApplyOrgSnapshotR
 	if req == nil {
 		return &orgsvc.ApplyOrgSnapshotReq{}
 	}
-	depts := make([]orgsvc.OrgDeptPayload, 0, len(req.Departments))
+	// Omitted lists leave the tree untouched. An explicit [] requests replacement.
+	var depts []orgsvc.OrgDeptPayload
+	if req.Departments != nil {
+		depts = make([]orgsvc.OrgDeptPayload, 0, len(req.Departments))
+	}
 	for _, d := range req.Departments {
 		depts = append(depts, orgsvc.OrgDeptPayload{
 			DeptID:           d.DeptID,
@@ -361,7 +372,10 @@ func convertOrgReq(req *adminhttp.ApplyOrgSnapshotReq) *orgsvc.ApplyOrgSnapshotR
 			Version:          d.Version,
 		})
 	}
-	members := make([]orgsvc.OrgMemberPayload, 0, len(req.Members))
+	var members []orgsvc.OrgMemberPayload
+	if req.Members != nil {
+		members = make([]orgsvc.OrgMemberPayload, 0, len(req.Members))
+	}
 	for _, m := range req.Members {
 		members = append(members, orgsvc.OrgMemberPayload{
 			DeptID:    m.DeptID,

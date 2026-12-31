@@ -29,6 +29,11 @@ const (
 	liveKitWebhookTSKeyPrefix      = "om:lk:webhook:ts:"
 	callKeyStandalonePrefix        = "om:call:"
 	callKeyClusterHashTagPrefix    = "om:{call}:"
+	guildVoiceStateKeyPrefix       = "om:guild:vc_state:"
+	userActiveVoiceKeyPrefix       = "om:user:active_vc:"
+	guildVoiceChannelLockPrefix    = "om:lock:guild:vc:"
+	guildVoiceActiveGuildsKey      = "om:guild:vc_active_guilds"
+	guildVoicePatrolLockKey        = "om:lock:guild:vc_patrol"
 )
 
 // UserInfoKey returns the Redis cache-aside key for a user record indexed by userID.
@@ -153,4 +158,29 @@ func LiveKitWebhookEventKey(eventID string) string {
 // LiveKitWebhookTimestampKey returns the monotonic timestamp guard key for LiveKit participant webhooks.
 func LiveKitWebhookTimestampKey(roomName, identity string) string {
 	return liveKitWebhookTSKeyPrefix + roomName + ":" + identity
+}
+
+// GuildVoiceStateKey returns the Redis hash key caching live voice states for guildID (`om:guild:vc_state:<guildID>`).
+func GuildVoiceStateKey(guildID string) string {
+	return guildVoiceStateKeyPrefix + guildID
+}
+
+// UserActiveVoiceKey returns the Redis string key tracking a user's single active voice channel (`om:user:active_vc:<userID>`).
+func UserActiveVoiceKey(userID string) string {
+	return userActiveVoiceKeyPrefix + userID
+}
+
+// GuildVoiceChannelLockKey returns the distributed lock key serializing voice channel capacity and state transitions (`om:lock:guild:vc:<guildID>:<channelID>`).
+func GuildVoiceChannelLockKey(guildID, channelID string) string {
+	return guildVoiceChannelLockPrefix + guildID + ":" + channelID
+}
+
+// GuildVoiceActiveGuildsKey returns the Redis set key tracking guildIDs with active voice states (`om:guild:vc_active_guilds`).
+func GuildVoiceActiveGuildsKey() string {
+	return guildVoiceActiveGuildsKey
+}
+
+// GuildVoicePatrolLockKey returns the distributed lease lock key for the guild voice patrol worker (`om:lock:guild:vc_patrol`).
+func GuildVoicePatrolLockKey() string {
+	return guildVoicePatrolLockKey
 }

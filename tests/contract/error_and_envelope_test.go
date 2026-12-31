@@ -69,6 +69,15 @@ func TestFrozenErrorCodesAndHelpers(t *testing.T) {
 		{"CallAlreadyEndedError", errs.CallAlreadyEndedError, 310003},
 		{"CallPermissionDeniedError", errs.CallPermissionDeniedError, 310004},
 
+		{"GuildNotFoundError", errs.GuildNotFoundError, 320001},
+		{"GuildInviteInvalidError", errs.GuildInviteInvalidError, 320002},
+		{"GuildPermissionDeniedError", errs.GuildPermissionDeniedError, 320003},
+		{"ChannelNotFoundError", errs.ChannelNotFoundError, 320004},
+		{"VoiceChannelFullError", errs.VoiceChannelFullError, 320005},
+		{"DmBlockedByPrivacyError", errs.DmBlockedByPrivacyError, 320006},
+		{"GuildOwnerCannotLeaveError", errs.GuildOwnerCannotLeaveError, 320007},
+		{"ChannelPasswordError", errs.ChannelPasswordError, 320008},
+
 		{"DatabaseError", errs.DatabaseError, 900002},
 		{"NetworkError", errs.NetworkError, 900004},
 		{"DataError", errs.DataError, 900007},

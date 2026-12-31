@@ -97,6 +97,49 @@ var publicBusinessRoutes = []routeSpec{
 	{http.MethodPost, "/meeting/modify_meeting_participant_name"},
 	{http.MethodPost, "/meeting/remove_participants"},
 	{http.MethodPost, "/meeting/set_meeting_host_info"},
+
+	// /guild (23)
+	{http.MethodPost, "/guild/list_joined"},
+	{http.MethodPost, "/guild/create"},
+	{http.MethodPost, "/guild/update"},
+	{http.MethodPost, "/guild/delete"},
+	{http.MethodPost, "/guild/join_by_invite"},
+	{http.MethodPost, "/guild/leave"},
+	{http.MethodPost, "/guild/kick_member"},
+	{http.MethodPost, "/guild/create_invite"},
+	{http.MethodPost, "/guild/list_members"},
+	{http.MethodPost, "/guild/update_member_roles"},
+	{http.MethodPost, "/guild/upsert_role"},
+	{http.MethodPost, "/guild/delete_role"},
+	{http.MethodPost, "/guild/list_bans"},
+	{http.MethodPost, "/guild/ban_member"},
+	{http.MethodPost, "/guild/unban_member"},
+	{http.MethodPost, "/guild/kick_voice_member"},
+	{http.MethodPost, "/guild/create_channel"},
+	{http.MethodPost, "/guild/update_channel"},
+	{http.MethodPost, "/guild/delete_channel"},
+	{http.MethodPost, "/guild/set_pref"},
+	{http.MethodPost, "/guild/join_voice"},
+	{http.MethodPost, "/guild/update_voice_state"},
+	{http.MethodPost, "/guild/leave_voice"},
+
+	// /channel_msg (6)
+	{http.MethodPost, "/channel_msg/history"},
+	{http.MethodPost, "/channel_msg/send"},
+	{http.MethodPost, "/channel_msg/react"},
+	{http.MethodPost, "/channel_msg/pin"},
+	{http.MethodPost, "/channel_msg/delete"},
+	{http.MethodPost, "/channel_msg/search"},
+
+	// /dm (4)
+	{http.MethodPost, "/dm/list_threads"},
+	{http.MethodPost, "/dm/open_thread"},
+	{http.MethodPost, "/dm/history"},
+	{http.MethodPost, "/dm/send"},
+
+	// /media (2)
+	{http.MethodPost, "/media/upload"},
+	{http.MethodGet, "/media/:mediaId"},
 }
 
 var publicProbeRoutes = []routeSpec{
@@ -147,8 +190,8 @@ func assertUniqueRoutes(t *testing.T, label string, routes []routeSpec) {
 }
 
 func TestRouteManifestFrozen(t *testing.T) {
-	if len(publicBusinessRoutes) != 48 {
-		t.Fatalf("public business route count = %d, want 48", len(publicBusinessRoutes))
+	if len(publicBusinessRoutes) != 83 {
+		t.Fatalf("public business route count = %d, want 83", len(publicBusinessRoutes))
 	}
 	if len(publicProbeRoutes) != 2 {
 		t.Fatalf("public probe route count = %d, want 2", len(publicProbeRoutes))
@@ -156,8 +199,8 @@ func TestRouteManifestFrozen(t *testing.T) {
 	if len(adminBusinessRoutes) != 19 {
 		t.Fatalf("admin business route count = %d, want 19", len(adminBusinessRoutes))
 	}
-	if total := len(publicBusinessRoutes) + len(adminBusinessRoutes); total != 67 {
-		t.Fatalf("total business route count = %d, want 67", total)
+	if total := len(publicBusinessRoutes) + len(adminBusinessRoutes); total != 102 {
+		t.Fatalf("total business route count = %d, want 102", total)
 	}
 
 	allPublic := append(append([]routeSpec(nil), publicBusinessRoutes...), publicProbeRoutes...)

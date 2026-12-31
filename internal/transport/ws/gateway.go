@@ -36,12 +36,16 @@ import (
 const (
 	maxViewportWatch   = 200
 	maxFixedWatch      = 500
+	maxGuildWatch      = 200
 	presenceBatchTick  = 200 * time.Millisecond
 	writeWait          = 10 * time.Second
 	pongWait           = 55 * time.Second
-	closeCodeKicked    = 4001
-	maxInboundMsgBytes = 64 * 1024
-	maxAckCallIDLen    = 128
+	closeCodeKicked        = 4001
+	maxInboundMsgBytes     = 64 * 1024
+	maxAckCallIDLen        = 128
+	guildPresSemCapacity   = 16
+	userGuildsCacheTTL     = 15 * time.Second
+	userGuildsCacheMaxSize = 10000
 )
 
 const (
@@ -73,6 +77,14 @@ type PresenceAuthorizer interface {
 	FilterWatchablePresenceTargets(ctx context.Context, viewerUserID string, targetUserIDs []string) (map[string]struct{}, error)
 }
 
+// GuildMembershipFinder resolves joined guilds on connect and authorizes `guild.watch`
+// and co-member `presence.watch` subscriptions.
+type GuildMembershipFinder interface {
+	ListJoinedGuildIDs(ctx context.Context, userID string) ([]string, error)
+	FilterMemberGuildIDs(ctx context.Context, userID string, guildIDs []string) (map[string]struct{}, error)
+	FilterCoMemberUserIDs(ctx context.Context, viewerUserID string, candidateUserIDs []string) (map[string]struct{}, error)
+}
+
 type pendingAcceptedCallRecoverer interface {
 	PeekPendingAcceptedCall(ctx context.Context, userID, sessionID string) (json.RawMessage, error)
 	AckPendingAcceptedCall(ctx context.Context, userID, sessionID, callID string) error
@@ -84,6 +96,7 @@ type Options struct {
 	EventHub           *events.Hub
 	CallFinder         ActiveCallFinder
 	PresenceAuthorizer PresenceAuthorizer
+	GuildMemberships   GuildMembershipFinder
 	Sessions           SessionValidator
 	TokenConfig        config.TokenConfig
 	Metrics            *metrics.Registry
@@ -102,6 +115,8 @@ type clientFrame struct {
 	ManualStatus string   `json:"manualStatus,omitempty"`
 	FixedUserIDs []string `json:"fixedUserIDs,omitempty"`
 	UserIDs      []string `json:"userIDs,omitempty"`
+	GuildIDs     []string `json:"guildIDs,omitempty"`
+	GuildIDsAlt  []string `json:"guildIds,omitempty"`
 }
 
 type clientConn struct {
@@ -126,6 +141,9 @@ type clientConn struct {
 	// indexedWatches mirrors the targets registered for this conn in Gateway.watchers.
 	// Guarded exclusively by Gateway.mu (never acquire watchMu under Gateway.mu).
 	indexedWatches map[string]struct{}
+	// indexedGuilds mirrors the guild IDs registered for this conn in Gateway.guildWatchers.
+	// Guarded exclusively by Gateway.mu.
+	indexedGuilds map[string]struct{}
 
 	presMu      sync.Mutex
 	pendingPres map[string]events.PresenceRecord
@@ -233,15 +251,22 @@ func (c *clientConn) enqueue(raw []byte) {
 	c.enqueueDirect(raw)
 }
 
-func (c *clientConn) completeHandshake(helloEnv []byte, latestSeq int64) {
+func (c *clientConn) completeHandshake(helloEnv []byte, latestSeq int64) bool {
 	c.handshakeMu.Lock()
 	defer c.handshakeMu.Unlock()
+	select {
+	case <-c.closeCh:
+		c.preHelloFrames = nil
+		c.handshaking = false
+		return false
+	default:
+	}
 	buffered := c.preHelloFrames
 	c.preHelloFrames = nil
 	c.handshaking = false
 
 	if !c.enqueueDirect(helloEnv) {
-		return
+		return false
 	}
 	for _, raw := range buffered {
 		var env events.Envelope
@@ -249,32 +274,45 @@ func (c *clientConn) completeHandshake(helloEnv []byte, latestSeq int64) {
 			continue
 		}
 		if !c.enqueueDirect(raw) {
-			return
+			return false
 		}
 	}
+	return true
+}
+
+type cachedUserGuilds struct {
+	guildIDs  []string
+	expiresAt time.Time
 }
 
 // Gateway manages WebSocket event connections, sharded Redis Pub/Sub fan-out, and presence watches.
 type Gateway struct {
-	gatewayID    string
-	rdb          goredis.UniversalClient
-	eventHub     *events.Hub
-	calls        ActiveCallFinder
-	presenceAuth PresenceAuthorizer
-	sessions     SessionValidator
-	tokCfg       config.TokenConfig
-	metrics      *metrics.Registry
-	log          *zap.Logger
-	ctx          context.Context
-	cancel       context.CancelFunc
+	gatewayID        string
+	rdb              goredis.UniversalClient
+	eventHub         *events.Hub
+	calls            ActiveCallFinder
+	presenceAuth     PresenceAuthorizer
+	guildMemberships GuildMembershipFinder
+	sessions         SessionValidator
+	tokCfg           config.TokenConfig
+	metrics          *metrics.Registry
+	log              *zap.Logger
+	ctx              context.Context
+	cancel           context.CancelFunc
 
 	subReady     chan struct{}
 	subReadyOnce sync.Once
 
-	mu       sync.RWMutex
-	closed   bool
-	conns    map[string]map[string]*clientConn // userID -> connID -> conn
-	watchers map[string]map[*clientConn]struct{}
+	mu             sync.RWMutex
+	closed         bool
+	conns          map[string]map[string]*clientConn // userID -> connID -> conn
+	watchers       map[string]map[*clientConn]struct{}
+	guildWatchers  map[string]map[*clientConn]struct{}
+	userGuildEpoch map[string]uint64
+
+	guildPresSem    chan struct{}
+	userGuildsMu    sync.RWMutex
+	userGuildsCache map[string]cachedUserGuilds
 
 	orgPruneMu      sync.Mutex
 	orgPruneRunning bool
@@ -297,20 +335,25 @@ func NewGateway(opts Options) *Gateway {
 		subReady = make(chan struct{})
 	}
 	gw := &Gateway{
-		gatewayID:    "gw_" + uuid.New().String()[:8],
-		rdb:          opts.Redis,
-		eventHub:     hub,
-		calls:        opts.CallFinder,
-		presenceAuth: opts.PresenceAuthorizer,
-		sessions:     opts.Sessions,
-		tokCfg:       opts.TokenConfig,
-		metrics:      opts.Metrics,
-		log:          log,
-		ctx:          ctx,
-		cancel:       cancel,
-		subReady:     subReady,
-		conns:        make(map[string]map[string]*clientConn),
-		watchers:     make(map[string]map[*clientConn]struct{}),
+		gatewayID:        "gw_" + uuid.New().String()[:8],
+		rdb:              opts.Redis,
+		eventHub:         hub,
+		calls:            opts.CallFinder,
+		presenceAuth:     opts.PresenceAuthorizer,
+		guildMemberships: opts.GuildMemberships,
+		sessions:         opts.Sessions,
+		tokCfg:           opts.TokenConfig,
+		metrics:          opts.Metrics,
+		log:              log,
+		ctx:              ctx,
+		cancel:           cancel,
+		subReady:         subReady,
+		conns:            make(map[string]map[string]*clientConn),
+		watchers:         make(map[string]map[*clientConn]struct{}),
+		guildWatchers:    make(map[string]map[*clientConn]struct{}),
+		userGuildEpoch:   make(map[string]uint64),
+		guildPresSem:     make(chan struct{}, guildPresSemCapacity),
+		userGuildsCache:  make(map[string]cachedUserGuilds),
 	}
 	if opts.Redis != nil {
 		safe.Go(ctx, log, "ws-global-pubsub", gw.onPanic, func(context.Context) {
@@ -386,10 +429,12 @@ func (g *Gateway) Close() {
 		for _, conn := range userConns {
 			active = append(active, conn)
 			conn.indexedWatches = nil
+			conn.indexedGuilds = nil
 		}
 	}
 	g.conns = make(map[string]map[string]*clientConn)
 	g.watchers = make(map[string]map[*clientConn]struct{})
+	g.guildWatchers = make(map[string]map[*clientConn]struct{})
 	g.updateConnMetricLocked()
 	g.mu.Unlock()
 
@@ -422,15 +467,20 @@ func (g *Gateway) handlePubSubMessage(msg *goredis.Message) {
 		if evt, ok := events.ParseShardedUserEventFull([]byte(msg.Payload)); ok {
 			g.deliverToUserRouted(evt.UserID, []byte(evt.Envelope), evt.TargetSessionIDs, evt.ExcludeSessionIDs)
 		}
+	case strings.HasPrefix(msg.Channel, events.GuildShardChannelPrefix):
+		if evt, ok := events.ParseShardedGuildEventFull([]byte(msg.Payload)); ok {
+			g.fanoutGuildEvent(evt.GuildID, []byte(evt.Envelope), evt.HasAllowedUserFilter, evt.AllowedUserIDs)
+		}
 	}
 }
 
 func (g *Gateway) runGlobalPubSub() {
 	defer g.markSubReady()
 	ctx := g.baseCtx()
-	channels := make([]string, 0, 2+events.UserPubSubShards)
+	channels := make([]string, 0, 2+events.UserPubSubShards+events.GuildPubSubShards)
 	channels = append(channels, events.PresencePubSubChannel(), events.OrgBroadcastPubSubChannel())
 	channels = append(channels, events.UserShardPubSubChannels()...)
+	channels = append(channels, events.GuildShardPubSubChannels()...)
 
 	backoff := 200 * time.Millisecond
 	for ctx.Err() == nil {
@@ -491,17 +541,197 @@ func (g *Gateway) runGlobalPubSub() {
 	}
 }
 
+func (g *Gateway) getCachedUserGuilds(userID string) ([]string, bool) {
+	userID = strings.TrimSpace(userID)
+	if g == nil || userID == "" {
+		return nil, false
+	}
+	g.userGuildsMu.RLock()
+	entry, ok := g.userGuildsCache[userID]
+	g.userGuildsMu.RUnlock()
+	if !ok || time.Now().After(entry.expiresAt) {
+		return nil, false
+	}
+	return entry.guildIDs, true
+}
+
+func (g *Gateway) setCachedUserGuilds(userID string, guildIDs []string) {
+	userID = strings.TrimSpace(userID)
+	if g == nil || userID == "" {
+		return
+	}
+	cp := append([]string(nil), guildIDs...)
+	now := time.Now()
+	g.userGuildsMu.Lock()
+	defer g.userGuildsMu.Unlock()
+	if g.userGuildsCache == nil {
+		g.userGuildsCache = make(map[string]cachedUserGuilds)
+	}
+	if _, exists := g.userGuildsCache[userID]; !exists && len(g.userGuildsCache) >= userGuildsCacheMaxSize {
+		for k, v := range g.userGuildsCache {
+			if now.After(v.expiresAt) {
+				delete(g.userGuildsCache, k)
+			}
+		}
+		if len(g.userGuildsCache) >= userGuildsCacheMaxSize {
+			evictTarget := userGuildsCacheMaxSize / 10
+			if evictTarget < 1 {
+				evictTarget = 1
+			}
+			for k := range g.userGuildsCache {
+				delete(g.userGuildsCache, k)
+				evictTarget--
+				if evictTarget <= 0 {
+					break
+				}
+			}
+		}
+	}
+	g.userGuildsCache[userID] = cachedUserGuilds{
+		guildIDs:  cp,
+		expiresAt: now.Add(userGuildsCacheTTL),
+	}
+}
+
+func (g *Gateway) invalidateUserGuildsCache(userID string) {
+	userID = strings.TrimSpace(userID)
+	if g == nil || userID == "" {
+		return
+	}
+	g.userGuildsMu.Lock()
+	delete(g.userGuildsCache, userID)
+	g.userGuildsMu.Unlock()
+}
+
+func (g *Gateway) listUserJoinedGuildIDsCached(ctx context.Context, userID string) ([]string, error) {
+	userID = strings.TrimSpace(userID)
+	if g == nil || g.guildMemberships == nil || userID == "" {
+		return nil, nil
+	}
+	if cached, ok := g.getCachedUserGuilds(userID); ok {
+		return cached, nil
+	}
+	joinedIDs, err := g.guildMemberships.ListJoinedGuildIDs(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	g.setCachedUserGuilds(userID, joinedIDs)
+	return joinedIDs, nil
+}
+
 func (g *Gateway) fanoutPresence(rec events.PresenceRecord) {
 	g.mu.RLock()
 	if g.closed {
 		g.mu.RUnlock()
 		return
 	}
-	targets := g.watchers[rec.UserID]
-	for conn := range targets {
+	targets := make([]*clientConn, 0, len(g.watchers[rec.UserID]))
+	for conn := range g.watchers[rec.UserID] {
+		targets = append(targets, conn)
+	}
+	hasGuildWatchers := len(g.guildWatchers) > 0
+	g.mu.RUnlock()
+	for _, conn := range targets {
 		conn.queuePresence(rec)
 	}
+	if hasGuildWatchers && g.guildMemberships != nil && rec.UserID != "" {
+		if cachedIDs, ok := g.getCachedUserGuilds(rec.UserID); ok {
+			if len(cachedIDs) > 0 {
+				g.fanoutPresenceToGuilds(cachedIDs, rec, nil)
+			}
+			return
+		}
+		if g.guildPresSem != nil {
+			select {
+			case g.guildPresSem <- struct{}{}:
+			default:
+				return
+			}
+		}
+		r := rec
+		safe.Go(g.baseCtx(), g.log, "ws-guild-pres-pubsub", g.onPanic, func(context.Context) {
+			if g.guildPresSem != nil {
+				defer func() { <-g.guildPresSem }()
+			}
+			ctx, cancel := backgroundRPCCtx("ws-guild-pres-ps", r.UserID, 2*time.Second)
+			defer cancel()
+			if joinedIDs, err := g.listUserJoinedGuildIDsCached(ctx, r.UserID); err == nil && len(joinedIDs) > 0 {
+				g.fanoutPresenceToGuilds(joinedIDs, r, nil)
+			}
+		})
+	}
+}
+
+func (g *Gateway) fanoutPresenceToGuilds(guildIDs []string, rec events.PresenceRecord, excludeConn *clientConn) {
+	if g == nil || rec.UserID == "" || len(guildIDs) == 0 {
+		return
+	}
+	g.mu.RLock()
+	if g.closed || len(g.guildWatchers) == 0 {
+		g.mu.RUnlock()
+		return
+	}
+	seen := make(map[*clientConn]struct{})
+	targets := make([]*clientConn, 0)
+	for _, rawGID := range guildIDs {
+		gid := strings.TrimSpace(rawGID)
+		if gid == "" {
+			continue
+		}
+		for conn := range g.guildWatchers[gid] {
+			if conn == nil || conn == excludeConn {
+				continue
+			}
+			if _, dup := seen[conn]; dup {
+				continue
+			}
+			seen[conn] = struct{}{}
+			targets = append(targets, conn)
+		}
+	}
 	g.mu.RUnlock()
+	for _, conn := range targets {
+		conn.queuePresence(rec)
+	}
+}
+
+func (g *Gateway) fanoutGuildEvent(guildID string, rawEnv []byte, hasFilter bool, allowedUserIDs []string) {
+	if guildID == "" || len(rawEnv) == 0 {
+		return
+	}
+	var allowedSet map[string]struct{}
+	if hasFilter {
+		if len(allowedUserIDs) == 0 {
+			return
+		}
+		allowedSet = make(map[string]struct{}, len(allowedUserIDs))
+		for _, raw := range allowedUserIDs {
+			if uid := strings.TrimSpace(raw); uid != "" {
+				allowedSet[uid] = struct{}{}
+			}
+		}
+		if len(allowedSet) == 0 {
+			return
+		}
+	}
+	g.mu.RLock()
+	if g.closed {
+		g.mu.RUnlock()
+		return
+	}
+	targets := make([]*clientConn, 0, len(g.guildWatchers[guildID]))
+	for conn := range g.guildWatchers[guildID] {
+		if hasFilter {
+			if _, ok := allowedSet[conn.userID]; !ok {
+				continue
+			}
+		}
+		targets = append(targets, conn)
+	}
+	g.mu.RUnlock()
+	for _, conn := range targets {
+		conn.enqueue(rawEnv)
+	}
 }
 
 func (g *Gateway) broadcastRaw(raw []byte) {
@@ -618,6 +848,32 @@ func (g *Gateway) deliverToUserRouted(userID string, raw []byte, targetSessionID
 	if env.Type == events.TypeContactRelationUpdated && g.presenceAuth != nil && len(userConns) > 0 {
 		g.scheduleUserWatchPrune(userID, userConns)
 	}
+	if env.Type == events.TypeGuildJoined || env.Type == events.TypeGuildLeft {
+		g.bumpUserGuildEpoch(userID)
+		g.invalidateUserGuildsCache(userID)
+	}
+	if len(userConns) > 0 && (env.Type == events.TypeGuildJoined || env.Type == events.TypeGuildLeft) {
+		var guildPayload struct {
+			GuildID string `json:"guildId"`
+		}
+		if json.Unmarshal(env.Payload, &guildPayload) == nil {
+			gid := strings.TrimSpace(guildPayload.GuildID)
+			if gid != "" {
+				connsCopy := append([]*clientConn(nil), userConns...)
+				if env.Type == events.TypeGuildJoined {
+					uid := userID
+					safe.Go(g.baseCtx(), g.log, "ws-guild-attach", g.onPanic, func(context.Context) {
+						g.attachGuildToUserConns(uid, gid, connsCopy)
+					})
+				} else {
+					g.detachGuildFromUserConns(userID, gid, connsCopy)
+					if g.presenceAuth != nil {
+						g.scheduleUserWatchPrune(userID, connsCopy)
+					}
+				}
+			}
+		}
+	}
 
 	for _, c := range userConns {
 		if len(targetSessionIDs) > 0 && (c.sessionID == "" || !slices.Contains(targetSessionIDs, c.sessionID)) {
@@ -667,6 +923,30 @@ func (g *Gateway) removeWatcherLocked(targetUserID string, conn *clientConn) {
 		delete(set, conn)
 		if len(set) == 0 {
 			delete(g.watchers, targetUserID)
+		}
+	}
+}
+
+func (g *Gateway) addGuildWatcherLocked(guildID string, conn *clientConn) {
+	if guildID == "" {
+		return
+	}
+	if g.guildWatchers == nil {
+		g.guildWatchers = make(map[string]map[*clientConn]struct{})
+	}
+	set := g.guildWatchers[guildID]
+	if set == nil {
+		set = make(map[*clientConn]struct{})
+		g.guildWatchers[guildID] = set
+	}
+	set[conn] = struct{}{}
+}
+
+func (g *Gateway) removeGuildWatcherLocked(guildID string, conn *clientConn) {
+	if set, ok := g.guildWatchers[guildID]; ok {
+		delete(set, conn)
+		if len(set) == 0 {
+			delete(g.guildWatchers, guildID)
 		}
 	}
 }
@@ -756,10 +1036,18 @@ func (g *Gateway) unregisterConn(conn *clientConn) {
 		g.removeWatcherLocked(tid, conn)
 	}
 	conn.indexedWatches = nil
+	for gid := range conn.indexedGuilds {
+		g.removeGuildWatcherLocked(gid, conn)
+	}
+	conn.indexedGuilds = nil
+	hasRemainingLocalConns := false
 	if m, ok := g.conns[conn.userID]; ok {
 		delete(m, conn.id)
 		if len(m) == 0 {
 			delete(g.conns, conn.userID)
+			delete(g.userGuildEpoch, conn.userID)
+		} else {
+			hasRemainingLocalConns = true
 		}
 	}
 	g.updateConnMetricLocked()
@@ -772,6 +1060,32 @@ func (g *Gateway) unregisterConn(conn *clientConn) {
 				g.notifySessionDevicesChanged(uid, "offline", plat)
 			})
 		}
+	}
+	if !closed && g.rdb == nil && g.guildMemberships != nil && conn.userID != "" {
+		presCtx, cancel := backgroundRPCCtx("ws-guild-pres", conn.userID, 2*time.Second)
+		var (
+			rec     events.PresenceRecord
+			haveRec bool
+		)
+		if g.eventHub != nil {
+			if fetched, err := g.eventHub.GetPresence(presCtx, conn.userID); err == nil {
+				rec = fetched
+				haveRec = true
+			}
+		} else {
+			if hasRemainingLocalConns {
+				rec = events.SynthesizePresence(conn.userID, true, events.PresenceOnline, "", time.Now().UnixMilli())
+			} else {
+				rec = events.SynthesizePresence(conn.userID, false, events.PresenceOffline, "", time.Now().UnixMilli())
+			}
+			haveRec = true
+		}
+		if haveRec {
+			if joinedIDs, err := g.listUserJoinedGuildIDsCached(presCtx, conn.userID); err == nil && len(joinedIDs) > 0 {
+				g.fanoutPresenceToGuilds(joinedIDs, rec, nil)
+			}
+		}
+		cancel()
 	}
 }
 
@@ -940,6 +1254,36 @@ func (g *Gateway) HandleEvents(c *gin.Context) {
 		}
 	}
 
+	if g.guildMemberships != nil {
+		for attempt := 0; attempt < 2; attempt++ {
+			epoch := g.currentUserGuildEpoch(userID)
+			joinedIDs, gErr := g.guildMemberships.ListJoinedGuildIDs(ctx, userID)
+			if gErr != nil {
+				logger.FromContext(ctx, g.log).Warn("ws handshake ListJoinedGuildIDs failed",
+					zap.Error(gErr),
+					zap.String("userID", userID),
+				)
+				break
+			}
+			desiredGuilds := make(map[string]struct{}, len(joinedIDs))
+			for _, gid := range normalizeCappedWatchIDs(joinedIDs, maxGuildWatch) {
+				desiredGuilds[gid] = struct{}{}
+			}
+			if !g.syncConnGuildWatchersIfEpoch(conn, desiredGuilds, epoch) {
+				continue
+			}
+			g.setCachedUserGuilds(userID, joinedIDs)
+			if len(joinedIDs) > 0 {
+				onlineRec := selfPres
+				if onlineRec.UserID == "" || onlineRec.Status == "" {
+					onlineRec = events.SynthesizePresence(userID, true, events.PresenceOnline, "", time.Now().UnixMilli())
+				}
+				g.fanoutPresenceToGuilds(joinedIDs, onlineRec, conn)
+			}
+			break
+		}
+	}
+
 	helloPayloadMap := map[string]any{
 		"serverTimeMs":       time.Now().UnixMilli(),
 		"latestSeq":          latestSeq,
@@ -958,7 +1302,12 @@ func (g *Gateway) HandleEvents(c *gin.Context) {
 		TimestampMs: time.Now().UnixMilli(),
 		Payload:     helloPayload,
 	})
-	conn.completeHandshake(helloEnv, latestSeq)
+	if !conn.completeHandshake(helloEnv, latestSeq) {
+		g.unregisterConn(conn)
+		conn.closeSignal()
+		_ = wsConn.Close()
+		return
+	}
 	if conn.sessionID != "" {
 		if recoverer, ok := g.calls.(pendingAcceptedCallRecoverer); ok {
 			if rawPayload, rErr := recoverer.PeekPendingAcceptedCall(ctx, userID, conn.sessionID); rErr == nil && len(rawPayload) > 0 {
@@ -1197,6 +1546,8 @@ func (g *Gateway) readLoop(conn *clientConn) {
 			conn.enqueue(pongRaw)
 		case "presence.watch":
 			g.handlePresenceWatch(conn, frame)
+		case "guild.watch":
+			g.handleGuildWatch(conn, frame)
 		case "call.accepted.ack":
 			callID := strings.TrimSpace(frame.CallID)
 			if callID == "" || len(callID) > maxAckCallIDLen || conn.sessionID == "" {
@@ -1376,6 +1727,15 @@ func (g *Gateway) pruneUnauthorizedWatches(ctx context.Context, conn *clientConn
 	if allowed == nil {
 		allowed = map[string]struct{}{}
 	}
+	if g.guildMemberships != nil {
+		coMembers, coErr := g.guildMemberships.FilterCoMemberUserIDs(ctx, conn.userID, targets)
+		if coErr != nil {
+			return
+		}
+		for id := range coMembers {
+			allowed[id] = struct{}{}
+		}
+	}
 	allowed[conn.userID] = struct{}{}
 
 	conn.watchMu.Lock()
@@ -1419,7 +1779,6 @@ func (g *Gateway) handlePresenceWatch(conn *clientConn, frame clientFrame) {
 		if len(allCandidates) > 0 {
 			authCtx, cancel := backgroundRPCCtx("ws-pres-auth", conn.userID, 2*time.Second)
 			filtered, err := g.presenceAuth.FilterWatchablePresenceTargets(authCtx, conn.userID, allCandidates)
-			cancel()
 			if err != nil {
 				logger.FromContext(authCtx, g.log).Warn("ws presence.watch authorization failed; failing closed to self",
 					zap.Error(err),
@@ -1430,6 +1789,20 @@ func (g *Gateway) handlePresenceWatch(conn *clientConn, frame clientFrame) {
 					allowed[id] = struct{}{}
 				}
 			}
+			if g.guildMemberships != nil {
+				coMembers, coErr := g.guildMemberships.FilterCoMemberUserIDs(authCtx, conn.userID, allCandidates)
+				if coErr != nil {
+					logger.FromContext(authCtx, g.log).Warn("ws presence.watch guild co-member lookup failed",
+						zap.Error(coErr),
+						zap.String("userID", conn.userID),
+					)
+				} else {
+					for id := range coMembers {
+						allowed[id] = struct{}{}
+					}
+				}
+			}
+			cancel()
 		}
 	}
 
@@ -1481,4 +1854,172 @@ func (g *Gateway) handlePresenceWatch(conn *clientConn, frame clientFrame) {
 			}
 		}
 	}
+}
+
+func (g *Gateway) currentUserGuildEpoch(userID string) uint64 {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	if g.userGuildEpoch == nil {
+		return 0
+	}
+	return g.userGuildEpoch[userID]
+}
+
+func (g *Gateway) bumpUserGuildEpoch(userID string) {
+	if g == nil || userID == "" {
+		return
+	}
+	g.mu.Lock()
+	if g.userGuildEpoch == nil {
+		g.userGuildEpoch = make(map[string]uint64)
+	}
+	g.userGuildEpoch[userID]++
+	g.mu.Unlock()
+}
+
+func (g *Gateway) syncConnGuildWatchers(conn *clientConn, desired map[string]struct{}) {
+	g.mu.Lock()
+	if !g.closed && g.conns[conn.userID][conn.id] == conn {
+		for oldID := range conn.indexedGuilds {
+			if _, keep := desired[oldID]; !keep {
+				g.removeGuildWatcherLocked(oldID, conn)
+			}
+		}
+		for newID := range desired {
+			if _, have := conn.indexedGuilds[newID]; !have {
+				g.addGuildWatcherLocked(newID, conn)
+			}
+		}
+		conn.indexedGuilds = desired
+	}
+	g.mu.Unlock()
+}
+
+func (g *Gateway) syncConnGuildWatchersIfEpoch(conn *clientConn, desired map[string]struct{}, expectedEpoch uint64) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed || g.conns[conn.userID][conn.id] != conn {
+		return true
+	}
+	if g.userGuildEpoch != nil && g.userGuildEpoch[conn.userID] != expectedEpoch {
+		return false
+	}
+	for oldID := range conn.indexedGuilds {
+		if _, keep := desired[oldID]; !keep {
+			g.removeGuildWatcherLocked(oldID, conn)
+		}
+	}
+	for newID := range desired {
+		if _, have := conn.indexedGuilds[newID]; !have {
+			g.addGuildWatcherLocked(newID, conn)
+		}
+	}
+	conn.indexedGuilds = desired
+	return true
+}
+
+func (g *Gateway) attachGuildToUserConns(userID, guildID string, conns []*clientConn) {
+	if g == nil || userID == "" || guildID == "" || len(conns) == 0 {
+		return
+	}
+	epoch := g.currentUserGuildEpoch(userID)
+	if g.guildMemberships != nil {
+		authCtx, cancel := backgroundRPCCtx("ws-guild-join", userID, 2*time.Second)
+		allowed, err := g.guildMemberships.FilterMemberGuildIDs(authCtx, userID, []string{guildID})
+		cancel()
+		if err != nil {
+			return
+		}
+		if _, ok := allowed[guildID]; !ok {
+			return
+		}
+	}
+	g.mu.Lock()
+	if !g.closed && (g.userGuildEpoch == nil || g.userGuildEpoch[userID] == epoch) {
+		for _, conn := range conns {
+			if conn == nil || g.conns[userID][conn.id] != conn {
+				continue
+			}
+			if conn.indexedGuilds == nil {
+				conn.indexedGuilds = make(map[string]struct{})
+			}
+			if len(conn.indexedGuilds) >= maxGuildWatch {
+				continue
+			}
+			if _, have := conn.indexedGuilds[guildID]; !have {
+				conn.indexedGuilds[guildID] = struct{}{}
+				g.addGuildWatcherLocked(guildID, conn)
+			}
+		}
+	}
+	g.mu.Unlock()
+}
+
+func (g *Gateway) detachGuildFromUserConns(userID, guildID string, conns []*clientConn) {
+	if g == nil || userID == "" || guildID == "" {
+		return
+	}
+	g.mu.Lock()
+	if !g.closed {
+		if g.userGuildEpoch == nil {
+			g.userGuildEpoch = make(map[string]uint64)
+		}
+		g.userGuildEpoch[userID]++
+		targets := conns
+		if len(targets) == 0 {
+			for _, c := range g.conns[userID] {
+				targets = append(targets, c)
+			}
+		}
+		for _, conn := range targets {
+			if conn == nil || g.conns[userID][conn.id] != conn || conn.indexedGuilds == nil {
+				continue
+			}
+			if _, have := conn.indexedGuilds[guildID]; have {
+				delete(conn.indexedGuilds, guildID)
+				g.removeGuildWatcherLocked(guildID, conn)
+			}
+		}
+	}
+	g.mu.Unlock()
+}
+
+func (g *Gateway) handleGuildWatch(conn *clientConn, frame clientFrame) {
+	if g == nil || conn == nil || conn.userID == "" {
+		return
+	}
+	rawIDs := frame.GuildIDs
+	if len(rawIDs) == 0 && len(frame.GuildIDsAlt) > 0 {
+		rawIDs = frame.GuildIDsAlt
+	}
+	candidates := normalizeCappedWatchIDs(rawIDs, maxGuildWatch)
+	if len(candidates) == 0 || g.guildMemberships == nil {
+		g.syncConnGuildWatchers(conn, map[string]struct{}{})
+		return
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		epoch := g.currentUserGuildEpoch(conn.userID)
+		authCtx, cancel := backgroundRPCCtx("ws-guild-watch", conn.userID, 2*time.Second)
+		allowed, err := g.guildMemberships.FilterMemberGuildIDs(authCtx, conn.userID, candidates)
+		cancel()
+		if err != nil {
+			logger.FromContext(authCtx, g.log).Warn("ws guild.watch authorization failed; failing closed",
+				zap.Error(err),
+				zap.String("userID", conn.userID),
+			)
+			g.syncConnGuildWatchers(conn, map[string]struct{}{})
+			return
+		}
+		desired := make(map[string]struct{}, len(candidates))
+		for _, gid := range candidates {
+			if _, ok := allowed[gid]; ok {
+				desired[gid] = struct{}{}
+			}
+		}
+		if g.syncConnGuildWatchersIfEpoch(conn, desired, epoch) {
+			return
+		}
+	}
+	// Concurrent membership invalidations raced twice; fail closed until client retries.
+	g.syncConnGuildWatchers(conn, map[string]struct{}{})
 }

@@ -934,3 +934,613 @@ func TestGatewayEventDrivenWatchPruningAndClosedShutdownGate(t *testing.T) {
 		t.Fatalf("HandleEvents after Close() status=%d, want 503", rec.Code)
 	}
 }
+
+type fakeGuildMembershipFinder struct {
+	mu        sync.Mutex
+	members   map[string]map[string]bool // userID -> guildID -> isMember
+	listCalls int
+}
+
+func (f *fakeGuildMembershipFinder) ListJoinedGuildIDs(_ context.Context, userID string) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.listCalls++
+	var out []string
+	for gid, ok := range f.members[userID] {
+		if ok {
+			out = append(out, gid)
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeGuildMembershipFinder) listCallCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.listCalls
+}
+
+func (f *fakeGuildMembershipFinder) FilterMemberGuildIDs(_ context.Context, userID string, guildIDs []string) (map[string]struct{}, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make(map[string]struct{})
+	for _, gid := range guildIDs {
+		if f.members[userID][gid] {
+			out[gid] = struct{}{}
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeGuildMembershipFinder) FilterCoMemberUserIDs(_ context.Context, viewerUserID string, candidateUserIDs []string) (map[string]struct{}, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make(map[string]struct{})
+	viewerGuilds := f.members[viewerUserID]
+	for _, cid := range candidateUserIDs {
+		if cid == viewerUserID {
+			out[cid] = struct{}{}
+			continue
+		}
+		for gid, ok := range viewerGuilds {
+			if ok && f.members[cid][gid] {
+				out[cid] = struct{}{}
+				break
+			}
+		}
+	}
+	return out, nil
+}
+
+func TestGatewayGuildWatchAutoMountMembershipAuthAndJoinLeaveDetach(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	finder := &fakeGuildMembershipFinder{
+		members: map[string]map[string]bool{
+			"u_member": {"11111111": true, "22222222": true},
+			"u_other":  {"99999999": true},
+		},
+	}
+	gw := NewGateway(Options{
+		GuildMemberships: finder,
+	})
+	defer gw.Close()
+
+	r := gin.New()
+	r.GET("/ws/events", func(c *gin.Context) {
+		uid := c.Query("uid")
+		ctx := reqctx.WithContext(c.Request.Context(), reqctx.RequestContext{
+			OperationID: "op-guild-ws",
+			UserID:      uid,
+			SessionID:   "sess_" + uid,
+		})
+		c.Request = c.Request.WithContext(ctx)
+		gw.HandleEvents(c)
+	})
+	srv := httptest.NewServer(r)
+	defer srv.Close()
+
+	dialUser := func(uid string) *websocket.Conn {
+		t.Helper()
+		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/events?uid=" + uid
+		conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+		if err != nil {
+			t.Fatalf("dial %s: %v", uid, err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, rawHello, err := conn.ReadMessage()
+		if err != nil {
+			t.Fatalf("read hello %s: %v", uid, err)
+		}
+		var env events.Envelope
+		if json.Unmarshal(rawHello, &env) != nil || env.Type != events.TypeHelloOK {
+			t.Fatalf("expected hello_ok for %s, got %s", uid, rawHello)
+		}
+		return conn
+	}
+
+	cMember := dialUser("u_member")
+	defer cMember.Close()
+	cOther := dialUser("u_other")
+	defer cOther.Close()
+
+	// 1. Auto-mounted on connect: broadcast on guild 11111111 arrives at u_member, NOT u_other.
+	voiceEnv, _ := json.Marshal(events.Envelope{
+		Type:        events.TypeGuildVoiceStateUpdated,
+		TimestampMs: 1000,
+		Payload:     json.RawMessage(`{"guildId":"11111111","channelId":"ch_1","userId":"u_member","left":false}`),
+	})
+	sharded1, _ := events.MarshalShardedGuildEvent("11111111", voiceEnv)
+	gw.handlePubSubMessage(&goredis.Message{
+		Channel: events.GuildShardPubSubChannel(events.GuildShardIndex("11111111")),
+		Payload: string(sharded1),
+	})
+
+	_ = cMember.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, gotRaw, err := cMember.ReadMessage()
+	if err != nil {
+		t.Fatalf("expected guild broadcast delivered to auto-mounted member: %v", err)
+	}
+	var gotEnv events.Envelope
+	if json.Unmarshal(gotRaw, &gotEnv) != nil || gotEnv.Type != events.TypeGuildVoiceStateUpdated {
+		t.Fatalf("unexpected frame: %s", gotRaw)
+	}
+
+	// 2. Unauthorized `guild.watch` attempt by u_other targeting 11111111 is blocked!
+	if err := cOther.WriteJSON(map[string]any{
+		"type":     "guild.watch",
+		"guildIDs": []string{"11111111", "99999999"},
+	}); err != nil {
+		t.Fatalf("write guild.watch: %v", err)
+	}
+	// Sync via ping/pong on cOther so we know guild.watch was processed on readLoop.
+	_ = cOther.WriteJSON(map[string]any{"type": "ping"})
+	_ = cOther.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, pongRaw, err := cOther.ReadMessage()
+	if err != nil || !strings.Contains(string(pongRaw), `"pong"`) {
+		t.Fatalf("expected pong on cOther, got %s (err=%v)", pongRaw, err)
+	}
+
+	gw.handlePubSubMessage(&goredis.Message{
+		Channel: events.GuildShardPubSubChannel(events.GuildShardIndex("11111111")),
+		Payload: string(sharded1),
+	})
+	// Drain cMember's copy while verifying cOther only gets its own guild 99999999 event.
+	_, _, _ = cMember.ReadMessage()
+	ownEnv, _ := json.Marshal(events.Envelope{
+		Type:        events.TypeChannelMessageCreated,
+		TimestampMs: 1001,
+		Payload:     json.RawMessage(`{"guildId":"99999999","messageId":"m_99"}`),
+	})
+	sharded99, _ := events.MarshalShardedGuildEvent("99999999", ownEnv)
+	gw.handlePubSubMessage(&goredis.Message{
+		Channel: events.GuildShardPubSubChannel(events.GuildShardIndex("99999999")),
+		Payload: string(sharded99),
+	})
+	_ = cOther.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, otherGot, err := cOther.ReadMessage()
+	if err != nil {
+		t.Fatalf("read cOther: %v", err)
+	}
+	if strings.Contains(string(otherGot), "11111111") || !strings.Contains(string(otherGot), "99999999") {
+		t.Fatalf("unauthorized guild leaked or authorized guild missing: %s", otherGot)
+	}
+
+	// 3. Delivering `guild.joined` dynamically attaches new guild 33333333, and `guild.left` detaches it.
+	finder.mu.Lock()
+	finder.members["u_member"]["33333333"] = true
+	finder.mu.Unlock()
+	joinEnv, _ := json.Marshal(events.Envelope{
+		Type:        events.TypeGuildJoined,
+		Seq:         1,
+		TimestampMs: 1002,
+		Payload:     json.RawMessage(`{"guildId":"33333333"}`),
+	})
+	gw.deliverToUser("u_member", joinEnv)
+	_, _, _ = cMember.ReadMessage() // consume guild.joined
+
+	// attachGuildToUserConns executes asynchronously via safe.Go so runGlobalPubSub never blocks.
+	attachDeadline := time.Now().Add(time.Second)
+	for time.Now().Before(attachDeadline) {
+		gw.mu.RLock()
+		attached := len(gw.guildWatchers["33333333"]) > 0
+		gw.mu.RUnlock()
+		if attached {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	msg33, _ := json.Marshal(events.Envelope{
+		Type:        events.TypeChannelMessageCreated,
+		TimestampMs: 1003,
+		Payload:     json.RawMessage(`{"guildId":"33333333","messageId":"m_33"}`),
+	})
+	sharded33, _ := events.MarshalShardedGuildEvent("33333333", msg33)
+	gw.handlePubSubMessage(&goredis.Message{
+		Channel: events.GuildShardPubSubChannel(events.GuildShardIndex("33333333")),
+		Payload: string(sharded33),
+	})
+	_ = cMember.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, got33, err := cMember.ReadMessage()
+	if err != nil || !strings.Contains(string(got33), "33333333") {
+		t.Fatalf("expected dynamically joined guild 33333333 broadcast, got %s err=%v", got33, err)
+	}
+
+	leaveEnv, _ := json.Marshal(events.Envelope{
+		Type:        events.TypeGuildLeft,
+		Seq:         2,
+		TimestampMs: 1004,
+		Payload:     json.RawMessage(`{"guildId":"33333333"}`),
+	})
+	gw.deliverToUser("u_member", leaveEnv)
+	_, _, _ = cMember.ReadMessage() // consume guild.left
+	gw.fanoutGuildEvent("33333333", msg33, false, nil)
+	_ = cMember.WriteJSON(map[string]any{"type": "ping"})
+	_, afterLeave, err := cMember.ReadMessage()
+	if err != nil || strings.Contains(string(afterLeave), "33333333") {
+		t.Fatalf("expected detached guild 33333333 not delivered after guild.left, got %s err=%v", afterLeave, err)
+	}
+}
+
+func TestGatewayGuildCoMemberPresenceWatchAndConnectDisconnectFanout(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	finder := &fakeGuildMembershipFinder{
+		members: map[string]map[string]bool{
+			"u_watcher":  {"11111111": true},
+			"u_comember": {"11111111": true},
+			"u_outsider": {"99999999": true},
+		},
+	}
+	authz := &fakePresenceAuthorizer{
+		allowed: map[string]bool{"u_friend": true},
+	}
+	gw := NewGateway(Options{
+		PresenceAuthorizer: authz,
+		GuildMemberships:   finder,
+	})
+	defer gw.Close()
+
+	// 1. presence.watch unions PresenceAuthorizer with GuildMembershipFinder.FilterCoMemberUserIDs.
+	cWatch := &clientConn{
+		id:            "c_watch",
+		userID:        "u_watcher",
+		fixedWatch:    make(map[string]struct{}),
+		viewportWatch: make(map[string]struct{}),
+	}
+	_, _, _ = gw.registerConn(cWatch)
+	gw.handlePresenceWatch(cWatch, clientFrame{
+		Type:         "presence.watch",
+		FixedUserIDs: []string{"u_friend", "u_comember", "u_outsider"},
+	})
+	if !cWatch.isWatching("u_friend") || !cWatch.isWatching("u_comember") || cWatch.isWatching("u_outsider") {
+		t.Fatalf("expected u_friend and guild co-member u_comember watched, u_outsider denied; fixed=%v", cWatch.fixedWatch)
+	}
+
+	// pruneUnauthorizedWatches keeps guild co-member while pruning revoked non-guild contact.
+	delete(authz.allowed, "u_friend")
+	gw.pruneUnauthorizedWatches(context.Background(), cWatch)
+	if cWatch.isWatching("u_friend") || !cWatch.isWatching("u_comember") {
+		t.Fatalf("expected revoked u_friend pruned and guild co-member u_comember preserved; fixed=%v", cWatch.fixedWatch)
+	}
+	// Removing u_comember from shared guild allows pruneUnauthorizedWatches to remove it too.
+	finder.mu.Lock()
+	delete(finder.members["u_comember"], "11111111")
+	finder.mu.Unlock()
+	gw.pruneUnauthorizedWatches(context.Background(), cWatch)
+	if cWatch.isWatching("u_comember") {
+		t.Fatalf("expected ex-guild-member u_comember pruned, fixed=%v", cWatch.fixedWatch)
+	}
+	gw.unregisterConn(cWatch)
+
+	// Restore membership and verify real WS connect (online) & disconnect (offline) guild presence fan-out!
+	finder.mu.Lock()
+	finder.members["u_comember"]["11111111"] = true
+	finder.mu.Unlock()
+
+	r := gin.New()
+	r.GET("/ws/events", func(c *gin.Context) {
+		uid := c.Query("uid")
+		ctx := reqctx.WithContext(c.Request.Context(), reqctx.RequestContext{
+			OperationID: "op-guild-pres",
+			UserID:      uid,
+			SessionID:   "sess_" + uid,
+		})
+		c.Request = c.Request.WithContext(ctx)
+		gw.HandleEvents(c)
+	})
+	srv := httptest.NewServer(r)
+	defer srv.Close()
+
+	dialUser := func(uid string) *websocket.Conn {
+		t.Helper()
+		wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws/events?uid=" + uid
+		conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+		if err != nil {
+			t.Fatalf("dial %s: %v", uid, err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, rawHello, err := conn.ReadMessage()
+		if err != nil {
+			t.Fatalf("read hello %s: %v", uid, err)
+		}
+		var env events.Envelope
+		if json.Unmarshal(rawHello, &env) != nil || env.Type != events.TypeHelloOK {
+			t.Fatalf("expected hello_ok for %s, got %s", uid, rawHello)
+		}
+		return conn
+	}
+
+	readPresenceFor := func(conn *websocket.Conn, targetUserID, wantStatus string) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			_ = conn.SetReadDeadline(deadline)
+			_, raw, err := conn.ReadMessage()
+			if err != nil {
+				t.Fatalf("waiting for presence %s=%s failed: %v", targetUserID, wantStatus, err)
+			}
+			var env events.Envelope
+			if json.Unmarshal(raw, &env) != nil || env.Type != events.TypePresenceChangedBatch {
+				continue
+			}
+			var payload struct {
+				Items []events.PresenceRecord `json:"items"`
+			}
+			if json.Unmarshal(env.Payload, &payload) != nil {
+				continue
+			}
+			for _, item := range payload.Items {
+				if item.UserID == targetUserID && item.Status == wantStatus {
+					return
+				}
+			}
+		}
+		t.Fatalf("timed out waiting for presence %s=%s", targetUserID, wantStatus)
+	}
+
+	cWatcher := dialUser("u_watcher")
+	defer cWatcher.Close()
+	cOutsider := dialUser("u_outsider")
+	defer cOutsider.Close()
+
+	// u_comember connects -> u_watcher receives online presence batch via guild fan-out.
+	cCo := dialUser("u_comember")
+	readPresenceFor(cWatcher, "u_comember", events.PresenceOnline)
+
+	// u_comember disconnects -> u_watcher receives offline presence batch via guild fan-out.
+	_ = cCo.Close()
+	readPresenceFor(cWatcher, "u_comember", events.PresenceOffline)
+
+	// u_outsider (different guild) must NOT receive u_comember presence.
+	_ = cOutsider.WriteJSON(map[string]any{"type": "ping"})
+	_ = cOutsider.SetReadDeadline(time.Now().Add(2 * time.Second))
+	_, outRaw, err := cOutsider.ReadMessage()
+	if err != nil || !strings.Contains(string(outRaw), `"pong"`) || strings.Contains(string(outRaw), "u_comember") {
+		t.Fatalf("expected outsider to receive only pong without u_comember presence, got %s (err=%v)", outRaw, err)
+	}
+}
+
+func TestGatewayGuildFilteredEventFanout(t *testing.T) {
+	gw := NewGateway(Options{})
+	defer gw.Close()
+
+	connAllowed := &clientConn{
+		id:            "c_allowed",
+		userID:        "u_allowed",
+		sessionID:     "s_allowed",
+		sendCh:        make(chan []byte, 4),
+		closeCh:       make(chan struct{}),
+		indexedGuilds: map[string]struct{}{"11111111": {}},
+	}
+	connDenied := &clientConn{
+		id:            "c_denied",
+		userID:        "u_denied",
+		sessionID:     "s_denied",
+		sendCh:        make(chan []byte, 4),
+		closeCh:       make(chan struct{}),
+		indexedGuilds: map[string]struct{}{"11111111": {}},
+	}
+	gw.mu.Lock()
+	gw.conns["u_allowed"] = map[string]*clientConn{connAllowed.id: connAllowed}
+	gw.conns["u_denied"] = map[string]*clientConn{connDenied.id: connDenied}
+	gw.addGuildWatcherLocked("11111111", connAllowed)
+	gw.addGuildWatcherLocked("11111111", connDenied)
+	gw.mu.Unlock()
+
+	secretEnv, _ := json.Marshal(events.Envelope{
+		Type:        events.TypeChannelMessageCreated,
+		TimestampMs: 2000,
+		Payload:     json.RawMessage(`{"guildId":"11111111","channelId":"ch_priv","content":"top-secret"}`),
+	})
+	filteredPayload, err := events.MarshalShardedGuildEventFiltered("11111111", secretEnv, []string{"u_allowed"})
+	if err != nil {
+		t.Fatalf("MarshalShardedGuildEventFiltered: %v", err)
+	}
+	gw.handlePubSubMessage(&goredis.Message{
+		Channel: events.GuildShardPubSubChannel(events.GuildShardIndex("11111111")),
+		Payload: string(filteredPayload),
+	})
+
+	select {
+	case msg := <-connAllowed.sendCh:
+		if !strings.Contains(string(msg), "top-secret") {
+			t.Fatalf("authorized member got unexpected frame: %s", msg)
+		}
+	default:
+		t.Fatal("authorized member u_allowed did not receive filtered guild event")
+	}
+	select {
+	case msg := <-connDenied.sendCh:
+		t.Fatalf("unauthorized same-guild member u_denied must NOT receive filtered event, got %s", msg)
+	default:
+	}
+
+	// Empty allowed list with HasAllowedUserFilter=true must fail closed and deliver to nobody.
+	emptyPayload, err := events.MarshalShardedGuildEventFiltered("11111111", secretEnv, nil)
+	if err != nil {
+		t.Fatalf("MarshalShardedGuildEventFiltered(nil): %v", err)
+	}
+	gw.handlePubSubMessage(&goredis.Message{
+		Channel: events.GuildShardPubSubChannel(events.GuildShardIndex("11111111")),
+		Payload: string(emptyPayload),
+	})
+	select {
+	case msg := <-connAllowed.sendCh:
+		t.Fatalf("empty allowlist must fail closed, got %s on u_allowed", msg)
+	default:
+	}
+	select {
+	case msg := <-connDenied.sendCh:
+		t.Fatalf("empty allowlist must fail closed, got %s on u_denied", msg)
+	default:
+	}
+}
+
+func TestGatewayUserJoinedGuildsCacheHitAndInvalidation(t *testing.T) {
+	finder := &fakeGuildMembershipFinder{
+		members: map[string]map[string]bool{
+			"u_target": {"11111111": true},
+		},
+	}
+	gw := NewGateway(Options{
+		GuildMemberships: finder,
+	})
+	defer gw.Close()
+
+	cWatch1 := &clientConn{
+		id:            "c_watch_1",
+		userID:        "u_watch_1",
+		sendCh:        make(chan []byte, 4),
+		closeCh:       make(chan struct{}),
+		indexedGuilds: map[string]struct{}{"11111111": {}},
+	}
+	cWatch2 := &clientConn{
+		id:            "c_watch_2",
+		userID:        "u_watch_2",
+		sendCh:        make(chan []byte, 4),
+		closeCh:       make(chan struct{}),
+		indexedGuilds: map[string]struct{}{"22222222": {}},
+	}
+	gw.mu.Lock()
+	gw.conns["u_watch_1"] = map[string]*clientConn{cWatch1.id: cWatch1}
+	gw.conns["u_watch_2"] = map[string]*clientConn{cWatch2.id: cWatch2}
+	gw.addGuildWatcherLocked("11111111", cWatch1)
+	gw.addGuildWatcherLocked("22222222", cWatch2)
+	gw.mu.Unlock()
+
+	// 1. First presence fan-out misses cache -> queries ListJoinedGuildIDs once and populates cache.
+	gw.fanoutPresence(events.PresenceRecord{
+		UserID:      "u_target",
+		Status:      events.PresenceOnline,
+		UpdatedAtMs: 100,
+	})
+	deadline := time.Now().Add(2 * time.Second)
+	var firstBatch []events.PresenceRecord
+	for time.Now().Before(deadline) {
+		firstBatch = cWatch1.drainPresence()
+		if len(firstBatch) > 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(firstBatch) != 1 || firstBatch[0].UserID != "u_target" || firstBatch[0].Status != events.PresenceOnline {
+		t.Fatalf("expected u_target online presence on cWatch1, got %+v", firstBatch)
+	}
+	if got := finder.listCallCount(); got != 1 {
+		t.Fatalf("expected 1 ListJoinedGuildIDs call after initial miss, got %d", got)
+	}
+
+	// 2. Second presence fan-out hits cache synchronously with zero extra ListJoinedGuildIDs queries.
+	gw.fanoutPresence(events.PresenceRecord{
+		UserID:      "u_target",
+		Status:      events.PresenceAway,
+		UpdatedAtMs: 200,
+	})
+	secondBatch := cWatch1.drainPresence()
+	if len(secondBatch) != 1 || secondBatch[0].UserID != "u_target" || secondBatch[0].Status != events.PresenceAway {
+		t.Fatalf("expected cached synchronous u_target away presence on cWatch1, got %+v", secondBatch)
+	}
+	if got := finder.listCallCount(); got != 1 {
+		t.Fatalf("expected cache hit with listCallCount still 1, got %d", got)
+	}
+
+	// 3. Delivering `guild.joined` immediately invalidates u_target's cached guild list.
+	finder.mu.Lock()
+	finder.members["u_target"]["22222222"] = true
+	finder.mu.Unlock()
+	joinEnv, _ := json.Marshal(events.Envelope{
+		Type:        events.TypeGuildJoined,
+		Seq:         1,
+		TimestampMs: 250,
+		Payload:     json.RawMessage(`{"guildId":"22222222"}`),
+	})
+	gw.deliverToUser("u_target", joinEnv)
+	if _, stillCached := gw.getCachedUserGuilds("u_target"); stillCached {
+		t.Fatal("expected userGuildsCache entry invalidated immediately on guild.joined")
+	}
+
+	// Next presence fan-out re-fetches memberships and reaches cWatch2 in guild 22222222.
+	gw.fanoutPresence(events.PresenceRecord{
+		UserID:      "u_target",
+		Status:      events.PresenceOnline,
+		UpdatedAtMs: 300,
+	})
+	deadline = time.Now().Add(2 * time.Second)
+	var watch2Batch []events.PresenceRecord
+	for time.Now().Before(deadline) {
+		watch2Batch = cWatch2.drainPresence()
+		if len(watch2Batch) > 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if len(watch2Batch) != 1 || watch2Batch[0].UserID != "u_target" {
+		t.Fatalf("expected refreshed presence delivered to newly joined guild watcher cWatch2, got %+v", watch2Batch)
+	}
+	if got := finder.listCallCount(); got != 2 {
+		t.Fatalf("expected 2 ListJoinedGuildIDs calls after guild.joined invalidation, got %d", got)
+	}
+
+	// 4. Delivering `guild.left` also invalidates u_target's cached guild list immediately.
+	leaveEnv, _ := json.Marshal(events.Envelope{
+		Type:        events.TypeGuildLeft,
+		Seq:         2,
+		TimestampMs: 350,
+		Payload:     json.RawMessage(`{"guildId":"22222222"}`),
+	})
+	gw.deliverToUser("u_target", leaveEnv)
+	if _, stillCached := gw.getCachedUserGuilds("u_target"); stillCached {
+		t.Fatal("expected userGuildsCache entry invalidated immediately on guild.left")
+	}
+}
+
+func TestCompleteHandshakeOverflowAbortAndGuildWatchEpochDefense(t *testing.T) {
+	// 1. Overflowing preHelloFrames closes closeCh and makes completeHandshake abort cleanly without emitting hello_ok.
+	conn := &clientConn{
+		id:          "c_overflow",
+		userID:      "u_1",
+		sendCh:      make(chan []byte, 2),
+		closeCh:     make(chan struct{}),
+		handshaking: true,
+	}
+	conn.enqueue([]byte(`{"type":"e1","seq":2}`))
+	conn.enqueue([]byte(`{"type":"e2","seq":3}`))
+	conn.enqueue([]byte(`{"type":"e3","seq":4}`)) // triggers overflow + closeSignal()
+	select {
+	case <-conn.closeCh:
+	default:
+		t.Fatal("expected closeCh signaled after preHelloFrames overflow")
+	}
+	if conn.completeHandshake([]byte(`{"type":"hello_ok","seq":1}`), 1) {
+		t.Fatal("expected completeHandshake to return false after preHelloFrames overflow")
+	}
+	if len(conn.sendCh) != 0 {
+		t.Fatalf("expected 0 frames sent on overflowed handshake, got %d", len(conn.sendCh))
+	}
+
+	// 2. Concurrent guild.left bumping userGuildEpoch prevents stale guild.watch results from re-attaching kicked guild.
+	gw := NewGateway(Options{})
+	defer gw.Close()
+	cWatch := &clientConn{
+		id:            "c_epoch",
+		userID:        "u_kicked",
+		sendCh:        make(chan []byte, 4),
+		closeCh:       make(chan struct{}),
+		indexedGuilds: make(map[string]struct{}),
+	}
+	gw.mu.Lock()
+	gw.conns["u_kicked"] = map[string]*clientConn{cWatch.id: cWatch}
+	gw.mu.Unlock()
+
+	staleEpoch := gw.currentUserGuildEpoch("u_kicked")
+	gw.detachGuildFromUserConns("u_kicked", "g_kicked", []*clientConn{cWatch})
+	if gw.syncConnGuildWatchersIfEpoch(cWatch, map[string]struct{}{"g_kicked": {}}, staleEpoch) {
+		t.Fatal("expected syncConnGuildWatchersIfEpoch to reject stale epoch after guild.left")
+	}
+	gw.mu.RLock()
+	_, attached := cWatch.indexedGuilds["g_kicked"]
+	gw.mu.RUnlock()
+	if attached {
+		t.Fatal("expected kicked guild not re-attached under stale epoch")
+	}
+}

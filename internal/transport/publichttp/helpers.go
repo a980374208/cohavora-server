@@ -20,6 +20,7 @@ import (
 const (
 	maxDefaultRequestBodyBytes int64 = 1 << 20  // 1 MiB
 	maxAuthRequestBodyBytes    int64 = 64 << 10 // 64 KiB
+	maxMediaUploadBodyBytes    int64 = 8 << 20  // 8 MiB
 )
 
 const (
@@ -107,6 +108,8 @@ func limitPublicRequestBody() gin.HandlerFunc {
 				switch c.Request.URL.Path {
 				case "/user/login", "/user/guest_login", "/user/refresh_token", "/user/update_user_password":
 					limit = maxAuthRequestBodyBytes
+				case "/media/upload":
+					limit = maxMediaUploadBodyBytes
 				}
 			}
 			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)

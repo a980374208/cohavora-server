@@ -29,6 +29,8 @@ import (
 	authsvc "github.com/a980374208/cohavora-server/internal/service/auth"
 	callsvc "github.com/a980374208/cohavora-server/internal/service/call"
 	contactsvc "github.com/a980374208/cohavora-server/internal/service/contact"
+	dmsvc "github.com/a980374208/cohavora-server/internal/service/dm"
+	guildsvc "github.com/a980374208/cohavora-server/internal/service/guild"
 	meetingsvc "github.com/a980374208/cohavora-server/internal/service/meeting"
 	orgsvc "github.com/a980374208/cohavora-server/internal/service/org"
 	usersvc "github.com/a980374208/cohavora-server/internal/service/user"
@@ -78,6 +80,9 @@ type RuntimeDeps struct {
 	Users            repo.UserStore
 	Meetings         repo.MeetingStore
 	Contacts         repo.ContactDB
+	Guilds           repo.GuildDB
+	DirectMessages   repo.DirectMessageDB
+	GuildVoice       repo.GuildVoiceStateStore
 	PushTokens       repo.PushTokenDB
 	Sessions         repo.SessionStore
 	TxRunner         repo.TxRunner
@@ -201,6 +206,9 @@ func BuildRuntimeWithDeps(
 	userStore := deps.Users
 	meetingStore := deps.Meetings
 	contactDB := deps.Contacts
+	guildDB := deps.Guilds
+	dmDB := deps.DirectMessages
+	guildVoiceStore := deps.GuildVoice
 	pushTokenDB := deps.PushTokens
 	sessionStore := deps.Sessions
 	txRunner := deps.TxRunner
@@ -240,6 +248,22 @@ func BuildRuntimeWithDeps(
 			}
 			contactDB = cdb
 		}
+		if guildDB == nil {
+			gdb, err := mongorepo.NewGuildDBWithTx(db, txRunner)
+			if err != nil {
+				cleanupInfra()
+				return nil, fmt.Errorf("app: init guild repository: %w", err)
+			}
+			guildDB = gdb
+		}
+		if dmDB == nil {
+			ddb, err := mongorepo.NewDirectMessageDBWithTx(db, txRunner)
+			if err != nil {
+				cleanupInfra()
+				return nil, fmt.Errorf("app: init direct message repository: %w", err)
+			}
+			dmDB = ddb
+		}
 		if pushTokenDB == nil {
 			pdb, err := mongorepo.NewPushTokenDB(db)
 			if err != nil {
@@ -267,6 +291,15 @@ func BuildRuntimeWithDeps(
 	var eventHub *events.Hub
 	if redisRaw != nil {
 		eventHub = events.NewHub(redisRaw)
+	}
+	if guildDB == nil {
+		guildDB = store.NewMemoryGuildDB()
+	}
+	if dmDB == nil {
+		dmDB = store.NewMemoryDirectMessageDB()
+	}
+	if guildVoiceStore == nil {
+		guildVoiceStore = redisrepo.NewGuildVoiceStore(redisRaw)
 	}
 
 	pushDispatcher := deps.PushDispatcher
@@ -505,6 +538,30 @@ func BuildRuntimeWithDeps(
 		Logger:        log,
 	})
 
+	guildSvc := guildsvc.NewService(guildsvc.Options{
+		Guilds:     guildDB,
+		Users:      userStore,
+		VoiceStore: guildVoiceStore,
+		RTC:        rtcClient,
+		Redis:      redisRaw,
+		EventHub:   eventHub,
+		Logger:     log,
+	})
+	if meetingSvc != nil {
+		meetingSvc.SetGuildVoiceEvictor(guildSvc.EvictUserActiveVoice)
+	}
+	if callSvc != nil {
+		callSvc.SetGuildVoiceEvictor(guildSvc.EvictUserActiveVoice)
+	}
+	dmSvc := dmsvc.NewService(dmsvc.Options{
+		DMs:      dmDB,
+		Users:    userStore,
+		Contacts: contactDB,
+		Guilds:   guildDB,
+		EventHub: eventHub,
+		Logger:   log,
+	})
+
 	var wsGateway *ws.Gateway
 	var wsHandler publichttp.WSGatewayHandler
 	if mode != server.ModeAdmin && (redisRaw != nil || authSvc != nil) {
@@ -521,6 +578,7 @@ func BuildRuntimeWithDeps(
 			EventHub:           eventHub,
 			CallFinder:         callFinder,
 			PresenceAuthorizer: presenceAuth,
+			GuildMemberships:   guildSvc,
 			Sessions:           authSvc,
 			TokenConfig:        norm.Auth.PublicToken,
 			Metrics:            reg,
@@ -559,10 +617,12 @@ func BuildRuntimeWithDeps(
 	if contactSvc != nil {
 		contactHandler = contactSvc
 	}
+	var callWebhook publichttp.WebhookService
 	if callSvc != nil {
 		callHandler = callSvc
-		webhookHandler = callSvc
+		callWebhook = callSvc
 	}
+	webhookHandler = publichttp.NewCompositeWebhookService(callWebhook, guildSvc)
 	if meetingSvc != nil {
 		meetingHandler = &meetingServiceAdapter{Service: meetingSvc}
 	}
@@ -572,15 +632,17 @@ func BuildRuntimeWithDeps(
 
 	publicRegister := func(engine *gin.Engine) {
 		publichttp.RegisterRoutes(engine, publichttp.RouterDeps{
-			Auth:             authMW,
-			AuthService:      authSvc,
-			UserService:      userAccountSvc,
-			ContactService:   contactHandler,
-			CallService:      callHandler,
-			MeetingService:   meetingHandler,
-			AgentService:     agentHandler,
-			WebhookService:   webhookHandler,
-			WSGateway:        wsHandler,
+			Auth:                 authMW,
+			AuthService:          authSvc,
+			UserService:          userAccountSvc,
+			ContactService:       contactHandler,
+			CallService:          callHandler,
+			MeetingService:       meetingHandler,
+			AgentService:         agentHandler,
+			GuildService:         guildSvc,
+			DirectMessageService: dmSvc,
+			WebhookService:       webhookHandler,
+			WSGateway:            wsHandler,
 			Redis:               redisRaw,
 			LoginLimiter:        loginLimiter,
 			LoginAccountLimiter: loginAccountLimiter,
@@ -665,6 +727,15 @@ func BuildRuntimeWithDeps(
 	var workers []server.WorkerFunc
 	if mode != server.ModeAdmin && meetingSvc != nil {
 		workers = append(workers, meetingSvc.RunStatusPatrol)
+	}
+	if mode != server.ModeAdmin && eventHub != nil && dmSvc != nil {
+		workers = append(workers, dmSvc.RunPendingDeliveries)
+	}
+	if mode != server.ModeAdmin && guildSvc != nil {
+		voicePatrolInterval := deps.PatrolInterval
+		workers = append(workers, func(bgCtx context.Context) {
+			guildSvc.RunVoicePatrol(bgCtx, voicePatrolInterval)
+		})
 	}
 
 	var onWSClose func()

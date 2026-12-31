@@ -36,6 +36,7 @@ import (
 	"github.com/a980374208/cohavora-server/internal/pkg/metrics"
 	"github.com/a980374208/cohavora-server/internal/repo"
 	"github.com/a980374208/cohavora-server/internal/repo/model"
+	"github.com/a980374208/cohavora-server/internal/repo/store"
 	orgsvc "github.com/a980374208/cohavora-server/internal/service/org"
 	"github.com/a980374208/cohavora-server/internal/transport/adminhttp"
 	"github.com/a980374208/cohavora-server/internal/transport/publichttp"
@@ -127,7 +128,24 @@ func wiringRuntimeConfig(t *testing.T) *config.Config {
 	}
 }
 
+type startupDeliveryDB struct {
+	repo.DirectMessageDB
+	scanned chan struct{}
+}
+
+func (d *startupDeliveryDB) ListPendingDmMessages(ctx context.Context, after string, limit int64) ([]*model.DmMessage, error) {
+	rows, err := d.DirectMessageDB.ListPendingDmMessages(ctx, after, limit)
+	if err == nil && after == "" && limit > 0 {
+		select {
+		case d.scanned <- struct{}{}:
+		default:
+		}
+	}
+	return rows, err
+}
+
 func TestBuildRuntimeEndToEndWiringAndFlows(t *testing.T) {
+	dms := &startupDeliveryDB{DirectMessageDB: store.NewMemoryDirectMessageDB(), scanned: make(chan struct{}, 1)}
 	rdb := startWiringMiniRedis(t)
 	users := newMemUserStore()
 	meetings := newMemMeetingStore()
@@ -155,6 +173,7 @@ func TestBuildRuntimeEndToEndWiringAndFlows(t *testing.T) {
 		Users:            users,
 		Meetings:         meetings,
 		Contacts:         contacts,
+		DirectMessages:   dms,
 		PushTokens:       pushTokens,
 		Sessions:         sessions,
 		OrgPages:         &memOrgPageStore{},
@@ -191,6 +210,12 @@ func TestBuildRuntimeEndToEndWiringAndFlows(t *testing.T) {
 			t.Fatalf("Runtime.Start exited with error: %v", sErr)
 		}
 	}()
+
+	select {
+	case <-dms.scanned:
+	case <-time.After(5 * time.Second):
+		t.Fatal("startup did not scan for pending direct message deliveries")
+	}
 
 	pubBase := "http://" + rt.PublicAddr()
 	admBase := "http://" + rt.AdminAddr()
@@ -446,8 +471,8 @@ func TestMountedRouteSurfaceCounts(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	pubEngine := gin.New()
 	publichttp.RegisterRoutes(pubEngine, publichttp.RouterDeps{})
-	if got := len(pubEngine.Routes()); got != 48 {
-		t.Fatalf("public business route count = %d, want 48", got)
+	if got := len(pubEngine.Routes()); got != 83 {
+		t.Fatalf("public business route count = %d, want 83", got)
 	}
 
 	admEngine := gin.New()
@@ -644,6 +669,9 @@ func (m *memUserStore) UpdateProfile(_ context.Context, userID, _ string, fields
 	}
 	if v, ok := fields["nickname"].(string); ok {
 		u.Nickname = v
+	}
+	if v, ok := fields["avatar_url"].(string); ok {
+		u.AvatarURL = v
 	}
 	return nil
 }
@@ -1359,10 +1387,11 @@ func (r *memMeetingRTC) GetInvitedJoinTokenWithGrant(context.Context, string, st
 // --- Minimal RESP2 Redis server for wiring tests ---
 
 type wiringRedis struct {
-	mu  sync.Mutex
-	kv  map[string]string
-	seq int64
-	ln  net.Listener
+	mu   sync.Mutex
+	kv   map[string]string
+	sets map[string]map[string]struct{}
+	seq  int64
+	ln   net.Listener
 }
 
 func startWiringMiniMongo(t *testing.T) string {
@@ -1456,7 +1485,11 @@ func startWiringMiniRedis(t *testing.T) goredis.UniversalClient {
 	if err != nil {
 		t.Fatalf("listen miniRedis: %v", err)
 	}
-	srv := &wiringRedis{kv: make(map[string]string), ln: ln}
+	srv := &wiringRedis{
+		kv:   make(map[string]string),
+		sets: make(map[string]map[string]struct{}),
+		ln:   ln,
+	}
 	go func() {
 		for {
 			conn, err := ln.Accept()
@@ -1553,6 +1586,41 @@ func (s *wiringRedis) serveConn(conn net.Conn) {
 			_, _ = w.WriteString(":1\r\n")
 		case "HGETALL":
 			_, _ = w.WriteString("*0\r\n")
+		case "HLEN":
+			_, _ = w.WriteString(":0\r\n")
+		case "SADD":
+			added := 0
+			if len(args) >= 3 {
+				sm := s.sets[args[1]]
+				if sm == nil {
+					sm = make(map[string]struct{})
+					s.sets[args[1]] = sm
+				}
+				for _, m := range args[2:] {
+					if _, exists := sm[m]; !exists {
+						sm[m] = struct{}{}
+						added++
+					}
+				}
+			}
+			_, _ = w.WriteString(fmt.Sprintf(":%d\r\n", added))
+		case "SREM":
+			removed := 0
+			if sm := s.sets[args[1]]; sm != nil {
+				for _, m := range args[2:] {
+					if _, exists := sm[m]; exists {
+						delete(sm, m)
+						removed++
+					}
+				}
+			}
+			_, _ = w.WriteString(fmt.Sprintf(":%d\r\n", removed))
+		case "SMEMBERS":
+			sm := s.sets[args[1]]
+			_, _ = w.WriteString(fmt.Sprintf("*%d\r\n", len(sm)))
+			for m := range sm {
+				_, _ = w.WriteString(fmt.Sprintf("$%d\r\n%s\r\n", len(m), m))
+			}
 		case "PUBLISH":
 			_, _ = w.WriteString(":0\r\n")
 		case "ZADD", "ZREMRANGEBYRANK", "EXPIRE", "PEXPIRE":
