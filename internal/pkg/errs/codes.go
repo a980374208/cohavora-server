@@ -57,6 +57,15 @@ const (
 	CallAlreadyEndedError     = 310003
 	CallPermissionDeniedError = 310004
 
+	GuildNotFoundError         = 320001
+	GuildInviteInvalidError    = 320002
+	GuildPermissionDeniedError = 320003
+	ChannelNotFoundError       = 320004
+	VoiceChannelFullError      = 320005
+	DmBlockedByPrivacyError    = 320006
+	GuildOwnerCannotLeaveError = 320007
+	ChannelPasswordError       = 320008
+
 	DatabaseError = 900002
 	NetworkError  = 900004
 	DataError     = 900007
@@ -111,4 +120,13 @@ var (
 	ErrCallNotFound         = NewCodeError(CallNotFoundError, "CallNotFoundError")
 	ErrCallAlreadyEnded     = NewCodeError(CallAlreadyEndedError, "CallAlreadyEndedError")
 	ErrCallPermissionDenied = NewCodeError(CallPermissionDeniedError, "CallPermissionDeniedError")
+
+	ErrGuildNotFound         = NewCodeError(GuildNotFoundError, "GuildNotFoundError")
+	ErrGuildInviteInvalid    = NewCodeError(GuildInviteInvalidError, "GuildInviteInvalidError")
+	ErrGuildPermissionDenied = NewCodeError(GuildPermissionDeniedError, "GuildPermissionDeniedError")
+	ErrChannelNotFound       = NewCodeError(ChannelNotFoundError, "ChannelNotFoundError")
+	ErrVoiceChannelFull      = NewCodeError(VoiceChannelFullError, "VoiceChannelFullError")
+	ErrDmBlockedByPrivacy      = NewCodeError(DmBlockedByPrivacyError, "DmBlockedByPrivacyError")
+	ErrGuildOwnerCannotLeave   = NewCodeError(GuildOwnerCannotLeaveError, "GuildOwnerCannotLeaveError")
+	ErrChannelPasswordNotMatch = NewCodeError(ChannelPasswordError, "ChannelPasswordError")
 )

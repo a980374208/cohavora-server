@@ -55,6 +55,14 @@ func TestFrozenErrorCodesDistinctAndExpected(t *testing.T) {
 		"CallNotFoundError":                 CallNotFoundError,
 		"CallAlreadyEndedError":             CallAlreadyEndedError,
 		"CallPermissionDeniedError":         CallPermissionDeniedError,
+		"GuildNotFoundError":                GuildNotFoundError,
+		"GuildInviteInvalidError":           GuildInviteInvalidError,
+		"GuildPermissionDeniedError":        GuildPermissionDeniedError,
+		"ChannelNotFoundError":              ChannelNotFoundError,
+		"VoiceChannelFullError":             VoiceChannelFullError,
+		"DmBlockedByPrivacyError":           DmBlockedByPrivacyError,
+		"GuildOwnerCannotLeaveError":        GuildOwnerCannotLeaveError,
+		"ChannelPasswordError":              ChannelPasswordError,
 		"DatabaseError":                     DatabaseError,
 		"NetworkError":                      NetworkError,
 		"DataError":                         DataError,
@@ -175,6 +183,13 @@ func TestAllSentinelsHaveExpectedCodes(t *testing.T) {
 		{ErrCallNotFound, CallNotFoundError},
 		{ErrCallAlreadyEnded, CallAlreadyEndedError},
 		{ErrCallPermissionDenied, CallPermissionDeniedError},
+		{ErrGuildNotFound, GuildNotFoundError},
+		{ErrGuildInviteInvalid, GuildInviteInvalidError},
+		{ErrGuildPermissionDenied, GuildPermissionDeniedError},
+		{ErrChannelNotFound, ChannelNotFoundError},
+		{ErrVoiceChannelFull, VoiceChannelFullError},
+		{ErrDmBlockedByPrivacy, DmBlockedByPrivacyError},
+		{ErrGuildOwnerCannotLeave, GuildOwnerCannotLeaveError},
 	}
 	for _, tc := range cases {
 		if tc.err.Code() != tc.code {

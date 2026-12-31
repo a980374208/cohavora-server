@@ -275,3 +275,97 @@ type SessionStore interface {
 	AcquireRefreshLock(ctx context.Context, sessionID, lockToken string, ttl time.Duration) (bool, error)
 	ReleaseRefreshLock(ctx context.Context, sessionID, lockToken string) error
 }
+
+// GuildDB defines persistence operations for community servers (guilds), roles, channels,
+// memberships, invites, user preferences, and channel messages.
+type GuildDB interface {
+	CreateGuildBundle(ctx context.Context, guild *model.Guild, roles []*model.GuildRole, channels []*model.GuildChannel, ownerMember *model.GuildMember, invite *model.GuildInvite) error
+	GetGuild(ctx context.Context, guildID string) (*model.Guild, error)
+	GetGuildsByIDs(ctx context.Context, guildIDs []string) ([]*model.Guild, error)
+	GuildIDExists(ctx context.Context, guildID string) (bool, error)
+	UpdateGuild(ctx context.Context, guildID string, fields map[string]any) (*model.Guild, error)
+	DeleteGuildCascade(ctx context.Context, guildID string) error
+
+	CreateInvite(ctx context.Context, invite *model.GuildInvite) error
+	GetInviteByCode(ctx context.Context, code string) (*model.GuildInvite, error)
+	GetGuildByDefaultInviteCode(ctx context.Context, code string) (*model.Guild, error)
+
+	ListRoles(ctx context.Context, guildID string) ([]*model.GuildRole, error)
+	UpsertRole(ctx context.Context, role *model.GuildRole) error
+	DeleteRoleAndDetach(ctx context.Context, guildID, roleID string) error
+
+	GetBan(ctx context.Context, guildID, userID string) (*model.GuildBan, error)
+	ListBans(ctx context.Context, guildID string) ([]*model.GuildBan, error)
+	UpsertBan(ctx context.Context, ban *model.GuildBan) error
+	DeleteBan(ctx context.Context, guildID, userID string) (bool, error)
+
+	GetMember(ctx context.Context, guildID, userID string) (*model.GuildMember, error)
+	ListGuildMembers(ctx context.Context, guildID string) ([]*model.GuildMember, error)
+	ListUserGuildMemberships(ctx context.Context, userID string) ([]*model.GuildMember, error)
+	FilterSharedGuildUserIDs(ctx context.Context, guildIDs []string, candidateUserIDs []string) (map[string]struct{}, error)
+	AddMember(ctx context.Context, member *model.GuildMember) error
+	UpdateMemberRoles(ctx context.Context, guildID, userID string, roleIDs []string, updatedAtMs int64) error
+	RemoveMember(ctx context.Context, guildID, userID string) error
+
+	GetChannel(ctx context.Context, guildID, channelID string) (*model.GuildChannel, error)
+	ListChannels(ctx context.Context, guildID string) ([]*model.GuildChannel, error)
+	CreateChannel(ctx context.Context, ch *model.GuildChannel) error
+	UpdateChannel(ctx context.Context, guildID, channelID string, fields map[string]any) (*model.GuildChannel, error)
+	UpdateChannelLastPreviewIfSeq(ctx context.Context, guildID, channelID string, expectedSeq int64, preview string) error
+	DeleteChannel(ctx context.Context, guildID, channelID string) error
+	ClearParentChannel(ctx context.Context, guildID, parentChannelID string) error
+
+	GetGuildPref(ctx context.Context, guildID, userID string) (*model.GuildMemberPref, error)
+	ListGuildPrefsByGuild(ctx context.Context, guildID string) (map[string]*model.GuildMemberPref, error)
+	ListUserGuildPrefs(ctx context.Context, userID string, guildIDs []string) (map[string]*model.GuildMemberPref, error)
+	UpsertGuildPref(ctx context.Context, pref *model.GuildMemberPref) error
+
+	GetChannelPref(ctx context.Context, guildID, channelID, userID string) (*model.GuildChannelPref, error)
+	ListUserChannelPrefs(ctx context.Context, guildID, userID string) (map[string]*model.GuildChannelPref, error)
+	UpsertChannelPref(ctx context.Context, pref *model.GuildChannelPref) error
+
+	NextChannelMsgSeq(ctx context.Context, guildID, channelID string) (int64, error)
+	FindChannelMessageByClientID(ctx context.Context, guildID, channelID, senderUserID, clientMsgID string) (*model.ChannelMessage, error)
+	CreateChannelMessageAndTouchChannel(ctx context.Context, msg *model.ChannelMessage, preview string) error
+	GetChannelMessage(ctx context.Context, guildID, channelID, messageID string) (*model.ChannelMessage, error)
+	ListChannelMessages(ctx context.Context, guildID, channelID string, beforeSeq int64, limit int64, pinnedOnly bool) ([]*model.ChannelMessage, bool, error)
+	ToggleChannelMessageReaction(ctx context.Context, guildID, channelID, messageID, emoji, userID string, add bool) (*model.ChannelMessage, error)
+	SetChannelMessagePinned(ctx context.Context, guildID, channelID, messageID string, pinned bool) (*model.ChannelMessage, error)
+	SoftDeleteChannelMessage(ctx context.Context, guildID, channelID, messageID string) error
+	SearchChannelMessages(ctx context.Context, guildID string, allowedChannelIDs []string, keyword string, limit int64) ([]*model.ChannelMessage, error)
+
+	SaveMediaBlob(ctx context.Context, blob *model.MediaBlob) error
+	GetMediaBlob(ctx context.Context, mediaID string) (*model.MediaBlob, error)
+}
+
+// DirectMessageDB defines persistence operations for 1v1 direct message threads, member states, and messages.
+type DirectMessageDB interface {
+	GetThread(ctx context.Context, threadID string) (*model.DmThread, error)
+	EnsureThread(ctx context.Context, userAID, userBID string, nowMs int64) (*model.DmThread, error)
+	GetMemberState(ctx context.Context, threadID, userID string) (*model.DmThreadMemberState, error)
+	// UpsertMemberState merges read and visibility cursors and returns the stored state in place.
+	UpsertMemberState(ctx context.Context, state *model.DmThreadMemberState) error
+	ListUserOpenThreads(ctx context.Context, userID string) ([]*model.DmThread, map[string]*model.DmThreadMemberState, error)
+	CountUnreadDmMessages(ctx context.Context, ranges []model.DmUnreadRange) (map[string]int64, error)
+	NextDmMsgSeq(ctx context.Context, threadID string) (int64, error)
+	FindDmMessageByClientID(ctx context.Context, threadID, senderUserID, clientMsgID string) (*model.DmMessage, error)
+	CreateDmMessageAndTouchThread(ctx context.Context, msg *model.DmMessage, preview string) (*model.DmThread, error)
+	ListPendingDmMessages(ctx context.Context, afterMessageID string, limit int64) ([]*model.DmMessage, error)
+	// CompleteDmIndexing clears a pending marker after delivery acknowledgement or suppression.
+	CompleteDmIndexing(ctx context.Context, threadID, messageID string) (bool, error)
+	GetDmMessage(ctx context.Context, threadID, messageID string) (*model.DmMessage, error)
+	ListDmMessages(ctx context.Context, threadID string, beforeSeq int64, limit int64) ([]*model.DmMessage, bool, error)
+}
+
+// GuildVoiceStateStore manages ephemeral real-time voice channel member states
+// (`om:guild:vc_state:<guildID>`) and single-account active voice pointers (`om:user:active_vc:<userID>`).
+type GuildVoiceStateStore interface {
+	JoinVoice(ctx context.Context, state model.VoiceMemberState) (prev *model.VoiceMemberState, channelStates []model.VoiceMemberState, err error)
+	UpdateVoiceState(ctx context.Context, guildID, channelID, userID string, fn func(cur *model.VoiceMemberState) error) (*model.VoiceMemberState, error)
+	LeaveVoice(ctx context.Context, guildID, channelID, userID string) (*model.VoiceMemberState, bool, error)
+	LeaveRoomAll(ctx context.Context, guildID, channelID string) ([]model.VoiceMemberState, error)
+	GetVoiceState(ctx context.Context, guildID, userID string) (*model.VoiceMemberState, error)
+	GetUserActiveVoice(ctx context.Context, userID string) (*model.ActiveUserVoiceRef, error)
+	ListGuildVoiceStates(ctx context.Context, guildID string) ([]model.VoiceMemberState, error)
+	ListChannelVoiceStates(ctx context.Context, guildID, channelID string) ([]model.VoiceMemberState, error)
+}
