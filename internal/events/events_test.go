@@ -61,6 +61,38 @@ func (s *stubEventsRedis) EvalSha(_ context.Context, script string, keys []strin
 	if s.evalErr != nil {
 		return goredis.NewCmdResult(nil, s.evalErr)
 	}
+	if (script == luaListEventsSince.Hash() || strings.Contains(script, `ZRANGEBYSCORE`)) && len(keys) == 2 && len(args) >= 1 {
+		if s.getErrByKey != nil {
+			if err := s.getErrByKey[keys[0]]; err != nil {
+				return goredis.NewCmdResult(nil, err)
+			}
+		}
+		if s.getErr != nil {
+			return goredis.NewCmdResult(nil, s.getErr)
+		}
+		var latestSeq int64
+		if v, ok := s.getData[keys[0]]; ok && v != "" {
+			latestSeq, _ = strconv.ParseInt(v, 10, 64)
+		}
+		sinceSeq, _ := strconv.ParseInt(fmt.Sprint(args[0]), 10, 64)
+		if sinceSeq <= 0 || latestSeq == 0 || sinceSeq > latestSeq {
+			return goredis.NewCmdResult([]any{latestSeq, int64(1), []any{}}, nil)
+		}
+		if sinceSeq == latestSeq {
+			return goredis.NewCmdResult([]any{latestSeq, int64(0), []any{}}, nil)
+		}
+		if s.zrangeErr != nil {
+			return goredis.NewCmdResult(nil, s.zrangeErr)
+		}
+		if len(s.zrangeScores) == 0 || int64(s.zrangeScores[0].Score) > sinceSeq+1 {
+			return goredis.NewCmdResult([]any{latestSeq, int64(1), []any{}}, nil)
+		}
+		members := make([]any, 0, len(s.zrangeMembers))
+		for _, m := range s.zrangeMembers {
+			members = append(members, m)
+		}
+		return goredis.NewCmdResult([]any{latestSeq, int64(0), members}, nil)
+	}
 	if (script == renewMeetingScript.Hash() || strings.Contains(script, `redis.call("EXPIRE", KEYS[1], tonumber(ARGV[2]))`)) && len(keys) == 1 && len(args) >= 2 {
 		cur, ok := s.getData[keys[0]]
 		if !ok {
@@ -1178,4 +1210,82 @@ func TestSameRoomRapidReentryPreservesInMeetingIndexAndSurfacesHSetError(t *test
 			}
 		}
 	})
+}
+
+func TestGuildShardedPubSubEvents(t *testing.T) {
+	channels := GuildShardPubSubChannels()
+	if len(channels) != GuildPubSubShards {
+		t.Fatalf("GuildShardPubSubChannels len = %d, want %d", len(channels), GuildPubSubShards)
+	}
+	if GuildShardPubSubChannel(-1) != "om:pubsub:guild:shard:15" || GuildShardPubSubChannel(16) != "om:pubsub:guild:shard:0" {
+		t.Fatalf("unexpected wrapped guild shard channels")
+	}
+
+	rdb := &stubEventsRedis{}
+	hub := NewHub(rdb)
+	err := hub.PublishGuildEvent(context.Background(), "32677365", TypeGuildVoiceStateUpdated, map[string]any{
+		"guildId":   "32677365",
+		"channelId": "ch_vc_1",
+		"userId":    "10001",
+		"left":      false,
+	})
+	if err != nil {
+		t.Fatalf("PublishGuildEvent failed: %v", err)
+	}
+	if len(rdb.evalCalls) != 0 {
+		t.Fatalf("PublishGuildEvent must not touch durable ZSet inbox, got %d eval calls", len(rdb.evalCalls))
+	}
+	pubCh, pubRaw := rdb.lastPublished()
+	wantCh := GuildShardPubSubChannel(GuildShardIndex("32677365"))
+	if pubCh != wantCh {
+		t.Fatalf("published channel = %q, want %q", pubCh, wantCh)
+	}
+	gid, envRaw, ok := ParseShardedGuildEvent([]byte(pubRaw))
+	if !ok || gid != "32677365" {
+		t.Fatalf("ParseShardedGuildEvent mismatch: ok=%v gid=%q raw=%s", ok, gid, pubRaw)
+	}
+	var env Envelope
+	if err := json.Unmarshal(envRaw, &env); err != nil || env.Type != TypeGuildVoiceStateUpdated || env.Seq != 0 {
+		t.Fatalf("unexpected guild broadcast envelope: err=%v env=%+v", err, env)
+	}
+	fullUnfiltered, ok := ParseShardedGuildEventFull([]byte(pubRaw))
+	if !ok || fullUnfiltered.HasAllowedUserFilter || len(fullUnfiltered.AllowedUserIDs) != 0 {
+		t.Fatalf("unfiltered guild event mismatch: ok=%v evt=%+v", ok, fullUnfiltered)
+	}
+
+	// Filtered guild event preserves HasAllowedUserFilter and deduplicated AllowedUserIDs.
+	if err := hub.PublishGuildEventFiltered(context.Background(), "32677365", TypeChannelMessageCreated, map[string]any{
+		"guildId":   "32677365",
+		"channelId": "ch_priv",
+		"messageId": "m_secret",
+	}, []string{" 10001 ", "10002", "10001", ""}); err != nil {
+		t.Fatalf("PublishGuildEventFiltered failed: %v", err)
+	}
+	fCh, fRaw := rdb.lastPublished()
+	if fCh != wantCh {
+		t.Fatalf("filtered published channel = %q, want %q", fCh, wantCh)
+	}
+	fullFiltered, ok := ParseShardedGuildEventFull([]byte(fRaw))
+	if !ok || fullFiltered.GuildID != "32677365" || !fullFiltered.HasAllowedUserFilter ||
+		len(fullFiltered.AllowedUserIDs) != 2 || fullFiltered.AllowedUserIDs[0] != "10001" || fullFiltered.AllowedUserIDs[1] != "10002" {
+		t.Fatalf("ParseShardedGuildEventFull filtered mismatch: ok=%v evt=%+v raw=%s", ok, fullFiltered, fRaw)
+	}
+	var fEnv Envelope
+	if err := json.Unmarshal(fullFiltered.Envelope, &fEnv); err != nil || fEnv.Type != TypeChannelMessageCreated {
+		t.Fatalf("unexpected filtered guild envelope: err=%v env=%+v", err, fEnv)
+	}
+
+	// Empty allowedUserIDs still sets HasAllowedUserFilter=true (fail-closed).
+	if err := hub.PublishGuildEventFiltered(context.Background(), "32677365", TypeChannelMessageDeleted, map[string]any{
+		"guildId":   "32677365",
+		"channelId": "ch_priv",
+		"messageId": "m_secret",
+	}, nil); err != nil {
+		t.Fatalf("PublishGuildEventFiltered(empty) failed: %v", err)
+	}
+	_, emptyRaw := rdb.lastPublished()
+	fullEmpty, ok := ParseShardedGuildEventFull([]byte(emptyRaw))
+	if !ok || !fullEmpty.HasAllowedUserFilter || len(fullEmpty.AllowedUserIDs) != 0 {
+		t.Fatalf("expected fail-closed empty filter flag preserved, got ok=%v evt=%+v raw=%s", ok, fullEmpty, emptyRaw)
+	}
 }

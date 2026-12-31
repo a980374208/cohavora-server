@@ -54,11 +54,6 @@ type preparedImportItem struct {
 	hashedPassword string
 }
 
-type deptResolveEntry struct {
-	leafDeptID   string
-	leafDeptName string
-}
-
 // ImportUsers validates, hashes passwords in a bounded bcrypt worker pool, upserts users and
 // slash-delimited departments, rebuilds search_tokens, bumps org tree version, and notifies clients.
 func (s *Service) ImportUsers(ctx context.Context, rows []xlsx.ImportUserRow) (*dto.ImportUsersResp, error) {
@@ -127,11 +122,19 @@ func (s *Service) ImportUsers(ctx context.Context, rows []xlsx.ImportUserRow) (*
 			}()
 		}
 
-		existingDeptIDs, deptNameByID, loadErr := s.loadDepartmentCatalog(opCtx)
+		depts, _, loadErr := s.contacts.ListDepartments(opCtx)
 		if loadErr != nil {
 			return loadErr
 		}
-		deptCache := make(map[string]deptResolveEntry)
+		catalog := repo.NewDepartmentCatalog(depts)
+		// Reject ambiguous paths before writing even the first row on standalone stores.
+		for i := range items {
+			if items[i].deptPath != "" {
+				if _, _, err := catalog.Resolve(items[i].deptPath); err != nil {
+					return err
+				}
+			}
+		}
 		var orgCode string
 
 		ensureOrgCode := func() (string, error) {
@@ -169,19 +172,15 @@ func (s *Service) ImportUsers(ctx context.Context, rows []xlsx.ImportUserRow) (*
 				deptNames []string
 			)
 			if item.deptPath != "" {
-				resolved, created, deptErr := s.resolveImportDepartment(opCtx, item.deptPath, existingDeptIDs, deptNameByID, deptCache, markDirty)
+				leaf, created, deptErr := s.resolveImportDepartment(opCtx, item.deptPath, catalog, markDirty)
 				if deptErr != nil {
 					return deptErr
 				}
 				if created {
 					createdDeptPaths = append(createdDeptPaths, item.deptPath)
 				}
-				if resolved.leafDeptID != "" {
-					deptIDs = []string{resolved.leafDeptID}
-				}
-				if resolved.leafDeptName != "" {
-					deptNames = []string{resolved.leafDeptName}
-				}
+				deptIDs = []string{leaf.DeptID}
+				deptNames = []string{leaf.Name}
 			}
 
 			if item.existing == nil {
@@ -191,7 +190,7 @@ func (s *Service) ImportUsers(ctx context.Context, rows []xlsx.ImportUserRow) (*
 				}
 				createdUserIDs = append(createdUserIDs, uid)
 			} else {
-				uid, updateErr := s.updateImportedUser(opCtx, item, deptIDs, deptNames, deptNameByID, ensureOrgCode, markDirty, txEffects)
+				uid, updateErr := s.updateImportedUser(opCtx, item, deptIDs, deptNames, catalog, ensureOrgCode, markDirty, txEffects)
 				if updateErr != nil {
 					return updateErr
 				}
@@ -443,58 +442,54 @@ func (s *Service) hashImportPasswords(ctx context.Context, items []preparedImpor
 	return ctx.Err()
 }
 
-func (s *Service) loadDepartmentCatalog(ctx context.Context) (map[string]struct{}, map[string]string, error) {
-	existingIDs := make(map[string]struct{})
-	nameByID := make(map[string]string)
-	depts, _, err := s.contacts.ListDepartments(ctx)
-	if err != nil {
-		return nil, nil, err
-	}
-	for _, d := range depts {
-		if d == nil || d.DeptID == "" {
-			continue
-		}
-		existingIDs[d.DeptID] = struct{}{}
-		nameByID[d.DeptID] = d.Name
-	}
-	return existingIDs, nameByID, nil
+// Stores supporting batch imports can reuse the locked snapshot for every row.
+type catalogDepartmentStore interface {
+	EnsureDepartmentPathInCatalog(context.Context, string, *repo.DepartmentCatalog) ([]*model.OrgDepartment, error)
 }
 
 func (s *Service) resolveImportDepartment(
 	ctx context.Context,
 	normalizedPath string,
-	existingDeptIDs map[string]struct{},
-	deptNameByID map[string]string,
-	cache map[string]deptResolveEntry,
+	catalog *repo.DepartmentCatalog,
 	markDirty func(),
-) (entry deptResolveEntry, newlyCreated bool, err error) {
-	if cached, ok := cache[normalizedPath]; ok {
-		return cached, false, nil
-	}
-	markDirty()
-	depts, err := s.contacts.EnsureDepartmentPath(ctx, normalizedPath)
+) (*model.OrgDepartment, bool, error) {
+	prefix, missing, err := catalog.Resolve(normalizedPath)
 	if err != nil {
-		return deptResolveEntry{}, false, err
+		return nil, false, err
 	}
-	for _, d := range depts {
-		if d == nil || d.DeptID == "" {
-			continue
-		}
-		if _, existed := existingDeptIDs[d.DeptID]; !existed {
-			newlyCreated = true
-			existingDeptIDs[d.DeptID] = struct{}{}
-		}
-		deptNameByID[d.DeptID] = d.Name
+	needsWrite := len(missing) > 0
+	for _, d := range prefix {
+		needsWrite = needsWrite || d.DeptCode == ""
 	}
-	if len(depts) > 0 && depts[len(depts)-1] != nil {
-		leaf := depts[len(depts)-1]
-		entry = deptResolveEntry{
-			leafDeptID:   leaf.DeptID,
-			leafDeptName: leaf.Name,
-		}
+	if !needsWrite && len(prefix) > 0 {
+		return prefix[len(prefix)-1], false, nil
 	}
-	cache[normalizedPath] = entry
-	return entry, newlyCreated, nil
+
+	markDirty()
+	var depts []*model.OrgDepartment
+	if store, ok := s.contacts.(catalogDepartmentStore); ok {
+		depts, err = store.EnsureDepartmentPathInCatalog(ctx, normalizedPath, catalog)
+	} else {
+		names := make([]string, 0, len(prefix)+len(missing))
+		for _, d := range prefix {
+			names = append(names, d.Name)
+		}
+		depts, err = s.contacts.EnsureDepartmentPath(ctx, strings.Join(append(names, missing...), "/"))
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if len(depts) == 0 || len(depts) != len(prefix)+len(missing) {
+		return nil, false, errs.ErrInternalServer.WrapMsg("incomplete department path")
+	}
+	for i, d := range depts {
+		if d == nil || d.DeptID == "" || (i < len(prefix) && d.DeptID != prefix[i].DeptID) ||
+			(i >= len(prefix) && catalog.ByID(d.DeptID) != nil) {
+			return nil, false, errs.ErrInternalServer.WrapMsg("department identity conflict")
+		}
+		catalog.Add(d)
+	}
+	return depts[len(depts)-1], len(missing) > 0, nil
 }
 
 func (s *Service) createImportedUser(
@@ -598,7 +593,7 @@ func (s *Service) updateImportedUser(
 	item *preparedImportItem,
 	deptIDs []string,
 	deptNames []string,
-	deptNameByID map[string]string,
+	catalog *repo.DepartmentCatalog,
 	ensureOrgCode func() (string, error),
 	markDirty func(),
 	txEffects *importTxEffects,
@@ -672,8 +667,8 @@ func (s *Service) updateImportedUser(
 	tokenDeptNames := deptNames
 	if len(tokenDeptNames) == 0 && len(u.PrimaryDeptIDs) > 0 {
 		for _, id := range u.PrimaryDeptIDs {
-			if name := deptNameByID[id]; name != "" {
-				tokenDeptNames = append(tokenDeptNames, name)
+			if dept := catalog.ByID(id); dept != nil && dept.Name != "" {
+				tokenDeptNames = append(tokenDeptNames, dept.Name)
 			}
 		}
 	}

@@ -81,8 +81,9 @@ type Options struct {
 	Redis              goredis.UniversalClient
 	EventHub           *events.Hub
 	Invites            InviteCoordinator
-	AgentRevoker       UserAgentRevoker
-	TargetSessionIDsFn func(context.Context) []string
+	AgentRevoker         UserAgentRevoker
+	OnUserEnteredMeeting func(ctx context.Context, userID string)
+	TargetSessionIDsFn   func(context.Context) []string
 	TargetDeviceIDsFn  func(context.Context) []string
 	Metrics            *metrics.Registry
 	Logger             *zap.Logger
@@ -99,8 +100,9 @@ type Service struct {
 	rdb                goredis.UniversalClient
 	eventHub           *events.Hub
 	invites            InviteCoordinator
-	agentRevoker       UserAgentRevoker
-	targetSessionIDsFn func(context.Context) []string
+	agentRevoker         UserAgentRevoker
+	onUserEnteredMeeting func(ctx context.Context, userID string)
+	targetSessionIDsFn   func(context.Context) []string
 	targetDeviceIDsFn  func(context.Context) []string
 	metrics            *metrics.Registry
 	log                *zap.Logger
@@ -154,8 +156,9 @@ func NewService(opts Options) *Service {
 		rdb:                opts.Redis,
 		eventHub:           eventHub,
 		invites:            opts.Invites,
-		agentRevoker:       opts.AgentRevoker,
-		targetSessionIDsFn: opts.TargetSessionIDsFn,
+		agentRevoker:         opts.AgentRevoker,
+		onUserEnteredMeeting: opts.OnUserEnteredMeeting,
+		targetSessionIDsFn:   opts.TargetSessionIDsFn,
 		targetDeviceIDsFn:  opts.TargetDeviceIDsFn,
 		metrics:            opts.Metrics,
 		log:                log,
@@ -173,6 +176,13 @@ func NewService(opts Options) *Service {
 func (s *Service) SetAgentRevoker(revoker UserAgentRevoker) {
 	if s != nil {
 		s.agentRevoker = revoker
+	}
+}
+
+// SetGuildVoiceEvictor attaches or replaces the callback invoked when a user enters a meeting.
+func (s *Service) SetGuildVoiceEvictor(fn func(context.Context, string)) {
+	if s != nil {
+		s.onUserEnteredMeeting = fn
 	}
 }
 
@@ -380,7 +390,7 @@ func (s *Service) checkUsersNotInOtherRoom(ctx context.Context, userIDs []string
 		if s.rtc == nil {
 			if s.eventHub != nil {
 				cachedRoomID, err := s.eventHub.GetUserInMeeting(ctx, userID)
-				if err == nil && cachedRoomID != "" && cachedRoomID != excludeMeetingID {
+				if err == nil && cachedRoomID != "" && cachedRoomID != excludeMeetingID && !model.IsGuildVoiceRoomName(cachedRoomID) {
 					return errs.ErrMeetingUserLimit.WrapMsg("user is already active in another meeting")
 				}
 			}
@@ -401,6 +411,10 @@ func (s *Service) checkUsersNotInOtherRoom(ctx context.Context, userIDs []string
 				case events.MeetingPresenceInMeeting:
 					if cachedRoomID == excludeMeetingID {
 						continue
+					}
+					if model.IsGuildVoiceRoomName(cachedRoomID) {
+						_ = s.eventHub.ClearUserInMeeting(ctx, userID, cachedRoomID)
+						break
 					}
 					pIDs, pErr := s.rtc.GetParticipantUserIDs(ctx, cachedRoomID)
 					if pErr != nil {
@@ -444,7 +458,7 @@ func (s *Service) checkUsersNotInOtherRoom(ctx context.Context, userIDs []string
 		if scanCtx.Err() != nil {
 			break
 		}
-		if room == nil || room.GetName() == "" || room.GetName() == excludeMeetingID {
+		if room == nil || room.GetName() == "" || room.GetName() == excludeMeetingID || model.IsGuildVoiceRoomName(room.GetName()) {
 			continue
 		}
 		roomName := room.GetName()
@@ -744,15 +758,20 @@ func (s *Service) authorizeDirectCallSession(ctx context.Context, meetingID, use
 }
 
 func (s *Service) setUserInMeeting(ctx context.Context, userID, meetingID string) {
-	if s == nil || s.eventHub == nil || userID == "" || meetingID == "" {
+	if s == nil || userID == "" || meetingID == "" {
 		return
 	}
-	if err := s.eventHub.SetUserInMeeting(ctx, userID, meetingID); err != nil {
-		logger.FromContext(ctx, s.log).Warn("set user in-meeting presence failed",
-			zap.Error(err),
-			zap.String("meetingID", meetingID),
-			zap.String("userID", userID),
-		)
+	if s.eventHub != nil {
+		if err := s.eventHub.SetUserInMeeting(ctx, userID, meetingID); err != nil {
+			logger.FromContext(ctx, s.log).Warn("set user in-meeting presence failed",
+				zap.Error(err),
+				zap.String("meetingID", meetingID),
+				zap.String("userID", userID),
+			)
+		}
+	}
+	if s.onUserEnteredMeeting != nil {
+		s.onUserEnteredMeeting(ctx, userID)
 	}
 }
 

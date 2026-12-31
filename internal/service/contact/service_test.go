@@ -438,6 +438,9 @@ func (s *stubUserStore) UpdateProfile(_ context.Context, userID, _ string, updat
 	if v, ok := update["signature"].(string); ok {
 		u.Signature = v
 	}
+	if v, ok := update["avatar_url"].(string); ok {
+		u.AvatarURL = v
+	}
 	if v, ok := update["search_tokens"].([]string); ok {
 		u.SearchTokens = v
 	}
@@ -1217,5 +1220,117 @@ func TestContactOrgReadsUseSnapshotTransaction(t *testing.T) {
 	}
 	if db.sawOutsideTx {
 		t.Fatal("expected all ListDepartments calls inside ReadSnapshot transaction context")
+	}
+}
+
+func TestUpsertContactRelationIsIntimateReadWriteAndPreserve(t *testing.T) {
+	ctx := context.Background()
+	db := &stubContactDB{
+		rels: map[[2]string]*model.ContactRelation{
+			{"10000", "10001"}: {
+				OwnerUserID:  "10000",
+				TargetUserID: "10001",
+				SourceType:   model.ContactSourcePersonalAdd,
+				GroupIDs:     []string{},
+			},
+		},
+	}
+	users := &stubUserStore{users: map[string]*model.User{
+		"10000": {UserID: "10000", Account: "10000", Nickname: "Alice", Status: model.UserStatusActive},
+		"10001": {UserID: "10001", Account: "10001", Nickname: "Bob", Status: model.UserStatusActive},
+		"10002": {UserID: "10002", Account: "10002", Nickname: "Stranger", Status: model.UserStatusActive},
+	}}
+	svc, err := New(Dependencies{Users: users, Contacts: db})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Setting isIntimate on non-contact fails with ContactNotFoundError.
+	intimateTrue := true
+	if _, err := svc.UpsertContactRelation(ctx, &dto.UpsertContactRelationReq{
+		OwnerUserID:  "10000",
+		TargetUserID: "10002",
+		IsIntimate:   &intimateTrue,
+	}); !errs.IsCode(err, errs.ContactNotFoundError) {
+		t.Fatalf("expected ContactNotFoundError when setting isIntimate on stranger, got %v", err)
+	}
+
+	// Set isIntimate = true on accepted friend.
+	upResp, err := svc.UpsertContactRelation(ctx, &dto.UpsertContactRelationReq{
+		OwnerUserID:  "10000",
+		TargetUserID: "10001",
+		IsIntimate:   &intimateTrue,
+	})
+	if err != nil || !upResp.Relation.IsIntimate {
+		t.Fatalf("expected isIntimate=true, got resp=%+v err=%v", upResp, err)
+	}
+
+	// Updating remark without passing isIntimate preserves isIntimate=true.
+	remark := "Bestie"
+	upResp2, err := svc.UpsertContactRelation(ctx, &dto.UpsertContactRelationReq{
+		OwnerUserID:  "10000",
+		TargetUserID: "10001",
+		Remark:       &remark,
+	})
+	if err != nil || !upResp2.Relation.IsIntimate || upResp2.Relation.Remark != "Bestie" {
+		t.Fatalf("expected isIntimate preserved when omitted, got %+v err=%v", upResp2, err)
+	}
+}
+
+func TestUpdateUserProfileAvatarValidationAndClearing(t *testing.T) {
+	ctx := context.Background()
+	db := &stubContactDB{}
+	users := &stubUserStore{
+		users: map[string]*model.User{
+			"10000": {UserID: "10000", Account: "10000", Nickname: "Alice", Status: model.UserStatusActive},
+		},
+	}
+	svc := newTestContactService(t, db, users)
+
+	// 1. Valid /media/m_... avatar URL succeeds and persists to avatar_url.
+	mediaAvatar := "/media/m_0123456789abcdef"
+	resp1, err := svc.UpdateUserProfile(ctx, &dto.UpdateUserProfileReq{
+		UserID:    "10000",
+		AvatarURL: &mediaAvatar,
+	})
+	if err != nil || resp1.Profile.AvatarURL != mediaAvatar || users.users["10000"].AvatarURL != mediaAvatar {
+		t.Fatalf("UpdateUserProfile media avatar failed: resp=%+v stored=%q err=%v", resp1, users.users["10000"].AvatarURL, err)
+	}
+
+	// 2. Valid https:// avatar URL succeeds.
+	httpsAvatar := "https://cdn.example.com/u/10000.png"
+	resp2, err := svc.UpdateUserProfile(ctx, &dto.UpdateUserProfileReq{
+		UserID:    "10000",
+		AvatarURL: &httpsAvatar,
+	})
+	if err != nil || resp2.Profile.AvatarURL != httpsAvatar {
+		t.Fatalf("UpdateUserProfile https avatar failed: resp=%+v err=%v", resp2, err)
+	}
+
+	// 3. Invalid URLs (javascript:, non-media path, whitespace/control chars) are rejected with ErrArgs.
+	for _, bad := range []string{
+		"javascript:alert(1)",
+		"/media/invalid",
+		"/media/m_../evil",
+		"https://cdn.example.com/bad url.png",
+		"https://cdn.example.com/ctrl\n.png",
+	} {
+		b := bad
+		if _, err := svc.UpdateUserProfile(ctx, &dto.UpdateUserProfileReq{
+			UserID:    "10000",
+			AvatarURL: &b,
+		}); !errs.IsCode(err, errs.ArgsError) {
+			t.Fatalf("expected ErrArgs for invalid avatarURL %q, got %v", bad, err)
+		}
+	}
+
+	// 4. Empty string clears avatar.
+	empty := ""
+	respClear, err := svc.UpdateUserProfile(ctx, &dto.UpdateUserProfileReq{
+		UserID:    "10000",
+		AvatarURL: &empty,
+	})
+	if err != nil || respClear.Profile.AvatarURL != "" || users.users["10000"].AvatarURL != "" {
+		t.Fatalf("expected avatar cleared, got resp=%+v stored=%q err=%v", respClear, users.users["10000"].AvatarURL, err)
 	}
 }

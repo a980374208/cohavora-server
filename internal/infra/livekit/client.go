@@ -652,8 +652,7 @@ func (c *Client) UpdateParticipantData(ctx context.Context, data *dto.Participan
 	return nil
 }
 
-// GetParticipantMetaData retrieves and decodes a participant's JSON ParticipantMetaData.
-func (c *Client) GetParticipantMetaData(ctx context.Context, roomID, userID string) (*dto.ParticipantMetaData, error) {
+func (c *Client) getParticipant(ctx context.Context, roomID, userID string) (*lkproto.ParticipantInfo, error) {
 	if err := c.ensureRoomClient(); err != nil {
 		return nil, err
 	}
@@ -669,7 +668,25 @@ func (c *Client) GetParticipantMetaData(ctx context.Context, roomID, userID stri
 		Identity: userID,
 	})
 	if err != nil {
-		return nil, c.mapRPCError(err, "get participant metadata")
+		return nil, c.mapRPCError(err, "get participant")
+	}
+	return participant, nil
+}
+
+// GetParticipantSID identifies the current RTC connection without listing the entire room.
+func (c *Client) GetParticipantSID(ctx context.Context, roomID, userID string) (string, error) {
+	participant, err := c.getParticipant(ctx, roomID, userID)
+	if err != nil {
+		return "", err
+	}
+	return participant.GetSid(), nil
+}
+
+// GetParticipantMetaData retrieves and decodes a participant's JSON ParticipantMetaData.
+func (c *Client) GetParticipantMetaData(ctx context.Context, roomID, userID string) (*dto.ParticipantMetaData, error) {
+	participant, err := c.getParticipant(ctx, roomID, userID)
+	if err != nil {
+		return nil, err
 	}
 	raw := strings.TrimSpace(participant.GetMetadata())
 	if raw == "" {

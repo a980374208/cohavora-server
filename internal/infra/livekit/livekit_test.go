@@ -608,6 +608,12 @@ func TestTwirpRoomServiceOperationsAndGoldenSendRoomData(t *testing.T) {
 		t.Fatalf("UpdateParticipant captured = %+v", capturedPart)
 	}
 
+	if sid, err := c.GetParticipantSID(ctx, "000000009", "10001"); err != nil || sid != "PA_10001" {
+		t.Fatalf("GetParticipantSID = (%q, %v)", sid, err)
+	}
+	if _, err := c.GetParticipantSID(ctx, "000000009", "missing-user"); err == nil {
+		t.Fatal("missing participant returned a successful lookup")
+	}
 	gotPartMeta, err := c.GetParticipantMetaData(ctx, "000000009", "10001")
 	if err != nil || gotPartMeta.UserInfo == nil || gotPartMeta.UserInfo.Nickname != "Alice" {
 		t.Fatalf("GetParticipantMetaData = (%+v, %v)", gotPartMeta, err)

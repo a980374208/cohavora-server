@@ -1919,11 +1919,12 @@ func TestEndMeetingRejectsMissingOrInvalidEndType(t *testing.T) {
 
 	// EndType=1 on recurring Daily meeting advances ScheduledTime and keeps Scheduled.
 	const mRec = "000000202"
+	currentStart := time.Now().Unix()
 	_ = meetings.Create(ctx, []*model.MeetingInfo{{
 		MeetingID:       mRec,
 		CreatorUserID:   "host",
 		Status:          model.MeetingStatusInProgress,
-		ScheduledTime:   1760000000,
+		ScheduledTime:   currentStart,
 		MeetingDuration: 1800,
 		RepeatType:      "Daily",
 		RepeatTimes:     2,
@@ -1937,7 +1938,7 @@ func TestEndMeetingRejectsMissingOrInvalidEndType(t *testing.T) {
 		t.Fatalf("EndMeeting(1) recurring failed: %v", err)
 	}
 	recStored, _ := meetings.TakeWithError(ctx, mRec)
-	if recStored.Status != model.MeetingStatusScheduled || recStored.ScheduledTime != 1760000000+86400 || recStored.RepeatTimes != 1 {
+	if recStored.Status != model.MeetingStatusScheduled || recStored.ScheduledTime != currentStart+86400 || recStored.RepeatTimes != 1 {
 		t.Fatalf("unexpected recurring update: %+v", recStored)
 	}
 
@@ -3024,6 +3025,104 @@ func TestConcurrentRoomMetadataMutationsPreserveAllUpdates(t *testing.T) {
 	}
 }
 
+func TestRecurringScheduleLimits(t *testing.T) {
+	start := time.Date(2026, time.January, 30, 9, 0, 0, 0, time.UTC) // Friday
+	for _, tc := range []struct {
+		name, kind string
+		times      int32
+		end        int64
+		days       int
+	}{
+		{"open daily", "Daily", 0, 0, 1},
+		{"open weekly", "Weekly", 0, 0, 7},
+		{"skip weekend", "WeekDay", 0, 0, 3},
+		{"shorter month", "Monthly", 0, 0, 29},
+		{"one time", "None", 0, 0, 0},
+		{"empty type", "", 0, 0, 0},
+		{"last occurrence", "Daily", 1, 0, 0},
+		{"limited count", "Daily", 2, 0, 1},
+		{"inclusive end", "Daily", 0, start.AddDate(0, 0, 1).Unix(), 1},
+		{"before next", "Daily", 0, start.Add(time.Hour).Unix(), 0},
+		{"both limits", "Daily", 1, start.AddDate(0, 0, 2).Unix(), 0},
+		{"unknown", "FutureRule", 0, 0, 0},
+		{"negative count", "Daily", -1, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := &model.MeetingInfo{ScheduledTime: start.Unix(), RepeatType: tc.kind, RepeatTimes: tc.times, EndDate: tc.end}
+			next, rem, ok := nextRecurringScheduledTime(info, start, time.UTC)
+			fields := advanceOrCompleteMeetingFields(info, start.Add(time.Hour))
+			if tc.days == 0 {
+				if ok || fields["status"] != model.MeetingStatusCompleted {
+					t.Fatalf("unexpected continuation: %d %v", next, fields)
+				}
+				return
+			}
+			want := start.AddDate(0, 0, tc.days).Unix()
+			if !ok || next != want || rem != max(0, tc.times-1) ||
+				fields["status"] != model.MeetingStatusScheduled || fields["scheduled_time"] != want {
+				t.Fatalf("next=%d remaining=%d fields=%v want next=%d", next, rem, fields, want)
+			}
+		})
+	}
+}
+
+func TestRecurringBacklogSkipsExpiredOccurrences(t *testing.T) {
+	start := time.Date(2025, time.January, 1, 9, 0, 0, 0, time.UTC)
+	now := start.AddDate(0, 0, 500).Add(time.Hour)
+	info := &model.MeetingInfo{ScheduledTime: start.Unix(), RepeatType: "Daily", RepeatTimes: 503}
+	fields := advanceOrCompleteMeetingFields(info, now)
+	if fields["status"] != model.MeetingStatusScheduled || fields["scheduled_time"] != start.AddDate(0, 0, 501).Unix() ||
+		fields["repeat_times"] != int32(2) {
+		t.Fatalf("incorrect catchup: %v", fields)
+	}
+	for _, expired := range []model.MeetingInfo{
+		{ScheduledTime: start.Unix(), RepeatType: "Daily", RepeatTimes: 401},
+		{ScheduledTime: start.Unix(), RepeatType: "Daily", EndDate: start.AddDate(0, 0, 400).Unix()},
+	} {
+		if f := advanceOrCompleteMeetingFields(&expired, now); f["status"] != model.MeetingStatusCompleted {
+			t.Fatalf("expired meeting made joinable: %v", f)
+		}
+	}
+}
+
+func TestRecurringLocalTimeAndOpenCustomRule(t *testing.T) {
+	loc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, time.March, 7, 9, 30, 0, 0, loc)
+	info := &model.MeetingInfo{ScheduledTime: start.Unix(), TimeZone: loc.String(), RepeatType: "Daily", MeetingDuration: 3600}
+	if fields := advanceOrCompleteMeetingFields(info, start); fields["scheduled_time"] != start.Add(23*time.Hour).Unix() {
+		t.Fatalf("missed daylight saving transition: %v", fields)
+	}
+	info.RepeatType, info.UintType, info.Interval = "Custom", "Day", 2
+	if fields := advanceOrCompleteMeetingFields(info, start); fields["scheduled_time"] != start.AddDate(0, 0, 2).Unix() {
+		t.Fatalf("open custom day rule: %v", fields)
+	}
+}
+
+func TestEndMeetingOpenDailySkipsExpiredNextDay(t *testing.T) {
+	svc, meetings, _, _, _, _, _ := newTestMeetingEnv(t)
+	ctx := context.Background()
+	start := time.Now().Add(-26 * time.Hour).Unix()
+	const id = "000000982"
+	if err := meetings.Create(ctx, []*model.MeetingInfo{{
+		MeetingID: id, CreatorUserID: "host", Status: model.MeetingStatusInProgress,
+		ScheduledTime: start, MeetingDuration: 3600, RepeatType: "Daily", TimeZone: "UTC",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.EndMeeting(ctx, &dto.EndMeetingReq{
+		MeetingID: id, UserID: "host", EndType: dto.Int32Ptr(dto.MeetingEndNormal),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := meetings.TakeWithError(ctx, id)
+	if err != nil || got.Status != model.MeetingStatusScheduled || got.ScheduledTime != start+2*86400 || got.RepeatTimes != 0 {
+		t.Fatalf("bad open-ended meeting after close: %+v %v", got, err)
+	}
+}
+
 func TestPatrolOnceAdvancesRecurringMeetingsAndReleasesLockOnError(t *testing.T) {
 	svc, meetings, _, rtc, rdb, _, _ := newTestMeetingEnv(t)
 	ctx := context.Background()
@@ -3640,8 +3739,8 @@ func TestJoinMeetingCannotAdvanceRecurringNextOccurrenceAfterConcurrentEnd(t *te
 	svc, meetings, _, rtc, rdb, _, _ := newTestMeetingEnv(t)
 	ctx := context.Background()
 	const mID = "000000978"
-	const day1 int64 = 1760000000
-	const day2 int64 = day1 + 86400
+	day1 := time.Now().Unix()
+	day2 := day1 + 86400
 
 	_ = meetings.Create(ctx, []*model.MeetingInfo{{
 		MeetingID:       mID,
@@ -3720,8 +3819,8 @@ func TestEndMeetingRecurringDuplicateNormalEndIsIdempotent(t *testing.T) {
 	svc, meetings, _, rtc, _, _, _ := newTestMeetingEnv(t)
 	ctx := context.Background()
 	const mRec = "000000979"
-	const day1 int64 = 1760000000
-	const day2 int64 = day1 + 86400
+	day1 := time.Now().Unix()
+	day2 := day1 + 86400
 
 	_ = meetings.Create(ctx, []*model.MeetingInfo{{
 		MeetingID:       mRec,
@@ -5783,5 +5882,53 @@ func TestPersonalMeetingSettingsRejectsOutsiderAndKickedSelfCalls(t *testing.T) 
 		UserID:    "cohost",
 	}); err != nil {
 		t.Fatalf("expected metadata co-host self GetPersonalMeetingSettings allowed, got %v", err)
+	}
+}
+
+func TestCheckUsersNotInOtherRoomAndDirectCallIgnoreGuildVoiceChannels(t *testing.T) {
+	svc, _, _, rtc, rdb, _, _ := newTestMeetingEnv(t)
+	ctx := context.Background()
+
+	vcRoomA := model.FormatGuildVoiceRoomName("10000001", "ch_vc_1")
+	vcRoomB := model.FormatGuildVoiceRoomName("10000001", "ch_vc_2")
+	rtc.seedRoom(vcRoomA, &dto.MeetingMetadata{}, "host")
+	rtc.seedRoom(vcRoomB, &dto.MeetingMetadata{}, "member")
+	_ = rdb.Set(ctx, "om:presence:meeting:member", vcRoomB, time.Hour)
+
+	// 1. checkUsersNotInOtherRoom skips guild voice channels and clears stale guild presence cache.
+	if err := svc.checkUsersNotInOtherRoom(ctx, []string{"host", "member"}, ""); err != nil {
+		t.Fatalf("expected guild voice channels to be ignored by checkUsersNotInOtherRoom, got %v", err)
+	}
+	rtc.mu.Lock()
+	partCalls := rtc.getParticipantsCalls
+	rtc.mu.Unlock()
+	if partCalls != 0 {
+		t.Fatalf("expected 0 GetParticipantUserIDs RPCs for guild voice rooms, got %d", partCalls)
+	}
+	if pres, _ := rdb.Get(ctx, "om:presence:meeting:member").Result(); pres != "" {
+		t.Fatalf("expected stale guild presence cache cleared, got %q", pres)
+	}
+
+	// 2. CreateDirectCallMeeting succeeds while both caller and callee are still in guild voice channels.
+	resp, err := svc.CreateDirectCallMeeting(ctx, &dto.CreateDirectCallMeetingReq{
+		CallID:          "call_guild_vc_ok",
+		CallerUserID:    "host",
+		CallerSessionID: "sess_host_vc",
+		CalleeUserID:    "member",
+		CalleeSessionID: "sess_member_vc",
+		Title:           "Guild VC Handoff 1v1",
+	})
+	if err != nil {
+		t.Fatalf("CreateDirectCallMeeting while in guild voice channels failed: %v", err)
+	}
+	if resp == nil || resp.MeetingID == "" || resp.CallerLiveKit == nil || resp.CalleeLiveKit == nil {
+		t.Fatalf("unexpected CreateDirectCallMeeting resp: %+v", resp)
+	}
+
+	// 3. Real non-guild meeting room still enforces ErrMeetingUserLimit.
+	_ = rdb.Del(ctx, "om:presence:meeting:member", "om:presence:meeting_idle:member").Err()
+	rtc.seedRoom("900000099", &dto.MeetingMetadata{}, "member")
+	if err := svc.checkUsersNotInOtherRoom(ctx, []string{"member"}, ""); !errs.IsCode(err, errs.MeetingUserLimitError) {
+		t.Fatalf("expected MeetingUserLimitError for real meeting 900000099, got %v", err)
 	}
 }

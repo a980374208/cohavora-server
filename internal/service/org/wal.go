@@ -290,7 +290,7 @@ func NormalizeOrgSnapshotInput(
 				return nil, nil, nil, errs.ErrArgs.WrapMsg(fmt.Sprintf("department %q references missing parent %q", d.Name, d.ParentID))
 			}
 		}
-		sibKey := d.ParentID + "\x00" + strings.ToLower(d.Name)
+		sibKey := repo.DepartmentSiblingKey(d.ParentID, d.Name)
 		if _, dup := siblingNames[sibKey]; dup {
 			return nil, nil, nil, errs.ErrArgs.WrapMsg(fmt.Sprintf("duplicate sibling department name %q", d.Name))
 		}
@@ -557,7 +557,7 @@ func (s *service) prepareOrgWritePlan(
 		}
 		return plan, prevVersion, nil
 	}
-	if compact && (req.Departments == nil || req.Members == nil) {
+	if req.Departments == nil || req.Members == nil {
 		return nil, 0, errs.ErrArgs.WrapMsg("departments and members are both required for tree changes")
 	}
 

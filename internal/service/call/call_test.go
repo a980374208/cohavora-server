@@ -2069,3 +2069,103 @@ func TestHandleLiveKitWebhookEvent_RejectsParticipantJoinedForMissingOrCompleted
 		t.Fatalf("expected u_sched in_meeting m_scheduled, got %q", mID)
 	}
 }
+
+func TestDirectCallAllowedWhenBothUsersInGuildVoiceChannels(t *testing.T) {
+	_, rdb := startMiniRedis(t)
+	ctx := context.Background()
+	hub := events.NewHub(rdb)
+	meetings := &fakeCallMeetings{meetings: make(map[string]*model.MeetingInfo)}
+	users := &fakeCallUsers{users: map[string]*model.User{
+		"u_alice": {UserID: "u_alice", Nickname: "Alice"},
+		"u_bob":   {UserID: "u_bob", Nickname: "Bob"},
+	}}
+	vcRoomA := model.FormatGuildVoiceRoomName("10000001", "ch_vc_1")
+	vcRoomB := model.FormatGuildVoiceRoomName("10000001", "ch_vc_2")
+	rtc := &fakeCallRTC{
+		rooms: []*lklivekit.Room{
+			{Name: vcRoomA, NumParticipants: 1},
+			{Name: vcRoomB, NumParticipants: 1},
+		},
+		participantsByRoom: map[string][]*lklivekit.ParticipantInfo{
+			vcRoomA: {{Identity: "u_alice"}},
+			vcRoomB: {{Identity: "u_bob"}},
+		},
+	}
+	creator := &fakeCallMeetingCreator{meetings: meetings, rtc: rtc}
+	svc := NewService(Options{
+		Redis:          rdb,
+		EventHub:       hub,
+		Meetings:       meetings,
+		Users:          users,
+		MeetingCreator: creator,
+		RTC:            rtc,
+	})
+	defer svc.Close()
+
+	// 1. LiveKit webhook for a guild voice room must NOT mark user in_meeting.
+	if resp, err := svc.HandleLiveKitWebhookEvent(ctx, &dto.LiveKitWebhookEventReq{
+		EventID:             "evt_guild_vc_1",
+		CreatedAt:           500,
+		Event:               "participant_joined",
+		RoomName:            vcRoomA,
+		ParticipantIdentity: "u_alice",
+	}); err != nil || !resp.Handled {
+		t.Fatalf("guild voice webhook = (%+v, %v), want Handled=true err=nil", resp, err)
+	}
+	if mID, _ := hub.GetUserInMeeting(ctx, "u_alice"); mID != "" {
+		t.Fatalf("expected guild voice webhook not to set in_meeting, got %q", mID)
+	}
+
+	// 2. Even if stale presence cache somehow holds a guild voice room, StartCall + AcceptCall succeed
+	//    while both caller and callee remain in guild voice channels.
+	if err := hub.SetUserInMeeting(ctx, "u_bob", vcRoomB); err != nil {
+		t.Fatal(err)
+	}
+	startResp, err := svc.StartCall(ctx, &dto.StartCallReq{
+		CallerUserID: "u_alice",
+		CalleeUserID: "u_bob",
+		Mode:         dto.CallModeDirect,
+		MediaType:    dto.CallMediaAudio,
+	})
+	if err != nil {
+		t.Fatalf("StartCall while both users in guild voice channels failed: %v", err)
+	}
+	if startResp == nil || startResp.Session.CallID == "" {
+		t.Fatalf("unexpected StartCall resp: %+v", startResp)
+	}
+	if got := rtc.getParticipantCalls.Load(); got != 0 {
+		t.Fatalf("expected guild voice rooms to be skipped without GetParticipantUserIDs RPCs, got %d", got)
+	}
+	if mID, _ := hub.GetUserInMeeting(ctx, "u_bob"); mID != "" {
+		t.Fatalf("expected stale guild voice in_meeting cache cleared for u_bob, got %q", mID)
+	}
+
+	accResp, err := svc.AcceptCall(ctx, &dto.AcceptCallReq{
+		CalleeUserID: "u_bob",
+		CallID:       startResp.Session.CallID,
+	})
+	if err != nil {
+		t.Fatalf("AcceptCall while both users still in guild voice channels failed: %v", err)
+	}
+	if accResp == nil || accResp.LiveKit == nil || accResp.LiveKit.MeetingID == "" {
+		t.Fatalf("unexpected AcceptCall resp: %+v", accResp)
+	}
+
+	// 3. When callee is in a real meeting room alongside guild voice rooms, StartCall MUST still fail with ErrCallBusy.
+	_ = hub.ClearUserInMeeting(ctx, "u_alice", "")
+	_ = hub.ClearUserInMeeting(ctx, "u_bob", "")
+	_ = hub.ClearUserInMeetingIdle(ctx, "u_alice")
+	_ = hub.ClearUserInMeetingIdle(ctx, "u_bob")
+	rtc.mu.Lock()
+	rtc.rooms = append(rtc.rooms, &lklivekit.Room{Name: "900000001", NumParticipants: 1})
+	rtc.participantsByRoom["900000001"] = []*lklivekit.ParticipantInfo{{Identity: "u_bob"}}
+	rtc.mu.Unlock()
+	if _, err := svc.StartCall(ctx, &dto.StartCallReq{
+		CallerUserID: "u_alice",
+		CalleeUserID: "u_bob",
+		Mode:         dto.CallModeDirect,
+		MediaType:    dto.CallMediaAudio,
+	}); !errs.IsCode(err, errs.CallBusyError) {
+		t.Fatalf("expected ErrCallBusy when callee is in real meeting 900000001, got %v", err)
+	}
+}

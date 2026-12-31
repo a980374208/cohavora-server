@@ -61,6 +61,7 @@ type ContactRelationDTO struct {
 	TargetUserID string          `json:"targetUserID"`
 	Remark       string          `json:"remark"`
 	IsFavorite   bool            `json:"isFavorite"`
+	IsIntimate   bool            `json:"isIntimate"`
 	IsBlocked    bool            `json:"isBlocked"`
 	GroupIDs     []string        `json:"groupIDs"`
 	SourceType   int32           `json:"sourceType"`
@@ -110,6 +111,7 @@ type UpdateUserProfileReq struct {
 	Signature *string `json:"signature,omitempty"`
 	Email     *string `json:"email,omitempty"`
 	Phone     *string `json:"phone,omitempty"`
+	AvatarURL *string `json:"avatarURL,omitempty"`
 }
 
 // UpdateUserProfileResp represents POST /user/update_profile output.
@@ -183,6 +185,7 @@ type UpsertContactRelationReq struct {
 	TargetUserID string   `json:"targetUserID"`
 	Remark       *string  `json:"remark,omitempty"`
 	IsFavorite   *bool    `json:"isFavorite,omitempty"`
+	IsIntimate   *bool    `json:"isIntimate,omitempty"`
 	IsBlocked    *bool    `json:"isBlocked,omitempty"`
 	GroupIDs     []string `json:"groupIDs,omitempty"`
 	HasGroupIDs  bool     `json:"hasGroupIDs,omitempty"`

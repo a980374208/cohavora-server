@@ -110,6 +110,7 @@ type ContactRelation struct {
 	TargetUserID string   `bson:"target_user_id"`
 	Remark       string   `bson:"remark"`
 	IsFavorite   bool     `bson:"is_favorite"`
+	IsIntimate   bool     `bson:"is_intimate,omitempty"`
 	IsBlocked    bool     `bson:"is_blocked"`
 	GroupIDs     []string `bson:"group_ids"`
 	SourceType   int32    `bson:"source_type"`

@@ -223,3 +223,49 @@ func TestBSONMarshalRoundTrip(t *testing.T) {
 		t.Fatalf("unexpected decoded MeetingInfo: %+v", decoded)
 	}
 }
+
+func TestGuildVoiceRoomNameAndCanonicalDmThreadHelpers(t *testing.T) {
+	room := FormatGuildVoiceRoomName("32677365", "ch_vc_01")
+	if room != "guild_32677365_vc_ch_vc_01" {
+		t.Fatalf("FormatGuildVoiceRoomName = %q", room)
+	}
+	gid, cid, ok := ParseGuildVoiceRoomName(room)
+	if !ok || gid != "32677365" || cid != "ch_vc_01" {
+		t.Fatalf("ParseGuildVoiceRoomName(%q) = (%q, %q, %v)", room, gid, cid, ok)
+	}
+	if !IsGuildVoiceRoomName(room) {
+		t.Fatalf("expected IsGuildVoiceRoomName(%q) to return true", room)
+	}
+	for _, bad := range []string{"", "900000001", "guild__vc_ch1", "guild_123_vc_", "guild_123_ch1"} {
+		if _, _, ok := ParseGuildVoiceRoomName(bad); ok {
+			t.Fatalf("expected ParseGuildVoiceRoomName(%q) to return ok=false", bad)
+		}
+		if IsGuildVoiceRoomName(bad) {
+			t.Fatalf("expected IsGuildVoiceRoomName(%q) to return false", bad)
+		}
+	}
+
+	tid1, low1, high1 := CanonicalDmThreadID("10002", "10001")
+	tid2, low2, high2 := CanonicalDmThreadID("10001", "10002")
+	if tid1 != "dm_10001_10002" || tid1 != tid2 || low1 != "10001" || high1 != "10002" || low1 != low2 || high1 != high2 {
+		t.Fatalf("CanonicalDmThreadID mismatch: (%s,%s,%s) vs (%s,%s,%s)", tid1, low1, high1, tid2, low2, high2)
+	}
+
+	// Verify BSON tags on all Guild & DM persistence models.
+	for _, sample := range []any{
+		Guild{},
+		GuildRole{},
+		GuildBan{},
+		GuildChannel{},
+		GuildMember{},
+		GuildInvite{},
+		GuildMemberPref{},
+		GuildChannelPref{},
+		ChannelMessage{},
+		DmThread{},
+		DmThreadMemberState{},
+		DmMessage{},
+	} {
+		_ = collectBSONFieldNames(t, sample)
+	}
+}

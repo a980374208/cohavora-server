@@ -296,13 +296,15 @@ func (s *service) UpsertDepartment(ctx context.Context, req *UpsertDepartmentReq
 			if err != nil {
 				return err
 			}
-			if len(depts) > 0 && req.SortOrder != 0 {
+			var sortVersion int64
+			if len(depts) > 0 && req.SortOrder != 0 && req.SortOrder != depts[len(depts)-1].SortOrder {
 				leaf := depts[len(depts)-1]
 				leaf.SortOrder = req.SortOrder
-				if ver > 0 {
-					leaf.Version = ver
-					leaf.UpdatedAt = ver
+				sortVersion = ver
+				if sortVersion == 0 {
+					sortVersion = max(time.Now().UnixMilli(), leaf.Version+1, leaf.UpdatedAt+1)
 				}
+				leaf.Version, leaf.UpdatedAt = sortVersion, sortVersion
 				if err := s.contacts.UpsertDepartment(opCtx, leaf); err != nil {
 					return err
 				}
@@ -319,7 +321,7 @@ func (s *service) UpsertDepartment(ctx context.Context, req *UpsertDepartmentReq
 				}
 				return nil
 			}
-			ver, err = s.contacts.BumpOrgTreeVersion(opCtx, time.Now().UnixMilli())
+			ver, err = s.contacts.BumpOrgTreeVersion(opCtx, max(time.Now().UnixMilli(), sortVersion))
 			return err
 		}
 		if strictTx != nil {

@@ -113,6 +113,50 @@ func TestMongoIndexSpecifications(t *testing.T) {
 		len(OrgEmployeeRecordIndexes()) != 4 {
 		t.Fatal("unexpected organization/contact index count")
 	}
+
+	if len(GuildIndexes()) != 3 ||
+		len(GuildRoleIndexes()) != 2 ||
+		len(GuildChannelIndexes()) != 2 ||
+		len(GuildMemberIndexes()) != 2 ||
+		len(GuildInviteIndexes()) != 2 ||
+		len(GuildBanIndexes()) != 2 ||
+		len(GuildMemberPrefIndexes()) != 2 ||
+		len(GuildChannelPrefIndexes()) != 2 ||
+		len(ChannelMessageIndexes()) != 5 ||
+		len(MediaBlobIndexes()) != 1 ||
+		len(DmThreadIndexes()) != 2 ||
+		len(DmThreadMemberIndexes()) != 2 ||
+		len(DmMessageIndexes()) != 4 {
+		t.Fatal("unexpected guild/dm index count")
+	}
+	pending := DmMessageIndexes()[3]
+	if indexKeySignature(pending.Keys) != "index_pending:1,message_id:1" || pending.Options == nil {
+		t.Fatal("expected a pending DM index ordered by message ID")
+	}
+	filter, ok := pending.Options.PartialFilterExpression.(bson.M)
+	if !ok || len(filter) != 1 || filter["index_pending"] != true {
+		t.Fatal("pending DM index must contain only unacknowledged messages")
+	}
+	chanMsgIdx := ChannelMessageIndexes()
+	wantChanMsgKeys := []string{
+		"message_id:1",
+		"guild_id:1,channel_id:1,seq:1",
+		"guild_id:1,channel_id:1,pinned:1,seq:-1",
+		"guild_id:1,deleted:1,created_at_ms:-1",
+		"guild_id:1,channel_id:1,sender_user_id:1,client_msg_id:1",
+	}
+	for i, want := range wantChanMsgKeys {
+		if got := indexKeySignature(chanMsgIdx[i].Keys); got != want {
+			t.Fatalf("channel_message index[%d] keys = %q, want %q", i, got, want)
+		}
+	}
+	if chanMsgIdx[4].Options == nil || chanMsgIdx[4].Options.Unique == nil || !*chanMsgIdx[4].Options.Unique || chanMsgIdx[4].Options.PartialFilterExpression == nil {
+		t.Fatal("channel_message client_msg_id index must be unique with partialFilterExpression")
+	}
+	banIdx := GuildBanIndexes()
+	if banIdx[0].Options == nil || banIdx[0].Options.Unique == nil || !*banIdx[0].Options.Unique {
+		t.Fatal("guild_ban (guild_id, user_id) index must be unique")
+	}
 }
 
 func TestTxRunnerFallbackAndErrorDetection(t *testing.T) {
@@ -587,6 +631,366 @@ func TestStrictTxRunnerAndOrgFenceCASWithMockMongo(t *testing.T) {
 		)
 		if err != nil {
 			t.Fatalf("ReplaceOrgSnapshotFenced diff failed: %v", err)
+		}
+	})
+}
+
+type stubTxRunner struct {
+	calls int
+}
+
+func (s *stubTxRunner) Transaction(ctx context.Context, fn func(context.Context) error) error {
+	s.calls++
+	return fn(repo.MarkInTransaction(ctx))
+}
+
+func TestApplyMessageReaction(t *testing.T) {
+	// Add first reaction to nil slice and verify idempotency.
+	r := ApplyMessageReaction(nil, " 👍 ", " u1 ", true)
+	if len(r) != 1 || r[0].Emoji != "👍" || !slices.Equal(r[0].UserIDs, []string{"u1"}) {
+		t.Fatalf("unexpected initial reaction: %+v", r)
+	}
+	r = ApplyMessageReaction(r, "👍", "u1", true)
+	if len(r) != 1 || !slices.Equal(r[0].UserIDs, []string{"u1"}) {
+		t.Fatalf("duplicate add should be idempotent: %+v", r)
+	}
+
+	// Add second user & second emoji without mutating input slice.
+	snapshot := []model.MessageReaction{{Emoji: "👍", UserIDs: []string{"u1"}}}
+	r = ApplyMessageReaction(snapshot, "👍", "u2", true)
+	if !slices.Equal(snapshot[0].UserIDs, []string{"u1"}) {
+		t.Fatalf("input slice mutated: %+v", snapshot)
+	}
+	r = ApplyMessageReaction(r, "🎉", "u2", true)
+	if len(r) != 2 || !slices.Equal(r[0].UserIDs, []string{"u1", "u2"}) || r[1].Emoji != "🎉" || !slices.Equal(r[1].UserIDs, []string{"u2"}) {
+		t.Fatalf("unexpected multi-emoji reactions: %+v", r)
+	}
+
+	// Empty emoji or userID add is a no-op.
+	rNoop := ApplyMessageReaction(r, "   ", "u3", true)
+	if len(rNoop) != 2 {
+		t.Fatalf("empty emoji add should be no-op: %+v", rNoop)
+	}
+	rNoop = ApplyMessageReaction(r, "🔥", "", true)
+	if len(rNoop) != 2 {
+		t.Fatalf("empty userID add should be no-op: %+v", rNoop)
+	}
+
+	// Remove one user keeps emoji; removing last user drops the emoji entry.
+	r = ApplyMessageReaction(r, "👍", "u1", false)
+	if len(r) != 2 || !slices.Equal(r[0].UserIDs, []string{"u2"}) {
+		t.Fatalf("unexpected reactions after single removal: %+v", r)
+	}
+	r = ApplyMessageReaction(r, "👍", "u2", false)
+	if len(r) != 1 || r[0].Emoji != "🎉" {
+		t.Fatalf("expected empty emoji entry to be dropped: %+v", r)
+	}
+	r = ApplyMessageReaction(r, "🎉", "u2", false)
+	if r == nil || len(r) != 0 {
+		t.Fatalf("expected non-nil empty reactions slice, got %#v", r)
+	}
+}
+
+func TestGuildAndDirectMessageDBWithTxAndCASWithMockMongo(t *testing.T) {
+	spyNil := &stubTxRunner{}
+	if _, err := NewGuildDBWithTx(nil, nil); !errs.ErrArgs.Is(err) {
+		t.Fatalf("NewGuildDBWithTx(nil, nil) = %v, want ErrArgs", err)
+	}
+	if _, err := NewGuildDBWithTx(nil, spyNil); !errs.ErrArgs.Is(err) {
+		t.Fatalf("NewGuildDBWithTx(nil, tx) = %v, want ErrArgs", err)
+	}
+	if _, err := NewDirectMessageDBWithTx(nil, nil); !errs.ErrArgs.Is(err) {
+		t.Fatalf("NewDirectMessageDBWithTx(nil, nil) = %v, want ErrArgs", err)
+	}
+	if _, err := NewDirectMessageDBWithTx(nil, spyNil); !errs.ErrArgs.Is(err) {
+		t.Fatalf("NewDirectMessageDBWithTx(nil, tx) = %v, want ErrArgs", err)
+	}
+
+	mt := mtest.New(t, mtest.NewOptions().ClientType(mtest.Mock))
+
+	mt.Run("constructors_inject_tx_runner", func(mt *mtest.T) {
+		spyTx := &stubTxRunner{}
+		guildIdxResps := make([]bson.D, 10)
+		for i := range guildIdxResps {
+			guildIdxResps[i] = mtest.CreateSuccessResponse()
+		}
+		mt.AddMockResponses(guildIdxResps...)
+		gdb, err := NewGuildDBWithTx(mt.DB, spyTx)
+		if err != nil {
+			mt.Fatalf("NewGuildDBWithTx failed: %v", err)
+		}
+		gm, ok := gdb.(*GuildMongo)
+		if !ok {
+			mt.Fatalf("expected *GuildMongo, got %T", gdb)
+		}
+		if gm.tx != spyTx {
+			mt.Fatalf("expected injected tx runner, got %v", gm.tx)
+		}
+
+		mt.AddMockResponses(guildIdxResps...)
+		gdbDefault, err := NewGuildDB(mt.DB)
+		if err != nil {
+			mt.Fatalf("NewGuildDB failed: %v", err)
+		}
+		if gmDef, ok := gdbDefault.(*GuildMongo); !ok || gmDef.tx != nil {
+			mt.Fatalf("expected *GuildMongo with nil tx, got %T", gdbDefault)
+		}
+
+		dmIdxResps := []bson.D{
+			mtest.CreateSuccessResponse(),
+			mtest.CreateSuccessResponse(),
+			mtest.CreateSuccessResponse(),
+		}
+		mt.AddMockResponses(dmIdxResps...)
+		dmdb, err := NewDirectMessageDBWithTx(mt.DB, spyTx)
+		if err != nil {
+			mt.Fatalf("NewDirectMessageDBWithTx failed: %v", err)
+		}
+		dm, ok := dmdb.(*DirectMessageMongo)
+		if !ok {
+			mt.Fatalf("expected *DirectMessageMongo, got %T", dmdb)
+		}
+		if dm.tx != spyTx {
+			mt.Fatalf("expected injected tx runner, got %v", dm.tx)
+		}
+
+		mt.AddMockResponses(dmIdxResps...)
+		dmdbDefault, err := NewDirectMessageDB(mt.DB)
+		if err != nil {
+			mt.Fatalf("NewDirectMessageDB failed: %v", err)
+		}
+		if dmDef, ok := dmdbDefault.(*DirectMessageMongo); !ok || dmDef.tx != nil {
+			mt.Fatalf("expected *DirectMessageMongo with nil tx, got %T", dmdbDefault)
+		}
+	})
+
+	mt.Run("delete_channel_cascade_and_guild_delete_error_propagation", func(mt *mtest.T) {
+		spyTx := &stubTxRunner{}
+		gm := &GuildMongo{
+			tx:             spyTx,
+			guildColl:      mt.DB.Collection(guildCollectionName),
+			roleColl:       mt.DB.Collection(guildRoleCollectionName),
+			channelColl:    mt.DB.Collection(guildChannelCollectionName),
+			memberColl:     mt.DB.Collection(guildMemberCollectionName),
+			inviteColl:     mt.DB.Collection(guildInviteCollectionName),
+			banColl:        mt.DB.Collection(guildBanCollectionName),
+			guildPrefColl:  mt.DB.Collection(guildMemberPrefCollectionName),
+			chanPrefColl:   mt.DB.Collection(guildChannelPrefCollectionName),
+			channelMsgColl: mt.DB.Collection(channelMessageCollectionName),
+			seqColl:        mt.DB.Collection(channelSeqCollectionName),
+			mediaBlobColl:  mt.DB.Collection(mediaBlobCollectionName),
+		}
+		ctx := context.Background()
+
+		// DeleteChannel must cascade across 5 collections inside TxRunner.
+		mt.AddMockResponses(
+			mtest.CreateSuccessResponse(bson.E{Key: "n", Value: int32(1)}),
+			mtest.CreateSuccessResponse(bson.E{Key: "n", Value: int32(1)}),
+			mtest.CreateSuccessResponse(bson.E{Key: "n", Value: int32(3)}),
+			mtest.CreateSuccessResponse(bson.E{Key: "n", Value: int32(1)}),
+			mtest.CreateSuccessResponse(bson.E{Key: "n", Value: int32(2)}),
+		)
+		if err := gm.DeleteChannel(ctx, "g1", "c1"); err != nil {
+			mt.Fatalf("DeleteChannel failed: %v", err)
+		}
+		if spyTx.calls != 1 {
+			mt.Fatalf("expected 1 tx call for DeleteChannel, got %d", spyTx.calls)
+		}
+		var deletedColls []string
+		for evt := mt.GetStartedEvent(); evt != nil; evt = mt.GetStartedEvent() {
+			if evt.CommandName == "delete" {
+				if col, ok := evt.Command.Lookup("delete").StringValueOK(); ok {
+					deletedColls = append(deletedColls, col)
+				}
+			}
+		}
+		wantColls := []string{
+			guildChannelCollectionName,
+			guildChannelPrefCollectionName,
+			channelMessageCollectionName,
+			channelSeqCollectionName,
+			guildInviteCollectionName,
+		}
+		if !slices.Equal(deletedColls, wantColls) {
+			mt.Fatalf("DeleteChannel deleted collections = %v, want %v", deletedColls, wantColls)
+		}
+
+		// DeleteGuildCascade must propagate sub-collection DeleteMany errors instead of swallowing them.
+		mt.AddMockResponses(
+			mtest.CreateSuccessResponse(bson.E{Key: "n", Value: int32(1)}),
+			bson.D{
+				{Key: "ok", Value: 0},
+				{Key: "errmsg", Value: "simulated role delete failure"},
+				{Key: "code", Value: int32(50)},
+			},
+		)
+		if err := gm.DeleteGuildCascade(ctx, "g1"); err == nil {
+			mt.Fatal("expected DeleteGuildCascade to return sub-collection DeleteMany error")
+		}
+		if spyTx.calls != 2 {
+			mt.Fatalf("expected 2 tx calls after DeleteGuildCascade, got %d", spyTx.calls)
+		}
+	})
+
+	mt.Run("dm_create_message_uses_tx_runner", func(mt *mtest.T) {
+		ctx := context.Background()
+		dmTx := &stubTxRunner{}
+		dm := &DirectMessageMongo{
+			tx:         dmTx,
+			threadColl: mt.DB.Collection(dmThreadCollectionName),
+			memberColl: mt.DB.Collection(dmThreadMemberCollectionName),
+			msgColl:    mt.DB.Collection(dmMessageCollectionName),
+			seqColl:    mt.DB.Collection(dmSeqCollectionName),
+		}
+		mt.AddMockResponses(
+			mtest.CreateSuccessResponse(bson.E{Key: "n", Value: int32(1)}),
+			mtest.CreateSuccessResponse(bson.E{
+				Key: "value",
+				Value: bson.D{
+					{Key: "thread_id", Value: "dm_u1_u2"},
+					{Key: "last_seq", Value: int64(5)},
+					{Key: "last_preview", Value: "hello"},
+				},
+			}),
+		)
+		th, err := dm.CreateDmMessageAndTouchThread(ctx, &model.DmMessage{
+			ThreadID:    "dm_u1_u2",
+			MessageID:   "m5",
+			Seq:         5,
+			CreatedAtMs: 12345,
+		}, "hello")
+		if err != nil || th == nil || th.LastSeq != 5 || dmTx.calls != 1 {
+			mt.Fatalf("CreateDmMessageAndTouchThread = (%+v, %v, txCalls=%d)", th, err, dmTx.calls)
+		}
+	})
+
+	mt.Run("filter_shared_guild_user_ids", func(mt *mtest.T) {
+		gm := &GuildMongo{memberColl: mt.DB.Collection(guildMemberCollectionName)}
+		ctx := context.Background()
+
+		emptyGot, err := gm.FilterSharedGuildUserIDs(ctx, nil, []string{"u1"})
+		if err != nil || len(emptyGot) != 0 {
+			mt.Fatalf("expected empty map for empty guildIDs, got (%v, %v)", emptyGot, err)
+		}
+		emptyGot, err = gm.FilterSharedGuildUserIDs(ctx, []string{"g1"}, []string{"  "})
+		if err != nil || len(emptyGot) != 0 {
+			mt.Fatalf("expected empty map for blank candidateUserIDs, got (%v, %v)", emptyGot, err)
+		}
+		if evt := mt.GetStartedEvent(); evt != nil {
+			mt.Fatalf("expected zero commands on empty inputs, got %s", evt.CommandName)
+		}
+
+		mt.AddMockResponses(mtest.CreateSuccessResponse(bson.E{Key: "values", Value: bson.A{"u1", "u3"}}))
+		got, err := gm.FilterSharedGuildUserIDs(ctx, []string{"g1", " g1 "}, []string{"u1", "u2", "u3", "u3"})
+		if err != nil {
+			mt.Fatalf("FilterSharedGuildUserIDs failed: %v", err)
+		}
+		if _, ok := got["u1"]; !ok {
+			mt.Fatalf("expected u1 in shared guild set: %v", got)
+		}
+		if _, ok := got["u3"]; !ok {
+			mt.Fatalf("expected u3 in shared guild set: %v", got)
+		}
+		if _, ok := got["u2"]; ok || len(got) != 2 {
+			mt.Fatalf("unexpected shared guild set: %v", got)
+		}
+		evt := mt.GetStartedEvent()
+		if evt == nil || evt.CommandName != "distinct" {
+			mt.Fatalf("expected distinct command, got %v", evt)
+		}
+	})
+
+	mt.Run("toggle_reaction_cas_retry_deleted_and_budget_exhaustion", func(mt *mtest.T) {
+		gm := &GuildMongo{channelMsgColl: mt.DB.Collection(channelMessageCollectionName)}
+		ctx := context.Background()
+		ns := mt.DB.Name() + "." + channelMessageCollectionName
+
+		// 1. Conflict on empty snapshot -> retry reads concurrent reaction -> succeeds.
+		mt.AddMockResponses(
+			mtest.CreateCursorResponse(0, ns, mtest.FirstBatch, bson.D{
+				{Key: "message_id", Value: "m1"},
+				{Key: "guild_id", Value: "g1"},
+				{Key: "channel_id", Value: "c1"},
+				{Key: "deleted", Value: false},
+				{Key: "reactions", Value: bson.A{}},
+			}),
+			mtest.CreateSuccessResponse(bson.E{Key: "value", Value: primitive.Null{}}),
+			mtest.CreateCursorResponse(0, ns, mtest.FirstBatch, bson.D{
+				{Key: "message_id", Value: "m1"},
+				{Key: "guild_id", Value: "g1"},
+				{Key: "channel_id", Value: "c1"},
+				{Key: "deleted", Value: false},
+				{Key: "reactions", Value: bson.A{
+					bson.D{{Key: "emoji", Value: "❤️"}, {Key: "user_ids", Value: bson.A{"u2"}}},
+				}},
+			}),
+			mtest.CreateSuccessResponse(bson.E{
+				Key: "value",
+				Value: bson.D{
+					{Key: "message_id", Value: "m1"},
+					{Key: "reactions", Value: bson.A{
+						bson.D{{Key: "emoji", Value: "❤️"}, {Key: "user_ids", Value: bson.A{"u2"}}},
+						bson.D{{Key: "emoji", Value: "👍"}, {Key: "user_ids", Value: bson.A{"u1"}}},
+					}},
+				},
+			}),
+		)
+		updated, err := gm.ToggleChannelMessageReaction(ctx, "g1", "c1", "m1", "👍", "u1", true)
+		if err != nil || updated == nil || len(updated.Reactions) != 2 {
+			mt.Fatalf("CAS retry ToggleChannelMessageReaction = (%+v, %v)", updated, err)
+		}
+		var famCmds []string
+		for evt := mt.GetStartedEvent(); evt != nil; evt = mt.GetStartedEvent() {
+			if evt.CommandName == "findAndModify" {
+				famCmds = append(famCmds, evt.Command.String())
+			}
+		}
+		if len(famCmds) != 2 || !strings.Contains(famCmds[0], "$or") || !strings.Contains(famCmds[0], "$exists") {
+			mt.Fatalf("expected first CAS filter to use $or/$exists for empty reactions, got %v", famCmds)
+		}
+		if !strings.Contains(famCmds[1], "u2") {
+			mt.Fatalf("expected second CAS filter to match concurrent reaction snapshot, got %s", famCmds[1])
+		}
+
+		// 2. Soft-deleted concurrently -> returns ErrRecordNotFound without exhausting budget.
+		mt.AddMockResponses(
+			mtest.CreateCursorResponse(0, ns, mtest.FirstBatch, bson.D{
+				{Key: "message_id", Value: "m2"},
+				{Key: "deleted", Value: false},
+				{Key: "reactions", Value: bson.A{}},
+			}),
+			mtest.CreateSuccessResponse(bson.E{Key: "value", Value: primitive.Null{}}),
+			mtest.CreateCursorResponse(0, ns, mtest.FirstBatch, bson.D{
+				{Key: "message_id", Value: "m2"},
+				{Key: "deleted", Value: true},
+				{Key: "reactions", Value: bson.A{}},
+			}),
+		)
+		if _, err := gm.ToggleChannelMessageReaction(ctx, "g1", "c1", "m2", "👍", "u1", true); !errs.ErrRecordNotFound.Is(err) {
+			mt.Fatalf("expected ErrRecordNotFound for concurrently deleted message, got %v", err)
+		}
+
+		// 3. Exhaust all 8 CAS attempts on a live message -> ErrInternalServer.
+		exhaustResps := make([]bson.D, 0, 17)
+		for i := 0; i < 8; i++ {
+			exhaustResps = append(exhaustResps,
+				mtest.CreateCursorResponse(0, ns, mtest.FirstBatch, bson.D{
+					{Key: "message_id", Value: "m3"},
+					{Key: "deleted", Value: false},
+					{Key: "reactions", Value: bson.A{}},
+				}),
+				mtest.CreateSuccessResponse(bson.E{Key: "value", Value: primitive.Null{}}),
+			)
+		}
+		exhaustResps = append(exhaustResps, mtest.CreateCursorResponse(0, ns, mtest.FirstBatch, bson.D{
+			{Key: "message_id", Value: "m3"},
+			{Key: "deleted", Value: false},
+			{Key: "reactions", Value: bson.A{}},
+		}))
+		mt.AddMockResponses(exhaustResps...)
+		_, err = gm.ToggleChannelMessageReaction(ctx, "g1", "c1", "m3", "👍", "u1", true)
+		if !errs.ErrInternalServer.Is(err) || !strings.Contains(err.Error(), "reaction update conflict retry budget exhausted") {
+			mt.Fatalf("expected ErrInternalServer retry budget exhausted, got %v", err)
 		}
 	})
 }

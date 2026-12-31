@@ -95,7 +95,7 @@ func (s *Service) PatrolOnce(ctx context.Context) (sweepErr error) {
 		}
 		liveRooms = make(map[string]*lklivekit.Room, len(rooms))
 		for _, room := range rooms {
-			if room != nil && room.GetName() != "" {
+			if room != nil && room.GetName() != "" && !model.IsGuildVoiceRoomName(room.GetName()) {
 				liveRooms[room.GetName()] = room
 			}
 		}
@@ -124,42 +124,6 @@ func (s *Service) patrolCooldownTTL() time.Duration {
 		return patrolLockTTL
 	}
 	return cooldown
-}
-
-func advanceOrCompleteMeetingFields(m *model.MeetingInfo, now time.Time) map[string]any {
-	if m != nil && strings.TrimSpace(m.RepeatType) != "" {
-		nowSec := now.Unix()
-		candidate := *m
-		const maxCatchupSteps = 400
-		for step := 0; step < maxCatchupSteps; step++ {
-			nextScheduled, nextRepeatTimes, hasNext := nextRecurringScheduledTime(&candidate, now)
-			if !hasNext {
-				break
-			}
-			candidate.ScheduledTime = nextScheduled
-			if candidate.RepeatTimes > 0 {
-				candidate.RepeatTimes = nextRepeatTimes
-			}
-			endAt := nextScheduled
-			if candidate.MeetingDuration > 0 {
-				endAt += candidate.MeetingDuration
-			}
-			if endAt >= nowSec {
-				fields := map[string]any{
-					"status":         model.MeetingStatusScheduled,
-					"scheduled_time": nextScheduled,
-					"start_time":     int64(0),
-				}
-				if m.RepeatTimes > 0 {
-					fields["repeat_times"] = candidate.RepeatTimes
-				}
-				return fields
-			}
-		}
-	}
-	return map[string]any{
-		"status": model.MeetingStatusCompleted,
-	}
 }
 
 func (s *Service) updateMeetingIfStatus(ctx context.Context, meetingID, expectedStatus string, fields map[string]any) (bool, error) {

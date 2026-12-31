@@ -163,10 +163,14 @@ type GetMeetingInviteesBatchResp struct {
 type LiveKitWebhookEventReq struct {
 	EventID             string `json:"eventID,omitempty"`
 	CreatedAt           int64  `json:"createdAt,omitempty"`
-	Event               string `json:"event"` // participant_joined | participant_left | room_finished
+	Event               string `json:"event"` // participant_joined | participant_left | room_finished | track_published | track_unpublished
 	RoomName            string `json:"roomName"`
+	RoomSID             string `json:"roomSID,omitempty"`
+	ParticipantSID      string `json:"participantSID,omitempty"`
+	GuildVoiceJoinID    string `json:"guildVoiceJoinID,omitempty"`
 	ParticipantIdentity string `json:"participantIdentity,omitempty"`
 	ParticipantKind     string `json:"participantKind,omitempty"`
+	TrackSource         string `json:"trackSource,omitempty"`
 }
 
 // LiveKitWebhookEventResp reports whether the webhook event was handled.

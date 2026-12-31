@@ -78,7 +78,7 @@ func (s *CatalogService) GetHostedInProgressMeetings(ctx context.Context, userID
 	}
 	var details []*dto.MeetingInfoSetting
 	for _, room := range rooms {
-		if room == nil || room.Name == "" {
+		if room == nil || room.Name == "" || model.IsGuildVoiceRoomName(room.Name) {
 			continue
 		}
 		metadata := &dto.MeetingMetadata{}

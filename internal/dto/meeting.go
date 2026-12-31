@@ -96,7 +96,8 @@ type UserInfo struct {
 
 // ParticipantMetaData wraps UserInfo for LiveKit participant metadata payloads.
 type ParticipantMetaData struct {
-	UserInfo *UserInfo `json:"userInfo,omitempty"`
+	UserInfo         *UserInfo `json:"userInfo,omitempty"`
+	GuildVoiceJoinID string    `json:"guildVoiceJoinID,omitempty"`
 }
 
 // PersonalMeetingSetting stores per-participant media entry and moderation flags.

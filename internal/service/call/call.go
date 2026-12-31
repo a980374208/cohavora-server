@@ -161,8 +161,9 @@ type Options struct {
 	Redis           goredis.UniversalClient
 	EventHub        *events.Hub
 	PushTokens      repo.PushTokenDB
-	PushDispatcher  *push.Dispatcher
-	Logger          *zap.Logger
+	PushDispatcher       *push.Dispatcher
+	OnUserEnteredMeeting func(ctx context.Context, userID string)
+	Logger               *zap.Logger
 	RingingDuration time.Duration
 }
 
@@ -194,8 +195,9 @@ type Service struct {
 	rdb            goredis.UniversalClient
 	eventHub       *events.Hub
 	pushTokens     repo.PushTokenDB
-	pushDispatcher *push.Dispatcher
-	log            *zap.Logger
+	pushDispatcher       *push.Dispatcher
+	onUserEnteredMeeting func(ctx context.Context, userID string)
+	log                  *zap.Logger
 
 	ringingDuration time.Duration
 	ctx             context.Context
@@ -239,8 +241,9 @@ func NewService(opts Options) *Service {
 		rdb:             opts.Redis,
 		eventHub:        eventHub,
 		pushTokens:      opts.PushTokens,
-		pushDispatcher:  opts.PushDispatcher,
-		log:             log,
+		pushDispatcher:       opts.PushDispatcher,
+		onUserEnteredMeeting: opts.OnUserEnteredMeeting,
+		log:                  log,
 		ringingDuration: ringing,
 		ctx:             ctx,
 		cancel:          cancel,
@@ -259,6 +262,13 @@ func NewService(opts Options) *Service {
 func (s *Service) Close() {
 	if s != nil && s.cancel != nil {
 		s.cancel()
+	}
+}
+
+// SetGuildVoiceEvictor attaches or replaces the callback invoked when a user enters a call.
+func (s *Service) SetGuildVoiceEvictor(fn func(context.Context, string)) {
+	if s != nil {
+		s.onUserEnteredMeeting = fn
 	}
 }
 
@@ -620,6 +630,10 @@ func (s *Service) checkUsersInMeeting(ctx context.Context, userIDs []string, exc
 					if excludeMeetingID != "" && cachedRoomID == excludeMeetingID {
 						continue
 					}
+					if model.IsGuildVoiceRoomName(cachedRoomID) {
+						_ = s.eventHub.ClearUserInMeeting(ctx, userID, cachedRoomID)
+						break
+					}
 					if s.rtc == nil {
 						return userID, true, nil
 					}
@@ -661,7 +675,7 @@ func (s *Service) checkUsersInMeeting(ctx context.Context, userIDs []string, exc
 		firstErr    error
 	)
 	for _, room := range rooms {
-		if room == nil || room.Name == "" || (excludeMeetingID != "" && room.Name == excludeMeetingID) {
+		if room == nil || room.Name == "" || (excludeMeetingID != "" && room.Name == excludeMeetingID) || model.IsGuildVoiceRoomName(room.Name) {
 			continue
 		}
 		roomName := room.Name
@@ -933,6 +947,9 @@ func (s *Service) StartCall(ctx context.Context, req *dto.StartCallReq) (*dto.St
 	}
 	if err := s.saveNewCallSession(ctx, sess); err != nil {
 		return nil, err
+	}
+	if s.onUserEnteredMeeting != nil {
+		s.onUserEnteredMeeting(ctx, callerID)
 	}
 
 	publicSess := sess.Public()
@@ -1330,6 +1347,12 @@ func (s *Service) AcceptCall(ctx context.Context, req *dto.AcceptCallReq) (*dto.
 		return nil
 	}); err != nil {
 		return nil, err
+	}
+	if s.onUserEnteredMeeting != nil {
+		s.onUserEnteredMeeting(ctx, sess.CalleeUserID)
+		if sess.Mode == dto.CallModeDirect && sess.CallerUserID != "" {
+			s.onUserEnteredMeeting(ctx, sess.CallerUserID)
+		}
 	}
 
 	publicSess := sess.Public()
@@ -1974,6 +1997,9 @@ func (s *Service) HandleLiveKitWebhookEvent(ctx context.Context, req *dto.LiveKi
 		strings.HasPrefix(identity, "agent-") ||
 		strings.HasPrefix(identity, "agent_") ||
 		strings.HasPrefix(identity, "bot_") {
+		return &dto.LiveKitWebhookEventResp{Handled: true}, nil
+	}
+	if model.IsGuildVoiceRoomName(roomName) {
 		return &dto.LiveKitWebhookEventResp{Handled: true}, nil
 	}
 	if !s.allowWebhookEvent(ctx, eventID, eventName, roomName, identity, req.CreatedAt) {

@@ -480,34 +480,58 @@ func (c *ContactMongo) UpsertDepartment(ctx context.Context, dept *model.OrgDepa
 
 // EnsureDepartmentPath creates missing departments along a slash-separated hierarchy path.
 func (c *ContactMongo) EnsureDepartmentPath(ctx context.Context, slashPath string) ([]*model.OrgDepartment, error) {
-	rawSegments := strings.Split(strings.TrimSpace(slashPath), "/")
-	var segments []string
-	for _, s := range rawSegments {
-		if trimmed := strings.TrimSpace(s); trimmed != "" {
-			segments = append(segments, trimmed)
-		}
-	}
-	if len(segments) == 0 {
+	if strings.TrimSpace(strings.ReplaceAll(slashPath, "/", "")) == "" {
 		return nil, nil
+	}
+	depts, err := findMany[*model.OrgDepartment](ctx, c.deptColl, bson.M{})
+	if err != nil {
+		return nil, err
+	}
+	return c.EnsureDepartmentPathInCatalog(ctx, slashPath, repo.NewDepartmentCatalog(depts))
+}
+
+// EnsureDepartmentPathInCatalog resolves against the caller's locked snapshot.
+// The caller adds the returned departments to the catalog after a successful write.
+func (c *ContactMongo) EnsureDepartmentPathInCatalog(ctx context.Context, slashPath string, catalog *repo.DepartmentCatalog) ([]*model.OrgDepartment, error) {
+	prefix, missing, err := catalog.Resolve(slashPath)
+	if err != nil || len(prefix)+len(missing) == 0 {
+		return nil, err
 	}
 	if _, err := c.EnsureOrgCode(ctx); err != nil {
 		return nil, err
 	}
 	now := time.Now().UnixMilli()
-	parentID := ""
-	ancestorPath := "/"
-	result := make([]*model.OrgDepartment, 0, len(segments))
-	for _, name := range segments {
-		deptID := deterministicDeptID(parentID, name)
-		deptCode := ""
-		if existing, err := c.GetDepartment(ctx, deptID); err == nil && existing != nil && existing.DeptCode != "" {
-			deptCode = existing.DeptCode
-		} else {
+	parentID, ancestorPath := "", "/"
+	result := make([]*model.OrgDepartment, 0, len(prefix)+len(missing))
+	var writes []mongo.WriteModel
+	for _, existing := range prefix {
+		d := *existing
+		if d.DeptCode == "" {
 			code, err := c.AllocateDeptCode(ctx)
 			if err != nil {
 				return nil, err
 			}
-			deptCode = code
+			d.DeptCode, d.Version, d.UpdatedAt = code, now, now
+			writes = append(writes, mongo.NewUpdateOneModel().
+				SetFilter(bson.M{"dept_id": d.DeptID}).
+				SetUpdate(bson.M{"$set": bson.M{"dept_code": code, "version": now, "updated_at": now}}))
+		}
+		result = append(result, &d)
+		parentID = d.DeptID
+		ancestorPath += parentID + "/"
+	}
+	// A legacy path-derived ID may now belong to a renamed or moved node.
+	// Never upsert a new department over an existing identity.
+	reserved := make(map[string]bool, len(missing))
+	for _, name := range missing {
+		deptID := deterministicDeptID(parentID, name)
+		for catalog.ByID(deptID) != nil || reserved[deptID] {
+			deptID = "dept_" + strings.ReplaceAll(uuid.NewString(), "-", "")[:16]
+		}
+		reserved[deptID] = true
+		deptCode, err := c.AllocateDeptCode(ctx)
+		if err != nil {
+			return nil, err
 		}
 		dept := &model.OrgDepartment{
 			DeptID:       deptID,
@@ -518,12 +542,15 @@ func (c *ContactMongo) EnsureDepartmentPath(ctx context.Context, slashPath strin
 			Version:      now,
 			UpdatedAt:    now,
 		}
-		if err := c.UpsertDepartment(ctx, dept); err != nil {
-			return nil, err
-		}
+		writes = append(writes, mongo.NewInsertOneModel().SetDocument(dept))
 		result = append(result, dept)
 		parentID = deptID
-		ancestorPath = ancestorPath + deptID + "/"
+		ancestorPath += deptID + "/"
+	}
+	if len(writes) > 0 {
+		if _, err := c.deptColl.BulkWrite(ctx, writes); err != nil {
+			return nil, errs.Wrap(err)
+		}
 	}
 	return result, nil
 }
@@ -1138,6 +1165,7 @@ func (c *ContactMongo) UpsertRelation(ctx context.Context, rel *model.ContactRel
 			"$set": bson.M{
 				"remark":      rel.Remark,
 				"is_favorite": rel.IsFavorite,
+				"is_intimate": rel.IsIntimate,
 				"is_blocked":  rel.IsBlocked,
 				"group_ids":   rel.GroupIDs,
 				"source_type": rel.SourceType,

@@ -1347,7 +1347,7 @@ func (s *Service) GetMeetings(ctx context.Context, req *dto.GetMeetingsReq) (*dt
 			return nil, errs.WrapMsg(err, "current meeting ownership is unavailable")
 		}
 		for _, room := range rooms {
-			if room == nil || room.Name == "" {
+			if room == nil || room.Name == "" || model.IsGuildVoiceRoomName(room.Name) {
 				continue
 			}
 			mID := room.Name
@@ -1717,25 +1717,14 @@ func (s *Service) EndMeeting(ctx context.Context, req *dto.EndMeetingReq) (*dto.
 			return s.meetings.Delete(ctx, meetingID)
 		}
 
-		if nextScheduled, nextRepeatTimes, hasNext := nextRecurringScheduledTime(info, time.Now()); hasNext {
-			fields := map[string]any{
-				"status":         model.MeetingStatusScheduled,
-				"scheduled_time": nextScheduled,
-				"start_time":     int64(0),
-			}
-			if info.RepeatTimes > 0 {
-				fields["repeat_times"] = nextRepeatTimes
-			}
-			if err := s.meetings.Update(ctx, meetingID, fields); err != nil {
-				return err
-			}
-			s.clearAllMeetingKickBlocks(ctx, meetingID, usersToClear)
-			return nil
+		fields := advanceOrCompleteMeetingFields(info, time.Now())
+		if err := s.meetings.Update(ctx, meetingID, fields); err != nil {
+			return err
 		}
-
-		return s.meetings.Update(ctx, meetingID, map[string]any{
-			"status": model.MeetingStatusCompleted,
-		})
+		if fields["status"] == model.MeetingStatusScheduled {
+			s.clearAllMeetingKickBlocks(ctx, meetingID, usersToClear)
+		}
+		return nil
 	}); err != nil {
 		return nil, err
 	}
@@ -2498,6 +2487,10 @@ func (s *Service) CleanPreviousMeetings(ctx context.Context, req *dto.CleanPrevi
 		}
 	}
 
+	if unbounded && s.onUserEnteredMeeting != nil {
+		s.onUserEnteredMeeting(ctx, userID)
+	}
+
 	var (
 		userAgentRooms      []string
 		userAgentRoomsKnown bool
@@ -2549,7 +2542,7 @@ func (s *Service) CleanPreviousMeetings(ctx context.Context, req *dto.CleanPrevi
 			return err
 		}
 		for _, room := range rooms {
-			if room == nil || room.GetName() == "" {
+			if room == nil || room.GetName() == "" || model.IsGuildVoiceRoomName(room.GetName()) {
 				continue
 			}
 			meetingID := room.GetName()
@@ -2644,23 +2637,54 @@ func isRecurringMeeting(info *model.MeetingInfo) bool {
 	return rt != "" && !strings.EqualFold(rt, "None")
 }
 
-func nextRecurringScheduledTime(info *model.MeetingInfo, now time.Time) (nextUnix int64, nextRepeatTimes int32, hasNext bool) {
+func scheduledOccurrenceFields(nextUnix int64, remaining int32) map[string]any {
+	fields := map[string]any{
+		"status":         model.MeetingStatusScheduled,
+		"scheduled_time": nextUnix,
+		"start_time":     int64(0),
+	}
+	if remaining > 0 {
+		fields["repeat_times"] = remaining
+	}
+	return fields
+}
+
+// Manual close and patrol must choose the same first non-expired occurrence.
+// Resolve the time zone only once, even after a long outage. Every valid
+// rule advances by at least one calendar day from a positive Unix timestamp.
+func advanceOrCompleteMeetingFields(info *model.MeetingInfo, now time.Time) map[string]any {
+	if isRecurringMeeting(info) {
+		loc := time.UTC
+		if tz := strings.TrimSpace(info.TimeZone); tz != "" {
+			if loaded, err := time.LoadLocation(tz); err == nil {
+				loc = loaded
+			}
+		}
+		const maxRecurringCatchupSteps = 4096
+		candidate := *info
+		for step := 0; step < maxRecurringCatchupSteps; step++ {
+			next, remaining, ok := nextRecurringScheduledTime(&candidate, now, loc)
+			if !ok || next <= candidate.ScheduledTime {
+				break
+			}
+			if next >= now.Unix()-max(int64(0), candidate.MeetingDuration) {
+				return scheduledOccurrenceFields(next, remaining)
+			}
+			candidate.ScheduledTime, candidate.RepeatTimes = next, remaining
+		}
+	}
+	return map[string]any{"status": model.MeetingStatusCompleted}
+}
+
+func nextRecurringScheduledTime(info *model.MeetingInfo, now time.Time, loc *time.Location) (nextUnix int64, nextRepeatTimes int32, hasNext bool) {
 	if !isRecurringMeeting(info) {
 		return 0, 0, false
 	}
 	repeatType := strings.TrimSpace(info.RepeatType)
-	if info.EndDate <= 0 && info.RepeatTimes <= 0 {
+	// A positive count includes the current occurrence. Two zero limits
+	// mean open-ended only for a recognized rule.
+	if info.EndDate < 0 || info.RepeatTimes < 0 || info.RepeatTimes == 1 {
 		return 0, 0, false
-	}
-	if info.RepeatTimes == 1 && info.EndDate <= 0 {
-		return 0, 0, false
-	}
-
-	loc := time.UTC
-	if tz := strings.TrimSpace(info.TimeZone); tz != "" {
-		if loaded, err := time.LoadLocation(tz); err == nil {
-			loc = loaded
-		}
 	}
 
 	baseUnix := info.ScheduledTime
@@ -2688,6 +2712,9 @@ func nextRecurringScheduledTime(info *model.MeetingInfo, now time.Time) (nextUni
 	case "Custom":
 		iv := int(info.Interval)
 		if iv <= 0 {
+			if info.EndDate == 0 && info.RepeatTimes == 0 {
+				return 0, 0, false
+			}
 			iv = 1
 		}
 		switch info.UintType {
@@ -2709,11 +2736,7 @@ func nextRecurringScheduledTime(info *model.MeetingInfo, now time.Time) (nextUni
 		return 0, 0, false
 	}
 	if info.RepeatTimes > 0 {
-		rem := info.RepeatTimes - 1
-		if rem <= 0 {
-			return 0, 0, false
-		}
-		return nextSec, rem, true
+		return nextSec, info.RepeatTimes - 1, true
 	}
 	return nextSec, 0, true
 }

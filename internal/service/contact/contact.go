@@ -198,6 +198,7 @@ func toRelationDTO(rel *model.ContactRelation, profile *dto.UserProfileDTO) dto.
 		TargetUserID: rel.TargetUserID,
 		Remark:       rel.Remark,
 		IsFavorite:   rel.IsFavorite,
+		IsIntimate:   rel.IsIntimate,
 		IsBlocked:    rel.IsBlocked,
 		GroupIDs:     append([]string(nil), rel.GroupIDs...),
 		SourceType:   rel.SourceType,
@@ -338,6 +339,16 @@ func (s *service) UpdateUserProfile(ctx context.Context, req *dto.UpdateUserProf
 		}
 		u.Phone = phone
 		update["phone"] = phone
+	}
+	if req.AvatarURL != nil {
+		avatar := strings.TrimSpace(*req.AvatarURL)
+		if avatar != "" {
+			if err := urlguard.ValidateAvatarURL(avatar); err != nil {
+				return nil, errs.ErrArgs.WrapMsg(err.Error())
+			}
+		}
+		u.AvatarURL = avatar
+		update["avatar_url"] = avatar
 	}
 	deptNames := s.deptNameMap(ctx)
 	if len(update) > 0 {
@@ -1040,6 +1051,7 @@ func (s *service) UpsertContactRelation(ctx context.Context, req *dto.UpsertCont
 	if rel == nil {
 		if req.IsBlocked == nil || !*req.IsBlocked ||
 			(req.IsFavorite != nil && *req.IsFavorite) ||
+			(req.IsIntimate != nil && *req.IsIntimate) ||
 			(req.Remark != nil && strings.TrimSpace(*req.Remark) != "") ||
 			(req.HasGroupIDs && len(req.GroupIDs) > 0) {
 			return nil, errs.ErrContactNotFound.WrapMsg("an accepted contact request is required")
@@ -1057,6 +1069,7 @@ func (s *service) UpsertContactRelation(ctx context.Context, req *dto.UpsertCont
 		}
 		if req.IsBlocked == nil ||
 			(req.IsFavorite != nil && *req.IsFavorite) ||
+			(req.IsIntimate != nil && *req.IsIntimate) ||
 			(req.Remark != nil && strings.TrimSpace(*req.Remark) != "") ||
 			(req.HasGroupIDs && len(req.GroupIDs) > 0) {
 			return nil, errs.ErrContactNotFound.WrapMsg("an accepted contact request is required")
@@ -1071,6 +1084,9 @@ func (s *service) UpsertContactRelation(ctx context.Context, req *dto.UpsertCont
 	}
 	if req.IsFavorite != nil {
 		rel.IsFavorite = *req.IsFavorite
+	}
+	if req.IsIntimate != nil {
+		rel.IsIntimate = *req.IsIntimate
 	}
 	if req.IsBlocked != nil {
 		rel.IsBlocked = *req.IsBlocked

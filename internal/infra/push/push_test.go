@@ -684,6 +684,18 @@ func TestPushEndpointValidationAndRedirectBlocking(t *testing.T) {
 	if _, err := NewWebhookProvider(config.WebhookPushConfig{URL: "https://user:pass@hook.example.com/cb"}, nil); err == nil {
 		t.Fatal("expected webhook to reject URL userinfo")
 	}
+	for _, badPushURL := range []string{
+		"https://10.0.0.1/hook",
+		"https://169.254.169.254/latest/meta-data",
+		"https://100.64.0.1/hook",
+		"https://2130706433/hook",
+		"https://127.0.0.1.nip.io/hook",
+		"https://internal.local/hook",
+	} {
+		if _, err := NewWebhookProvider(config.WebhookPushConfig{URL: badPushURL}, nil); err == nil {
+			t.Fatalf("expected webhook to reject private/rebind push URL %q", badPushURL)
+		}
+	}
 	if _, err := NewMiPushProvider(config.MiPushConfig{
 		AppSecret: "sec",
 		Endpoint:  "http://push.example.com/send",
